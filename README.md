@@ -643,6 +643,13 @@ timeout, `ulimit`, or a container.
   named access (`x.F`, `T{F: v}`, positional literal, promotion path,
   `==`) is unreachable. Reflection, serialization, and whole-struct copies
   are invisible — the report carries that limitation when fields appear.
+  A type defined from another struct type (`type T2 T1`, or `type H G[int]`
+  from a generic instance) shares that struct's field declarations: each
+  type has its own field vertex (at the same line), and a named access
+  through either type references both vertices (for `type H G[int]`, an
+  access through `H` or `G[int]`; another instance such as `G[string]`
+  references `G`'s vertex only), since the line cannot go while one of them
+  is read.
   An embedded field through which its struct implements an interface (a
   method promoted from it is the implementation, as with a gRPC
   `Unimplemented…Server` embedded by value or a `transform.NopResetter`) is
@@ -656,7 +663,8 @@ timeout, `ulimit`, or a container.
   unnamed module interface used only in a conversion or a comma-ok assertion
   does not count. A struct that is never used as that interface leaves the
   field unused, so `dead` counts the fields kept only this way in a
-  limitation (`N embedded fields count as reachable only because …`).
+  limitation (`N embedded fields count as reachable only because …`), and
+  `dead --explain` marks the struct → field step `(interface promotion: …)`.
   A field finding keeps the vertex's `tagKeys`, and the report counts
   unreachable exported fields that carry struct tags in a limitation
   (encoders such as `encoding/json` skip unexported fields). Tagged fields

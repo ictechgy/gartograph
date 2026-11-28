@@ -6,9 +6,9 @@ import "github.com/ictechgy/gartograph/graph"
 // 수확은 구체 타입이 인터페이스 메서드를 임베드 필드에서 승격해 구현하면 소유 타입에서 그 필드로
 // references를 긋는다(source/promotion.go). 그 필드는 타입이 도달하는 동안 살아 있는 것으로 보이지만,
 // 그 타입을 실제로 그 인터페이스로 쓰는 코드가 없으면 필드는 쓰이지 않는다 — 보고에서 빠진 몫을
-// 세어 알린다. 승격 간선은 "타입 → 자기 필드" references다: 다른 수확 경로(필드 이름을 적은 접근)는
-// 함수·메서드·변수의 본문이나 다른 타입의 선언에서 나오고, 타입 선언이 자기 필드를 이름으로
-// 읽으면 재귀 타입 오류라 그런 간선이 생기지 않는다. 필드는 나가는 간선이 없어 승격 간선을 빼도
+// 세어 알린다. 승격 간선은 "타입 → 자기 필드" references다(수확이 필드 ID를 소유 타입에서 만든다): 다른
+// 수확 경로(필드 이름을 적은 접근)는 함수·메서드·변수의 본문이나 다른 타입의 선언에서 나오고, 타입 선언이
+// 자기 필드를 이름으로 읽으면 재귀 타입 오류라 그런 간선이 생기지 않는다. 필드는 나가는 간선이 없어 승격 간선을 빼도
 // 다른 정점의 도달은 바뀌지 않으므로, 도달한 출발점에서 오는 다른 의존 간선이 없고 루트도 아닌
 // 필드가 정확히 이 규칙으로만 산 필드다.
 func PromotionOnlyFields(d *graph.Document, reachable map[string]bool, roots []string) int {
@@ -48,4 +48,25 @@ func isOwnFieldEdge(kinds map[string]graph.VertexKind, e graph.Edge) bool {
 	}
 	owner, ok := graph.MemberOwner(e.To)
 	return ok && (e.From == owner || e.From == owner+graph.CollisionSuffix)
+}
+
+// IsPromotionStep은 경로의 한 걸음(from→to)이 승격 간선(타입 → 자기 필드 references)인지 본다 — dead --explain이
+// 그 걸음을 이름 있는 접근이 아니라 인터페이스 구현 규칙에서 온 것으로 표시해, 소비자가 필드 이름을 적은 코드를
+// 찾지 않게 한다. 외부 디스패치 걸음과 달리 문서 간선이 있는 걸음이다.
+func IsPromotionStep(d *graph.Document, from, to string) bool {
+	src, ok := d.VertexByID(from)
+	if !ok {
+		return false
+	}
+	dst, ok := d.VertexByID(to)
+	if !ok {
+		return false
+	}
+	kinds := map[string]graph.VertexKind{from: src.Kind, to: dst.Kind}
+	for _, e := range d.Edges {
+		if e.From == from && e.To == to && isOwnFieldEdge(kinds, e) {
+			return true
+		}
+	}
+	return false
 }

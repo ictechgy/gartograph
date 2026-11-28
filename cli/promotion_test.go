@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -60,13 +61,14 @@ func main() {
 }
 
 // TestDeadKeepsInterfacePromotedFields는 dead가 인터페이스 구현에 쓰이는 임베드 필드를 unreachable로 보고하지
-// 않고, 그 규칙으로만 산 필드 수를 limitation으로 세는지 본다(CLI 텍스트·JSON과 MCP가 같은 값). 예전에는
+// 않고, 그 규칙으로만 산 필드 수를 limitation으로 세는지(CLI 텍스트·JSON과 MCP가 같은 값), explain이 그 걸음을
+// 표시하는지 본다. 예전에는
 // server.UnimplementedGreeterServer가 unreachable로 나왔다 — 그 필드를 지우면 &server{}가 GreeterServer를 구현하지
 // 못해 컴파일되지 않는다. spare는 인터페이스로 쓰이지 않아 실제로는 필드가 쓰이지 않을 수 있는 몫이라 수에 든다.
 func TestDeadKeepsInterfacePromotedFields(t *testing.T) {
 	dir := promotionDeadFixture(t)
-	const limitation = "2 embedded fields count as reachable only because their reachable struct type implements " +
-		"an interface through methods promoted from them"
+	const limitation = "2 embedded fields count as reachable only because a reachable struct type that embeds " +
+		"them (directly or through other embedded fields) implements an interface through methods promoted from them"
 	code, out, errb := run(t, "dead", "--dir", dir)
 	if code != 0 {
 		t.Fatalf("dead exited %d: %s", code, errb)
@@ -91,5 +93,20 @@ func TestDeadKeepsInterfacePromotedFields(t *testing.T) {
 	}
 	if !hasLimitation(rep.Limitations, limitation, "") {
 		t.Fatalf("MCP dead must carry the promotion count: %v", rep.Limitations)
+	}
+
+	// explain은 승격 간선 걸음을 표시한다 — 필드 이름을 적은 코드를 찾지 않게. 다른 걸음은 표시하지 않는다.
+	code, out, errb = run(t, "dead", "--dir", dir, "--explain", "example.com/fixture.(server).UnimplementedGreeterServer")
+	if code != 0 {
+		t.Fatalf("dead --explain exited %d: %s", code, errb)
+	}
+	wantSteps := []string{
+		"root: example.com/fixture.main",
+		"  -> example.com/fixture.server",
+		"  -> example.com/fixture.(server).UnimplementedGreeterServer (interface promotion: a struct embedding " +
+			"this field implements an interface through it)",
+	}
+	if got := strings.Split(strings.TrimSpace(out), "\n"); !slices.Equal(got, wantSteps) {
+		t.Fatalf("explain must mark the promotion step:\n got %q\nwant %q", got, wantSteps)
 	}
 }

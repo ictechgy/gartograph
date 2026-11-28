@@ -30,8 +30,10 @@ func (h *harvester) interfacePromotions(mset *types.MethodSet, iface *types.Inte
 // 필드를 거쳐 승격됐으면, 경로의 임베드 필드마다 그 필드를 선언한 명명 타입에서 필드로 references를
 // 긋는다 — 승격 래퍼는 정점이 없어 그 래퍼의 필드 읽기를 소유 타입에 붙인다. 여러 단계 승격
 // (X{Y}, Y{*A})은 X → X.Y, Y → Y.A로 각 단계의 소유 타입에서 긋는다: X가 도달하면 필드 타입
-// 참조(X → Y)로 Y가 도달하므로 경로 전체가 함께 도달하고, 간선은 늘 "타입 → 자기 필드"
-// 모양이라 dead가 이 규칙으로만 살아난 필드를 셀 수 있다(analysis.PromotionOnlyFields).
+// 참조(X → Y)로 Y가 도달하므로 경로 전체가 함께 도달한다. 필드 ID를 필드 객체가 아니라 그 단계의
+// 소유 타입에서 만들므로(ownFieldEdge → fieldOf) 간선은 필드 객체를 공유하는 타입(type T2 T1,
+// type H G[int])에서도 늘 "타입 → 자기 필드" 모양이고, dead가 이 규칙으로만 살아난 필드를 셀 수 있다
+// (analysis.PromotionOnlyFields).
 // 위치는 싣지 않는다 — implements처럼 메서드 집합 계산의 산물이라 사용 지점이 없다.
 // 필드는 나가는 간선이 없어 이 간선은 순환을 만들지 않는다. 정점이 없는 필드(모듈 밖 타입,
 // 이름 없는 struct, type 레벨)나 소유 타입은 건너뛴다 — 유령 정점도, 생략 참조 계수도 만들지 않는다.
@@ -58,13 +60,12 @@ func (h *harvester) promotionEdges(sel *types.Selection) {
 	}
 }
 
-// ownFieldEdge는 명명 타입 owner에서 자기 필드 f로 references 간선 하나를 긋는다. 양쪽 정점이 있을
-// 때만 긋는다 — addEdge는 없는 대상을 생략 참조로 세므로 그 앞에서 거른다.
+// ownFieldEdge는 명명 타입 owner에서 자기 필드 f로 references 간선 하나를 긋는다. 필드 ID는 필드 객체가
+// 아니라 owner에서 만든다(fieldOf) — type T2 T1·type H G[int]은 필드 객체를 공유해, 객체로 찾으면 다른
+// 타입의 필드((T2).F)를 가리켜 "자기 필드" 모양이 깨지고 dead가 그 필드를 세지 못한 채 보고에서 뺐다.
+// 양쪽 정점이 있을 때만 긋는다 — addEdge는 없는 대상을 생략 참조로 세므로 그 앞에서 거른다.
 func (h *harvester) ownFieldEdge(owner *types.Named, f *types.Var) {
-	if owner.Obj().Pkg() == nil {
-		return
-	}
-	field, ok := h.fieldRef(f)
+	field, ok := h.fieldOf(owner, f)
 	if !ok || !h.vertices[field] {
 		return
 	}

@@ -846,9 +846,10 @@ func deadLimitations(doc *graph.Document, algo string, retainPublic bool, unknow
 	}
 	if promotionOnly > 0 {
 		limitations = append(limitations, fmt.Sprintf(
-			"%d embedded fields count as reachable only because their reachable struct type implements an "+
-				"interface through methods promoted from them (interface calls name no field); they are unused "+
-				"if that struct is never used as such an interface", promotionOnly))
+			"%d embedded fields count as reachable only because a reachable struct type that embeds them "+
+				"(directly or through other embedded fields) implements an interface through methods promoted "+
+				"from them (interface calls name no field); they are unused if that struct is never used as such "+
+				"an interface", promotionOnly))
 	}
 	if n := taggedFieldFindings(reported); n > 0 {
 		limitations = append(limitations, fmt.Sprintf(
@@ -1077,6 +1078,10 @@ func explainDead(doc *graph.Document, id string, roots []string, algo string,
 		// 합성 걸음은 문서 간선이 없다 — 표시하지 않으면 소비자가 간선을 찾다 실패한다.
 		if ifaces, ok := analysis.IsExternalDispatch(doc, path[i-1], p); ok {
 			textLine(stdout, "  -> %s (external dispatch: %s)", p, strings.Join(ifaces, " | "))
+		} else if analysis.IsPromotionStep(doc, path[i-1], p) {
+			// 문서 간선은 있지만 필드 이름을 적은 코드는 없다 — 승격 규칙에서 온 걸음임을 밝힌다.
+			textLine(stdout, "  -> %s (interface promotion: a struct embedding this field implements an "+
+				"interface through it)", p)
 		} else {
 			textLine(stdout, "  -> %s", p)
 		}

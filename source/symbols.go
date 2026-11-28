@@ -25,14 +25,17 @@ import (
 // harvester는 한 번의 심볼 수확 동안 공유되는 상태다.
 type harvester struct {
 	doc      *graph.Document
-	vertices map[string]bool         // 존재 확인 — 없는 정점으로의 간선은 금지
-	edgeIdx  map[string]int          // (from,to,kind) → doc.Edges 인덱스 — 지점 병합용
-	roots    map[string]bool         // 보존 루트 중복 억제
-	impls    map[string][]string     // 인터페이스 메서드 ID → 구현 메서드 ID들
-	fieldIDs map[types.Object]string // struct 필드 객체 → 정점 ID — 참조 간선 해석용
-	extRefs  int                     // 모듈 밖 심볼 참조 수
-	noTypes  int                     // 타입 정보 없는 패키지 수
-	linkname int                     // 모듈 심볼로 해석하지 못한 //go:linkname 지시문 수
+	vertices map[string]bool     // 존재 확인 — 없는 정점으로의 간선은 금지
+	edgeIdx  map[string]int      // (from,to,kind) → doc.Edges 인덱스 — 지점 병합용
+	roots    map[string]bool     // 보존 루트 중복 억제
+	impls    map[string][]string // 인터페이스 메서드 ID → 구현 메서드 ID들
+	// fieldIDs는 struct 필드 객체 → 그 선언을 공유하는 필드 정점 ID들이다(참조 간선 해석용). 보통 하나지만
+	// 다른 struct 타입으로 정의한 타입(type T2 T1)은 밑 struct의 필드 객체를 그대로 공유하고, 제네릭 인스턴스로
+	// 정의한 타입(type H G[int])은 같은 패키지의 G[int] 사용과 인스턴스 필드 객체를 공유한다.
+	fieldIDs map[types.Object][]string
+	extRefs  int // 모듈 밖 심볼 참조 수
+	noTypes  int // 타입 정보 없는 패키지 수
+	linkname int // 모듈 심볼로 해석하지 못한 //go:linkname 지시문 수
 	// linknameUnmodeled는 함수·변수 정점이 없는 레벨(type 등)이라 잇지 않은 //go:linkname 지시문 수다.
 	linknameUnmodeled int
 	// moduleRefs는 정점이 없는 모듈 심볼 참조 수다 — type 레벨의 함수·메서드·변수·상수·필드, --pattern 밖이거나
@@ -91,7 +94,7 @@ func harvestSymbols(doc *graph.Document, internal []*packages.Package, level gra
 		edgeIdx:  make(map[string]int),
 		roots:    make(map[string]bool),
 		impls:    make(map[string][]string),
-		fieldIDs: make(map[types.Object]string),
+		fieldIDs: make(map[types.Object][]string),
 
 		packageIDs:    make(map[string]bool),
 		instanceImpls: make(map[string][]string),
@@ -499,6 +502,8 @@ func (h *harvester) methodVertex(f *types.Func, fset *token.FileSet) {
 // 메서드와 같은 멤버 단위라 ID는 "pkg.(T).F" 형태를 공유한다 — 소비자가
 // 필드의 소유 타입을 ID에서 바로 읽는다. 임베드 필드도 필드다 — 승격 선택은
 // go/types가 선언 필드로 해석해 주므로 정점은 선언 타입 아래에 둔다.
+// type T2 T1은 T1의 필드 선언을 공유해 정점은 둘((T1).F·(T2).F, 위치는 같은 줄)이고
+// 필드 객체 하나가 두 ID를 갖는다 — 예전에는 나중에 쓴 ID 하나만 남았다.
 // 필드는 코드가 아니라 값을 담는 선언이라 나가는 간선을 만들지 않는다 —
 // 도달성은 들어오는 references만으로 결정된다.
 func (h *harvester) fieldVertices(tn *types.TypeName, p *packages.Package) {
@@ -513,7 +518,9 @@ func (h *harvester) fieldVertices(tn *types.TypeName, p *packages.Package) {
 	for i := 0; i < st.NumFields(); i++ {
 		f := st.Field(i)
 		id := fieldID(tn, f)
-		h.fieldIDs[f] = id
+		if !slices.Contains(h.fieldIDs[f], id) {
+			h.fieldIDs[f] = append(h.fieldIDs[f], id)
+		}
 		h.vertex(graph.Vertex{
 			ID:       id,
 			Kind:     graph.KindField,
@@ -1114,10 +1121,8 @@ func (h *harvester) isVertexObject(obj types.Object) bool {
 	if obj == nil || obj.Pkg() == nil {
 		return false
 	}
-	if v, ok := obj.(*types.Var); ok {
-		if _, isField := h.fieldRef(v); isField {
-			return true
-		}
+	if v, ok := obj.(*types.Var); ok && len(h.fieldRefs(v)) > 0 {
+		return true
 	}
 	return isPackageLevel(obj) && h.vertices[h.id(obj)]
 }
@@ -1170,8 +1175,8 @@ func (h *harvester) keepStructFields(s *ast.TypeSpec, tn *types.TypeName) {
 		}
 		for k := 0; k < n; k++ {
 			if marked && idx < tst.NumFields() {
-				if id, ok := h.fieldRef(tst.Field(idx)); ok {
-					h.root(id)
+				for _, id := range h.fieldRefs(tst.Field(idx)) {
+					h.root(id) // 표지가 붙은 선언을 공유하는 정점 모두(type T2 T1의 (T2).F도)
 				}
 			}
 			idx++
@@ -1179,19 +1184,41 @@ func (h *harvester) keepStructFields(s *ast.TypeSpec, tn *types.TypeName) {
 	}
 }
 
-// fieldRef는 struct 필드 객체를 정점 ID로 해석한다.
+// fieldRefs는 struct 필드 객체의 선언을 공유하는 필드 정점 ID들이다(이름 있는 접근의 대상).
 // 제네릭 타입의 인스턴스(Pair[int]) 경유로 만나는 필드는 origin 선언과
 // 다른 Var 객체로 돌아오므로 Origin()까지 본다 — 인스턴스 경유 접근이
 // 참조로 기록되지 않으면 살아 있는 필드가 unreachable로 오보된다.
-func (h *harvester) fieldRef(v *types.Var) (string, bool) {
-	if id, ok := h.fieldIDs[v]; ok {
-		return id, true
-	}
+// 선언을 공유하는 정점(type T2 T1의 (T1).F와 (T2).F, type H G[int]의 (H).F와 (G).F)은 전부 돌려준다:
+// 필드 객체만으로는 어느 소유 타입으로 접근했는지 모르고, 예전처럼 나중에 쓴 하나만 고르면 실제로 접근한
+// 타입의 필드가 unreachable로 나왔다. 한 정점에만 접근해도 그 선언 줄은 지울 수 없으므로 전부 잇는 것이
+// "살아 있다" 쪽이다. 돌려준 목록을 고치지 않는다 — fieldIDs의 저장 배열을 그대로 내줄 수 있다.
+func (h *harvester) fieldRefs(v *types.Var) []string {
+	ids := h.fieldIDs[v]
 	if orig := v.Origin(); orig != v {
-		id, ok := h.fieldIDs[orig]
-		return id, ok
+		for _, id := range h.fieldIDs[orig] {
+			if !slices.Contains(ids, id) {
+				ids = append(slices.Clip(ids), id)
+			}
+		}
 	}
-	return "", false
+	return ids
+}
+
+// fieldOf는 소유 타입 owner(포인터·별칭이면 벗긴다)를 거쳐 만난 필드 f의 정점 ID다 — 소유 타입이 정해진
+// 사실(승격 경로의 단계)에 쓴다. ID는 owner의 원형 선언에서 만들고, f의 선언을 공유하는 정점일 때만
+// 돌려준다: 함수 안에서 같은 이름으로 선언한 타입은 필드 객체가 달라 여기서 걸러진다. 명명 타입이 아니거나
+// (이름 없는 struct) 정점이 없으면 false다.
+func (h *harvester) fieldOf(owner types.Type, f *types.Var) (string, bool) {
+	owner = types.Unalias(owner)
+	if ptr, ok := owner.(*types.Pointer); ok {
+		owner = types.Unalias(ptr.Elem())
+	}
+	named, ok := owner.(*types.Named)
+	if !ok || named.Obj().Pkg() == nil {
+		return "", false
+	}
+	id := fieldID(named.Origin().Obj(), f)
+	return id, slices.Contains(h.fieldRefs(f), id)
 }
 
 // inspect는 노드 아래의 호출·참조를 from 정점의 간선으로 기록한다.
@@ -1276,7 +1303,7 @@ func (h *harvester) markAllFields(t types.Type, from string, pos *graph.Position
 		case *types.Struct:
 			for i := 0; i < u.NumFields(); i++ {
 				f := u.Field(i)
-				if id, ok := h.fieldRef(f); ok {
+				for _, id := range h.fieldRefs(f) {
 					h.edge(from, id, graph.EdgeReferences, pos)
 				}
 				queue = append(queue, f.Type())
@@ -1545,7 +1572,7 @@ func (h *harvester) promotedFields(s *types.Selection, from string, pos *graph.P
 			return
 		}
 		f := st.Field(i)
-		if id, ok := h.fieldRef(f); ok {
+		for _, id := range h.fieldRefs(f) {
 			h.edge(from, id, graph.EdgeReferences, pos)
 		}
 		t = f.Type()
@@ -1562,15 +1589,17 @@ func (h *harvester) identEdge(p *packages.Package, id *ast.Ident, from string) {
 // refObject는 모듈 안 객체를 가리키는 references 간선을 긋는다.
 // 필드는 패키지 스코프 선언이 아니라 isPackageLevel이 걸러 버리므로
 // fieldIDs로 먼저 해석한다 — 필드 접근이 그래프 사실이어야 필드의
-// 도달성을 dead가 말할 수 있다.
+// 도달성을 dead가 말할 수 있다. 선언을 공유하는 필드 정점은 모두 잇는다(fieldRefs).
 // 지역 선언·모듈 밖 심볼은 정점이 없으므로 외부 참조는 개수만 세어 둔다.
 func (h *harvester) refObject(obj types.Object, from string, pos *graph.Position) {
 	if obj == nil || obj.Pkg() == nil {
 		return
 	}
 	if v, ok := obj.(*types.Var); ok {
-		if id, ok := h.fieldRef(v); ok {
-			h.edge(from, id, graph.EdgeReferences, pos)
+		if ids := h.fieldRefs(v); len(ids) > 0 {
+			for _, id := range ids {
+				h.edge(from, id, graph.EdgeReferences, pos)
+			}
 			return
 		}
 	}

@@ -131,6 +131,19 @@ func (knockBase) knock() string { return "k" }
 // 단언 리터럴 인터페이스로 부른다.
 type asserted struct{ knockBase }
 
+// 다른 struct 타입으로 정의한 타입 — direct의 필드 객체를 공유한다.
+type redefined direct
+
+type genBase[T any] struct {
+	base
+	v T
+}
+
+// 제네릭 인스턴스로 정의한 타입 — genUser가 임베드한 genBase[int]와 인스턴스 필드 객체를 공유한다.
+type genDefined genBase[int]
+
+type genUser struct{ genBase[int] }
+
 func main() {
 	var g greeter = direct{}
 	g = shadow{}
@@ -149,6 +162,9 @@ func main() {
 	_ = p.ping()
 	var a any = asserted{}
 	_ = a.(interface{ knock() string }).knock()
+	g = redefined{}
+	g = genUser{}
+	_ = genDefined{}
 	_, _, _, _, _, _ = g, t, w, e, ambiguous{}, idle{}
 }
 `,
@@ -189,6 +205,9 @@ func typeFieldEdges(doc *graph.Document) []string {
 // 나왔다. 가려진 승격(shadow)·모호한 승격(ambiguous)·인터페이스에 쓰이지 않는 승격(idle, mixed의 quiet)에는
 // 간선이 없고, 여러 단계 승격은 단계마다 자기 소유 타입에서 긋는다. 이름 없는 모듈 인터페이스(함수 안 선언,
 // 단언 리터럴)는 그 인터페이스로 메서드를 부르는 지점에서 판정해, 부르지 않은 메서드(pong)의 임베드도 잇는다.
+// 필드 객체를 공유하는 타입(type redefined direct, type genDefined genBase[int])도 각 소유 타입이 자기 필드만
+// 가리킨다 — 필드 객체로 ID를 찾던 때는 direct → (redefined).base, genBase → (genDefined).base처럼 남의 필드를
+// 가리켜, dead가 그 필드를 세지 않은 채 보고에서 뺐다.
 func TestPromotedInterfaceFieldsAreReferencedByOwner(t *testing.T) {
 	dir := promotionFixture(t)
 	doc, err := Load(Options{Dir: dir, Level: graph.LevelSymbol})
@@ -199,6 +218,9 @@ func TestPromotedInterfaceFieldsAreReferencedByOwner(t *testing.T) {
 	want := []string{
 		m + "asserted -> " + m + "(asserted).knockBase",
 		m + "direct -> " + m + "(direct).base",
+		m + "genBase -> " + m + "(genBase).base",
+		m + "genDefined -> " + m + "(genDefined).base",
+		m + "genUser -> " + m + "(genUser).genBase",
 		m + "holder -> " + m + "(holder).greeter",
 		m + "instance -> " + m + "(instance).gen",
 		m + "local -> " + m + "(local).pingBase",
@@ -206,6 +228,7 @@ func TestPromotedInterfaceFieldsAreReferencedByOwner(t *testing.T) {
 		m + "mid -> " + m + "(mid).loud",
 		m + "mixed -> " + m + "(mixed).base",
 		m + "outer -> " + m + "(outer).mid",
+		m + "redefined -> " + m + "(redefined).base",
 		m + "sealed -> " + m + "(sealed).Base",
 		m + "wrapped -> " + m + "(wrapped).error",
 		m + "writer -> " + m + "(writer).Buffer",
