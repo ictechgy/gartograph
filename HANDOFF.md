@@ -224,14 +224,15 @@
     `Selection.Index()` 경로를 따라, 경로의 임베드 필드를 그 필드를 선언한 명명 타입에서 위치 없는 references로 긋는다.
     정점 사실(satisfies처럼)이 아니라 문서 간선으로 둔 이유: 필드는 나가는 간선이 없어 순환이 생기지 않고(AGENTS가
     satisfies를 간선으로 긋지 말라는 이유가 여기엔 없다), 필드를 지우면 struct의 메서드 집합이 바뀌므로 `impact`·`query`도
-    봐야 하는 실제 의존이다. 간선은 늘 "타입 → 자기 필드" 모양이라 `analysis.PromotionOnlyFields`가 이 간선으로만 산 필드를
+    봐야 하는 실제 의존이다. 필드 ID를 그 단계의 소유 타입에서 만들어(`fieldOf`, 아래 리뷰 후속) 간선은 늘 "타입 → 자기
+    필드" 모양이고, 그래서 `analysis.PromotionOnlyFields`가 이 간선으로만 산 필드를
     세어 dead limitation(`N embedded fields count as reachable only because …`)으로 낸다 — 규칙이 struct가 실제로 그
     인터페이스로 쓰이는지 보지 않는 과대 근사라서다.
   - 회귀 테스트: `source/promotion_test.go`(간선 집합을 정확히 — 가려진·모호한·인터페이스에 안 쓰이는 승격은 간선 없음,
     type 레벨 무변화), `analysis/promotion_test.go`(셈: 도달하지 않은 출발점의 이름 접근, 루트, 다른 타입의 이름 접근,
     contains, 충돌 접미사), `cli/promotion_test.go`(CLI 텍스트·JSON과 MCP가 같은 limitation). main의 코드로 셋 다 실패하고
     (analysis는 빌드 실패), 스크래치 사본의 변이 열다섯이 모두 잡힌다.
-  - 대조: 스크래치 사본의 main 바이너리와 같은 입력으로 비교했다(x/mod v0.41.0·x/sync v0.23.0·x/text v0.42.0·x/net v0.59.0·
+  - 대조(`5fd7044` 시점 — 리뷰 후속 뒤의 수는 아래): 스크래치 사본의 main 바이너리와 같은 입력으로 비교했다(x/mod v0.41.0·x/sync v0.23.0·x/text v0.42.0·x/net v0.59.0·
     x/crypto v0.57.0·x/tools v0.50.0·pgx v5.11.0, 이 저장소는 같은 트리). type 레벨 문서와 `cycles --level symbol` JSON은
     바이트가 같고, 심볼 문서는 정점·기존 간선·limitation이 같고 이 간선만 더해진다(x/tools 110, x/text 52, x/net 45,
     x/crypto 23, x/mod 7, pgx 1, x/sync·이 저장소 0 — 이 저장소는 `--tests` 문서도 같다). dead에서 빠진 것은 모두 필드,
@@ -245,6 +246,34 @@
     `GOFLAGS=-timeout=90m`), `Scripts/verify-cli-contract.sh` OK, 자기 분석 dead 12건(main 바이너리와 목록·루트 3이 같다)·
     rules `--strict` 0·cycles package/type/symbol `--strict` 0, conformance drift current(isthmus `c76e105`). Windows·macOS
     테스트는 CI에서만 돈다. 독립 리뷰(GLM `packet-ask`)는 이 환경에 없어 실행하지 못했다.
+  - PR #62 독립 리뷰 후속(같은 브랜치, `5fd7044` 위 — 리뷰 fixture f1–f6):
+    - 차단 문제: 승격 간선이 남의 필드를 가리켰다. `fieldIDs`가 필드 객체(`*types.Var`) 하나에 ID 하나만 남겼는데
+      `type T2 T1`은 T1의 필드 객체를, `type H G[int]`은 같은 패키지의 `G[int]` 인스턴스 필드 객체를 공유해 나중에 만든
+      타입의 ID가 이겼다. 그래서 `T1 → (T2).base` 같은 간선이 생겼고 `PromotionOnlyFields`가 그 필드를 이름 접근으로 쳐
+      limitation 없이 보고에서 뺐다(f1: `(T2).base`가 수 없이 빠짐, f3: 둘이 빠졌는데 수 1이고 `(G).base`는 여전히
+      보고). 이제 승격 간선의 필드 ID는 그 단계의 소유 타입에서 만들고, 그 필드 객체가 실제로 가진 ID일 때만 쓴다
+      (`fieldOf`). main → 지금: f1 2 → 0 보고·수 2, f3 7 → 4·수 3, f2 14 → 6·수 8, f6 4 → 2·수 2(빠진 수 = 수).
+    - 같은 원인의 기존 버그(f5, main부터): 이름 있는 접근도 나중에 쓴 ID로만 기록돼 `t := T1{}; _ = t.base`가
+      `(T2).base`가 되고 실제로 읽힌 `(T1).base`가 보고됐다. 소유 타입별로 가르면(owner-aware) 다른 정점이 새로 보고된다
+      — main은 읽힌 `(T1).base`를, owner-aware는 `(T2).base`를 내는데 그 줄은 T1으로 읽혀 지울 수 없다. 그래서 이름
+      있는 접근은 선언을 공유하는 정점 모두를 잇는다(`fieldRefs`) — main 대비 보고는 줄기만 한다. 코퍼스 수(앞 수정만
+      든 빌드 대비)는 CHANGELOG Fixed 둘째 항목에 있다. 그중 pgx `pgconn.Notice` 18개는 Notice로는 읽히지 않고 `PgError`로 읽히는 같은 선언이라 정점 단위 사실로는
+      참이었던 몫이다(아래 남은 일).
+    - 사소한 것: limitation 문장을 중간 단계에도 맞게 고쳤다(f6의 `(mid).loud`는 mid가 아니라 outer가 two를 구현해
+      산다). `dead --explain`은 승격 간선 걸음에 `(interface promotion: …)`을 단다 — 외부 디스패치 표시와 같은 꼴의
+      설명 덧붙임이고 경로·다른 줄은 그대로다. "구현 메서드가 도달할 때만" 좁히는 후보는 남은 일에 적었다.
+    - 테스트: `source/promotion_test.go`에 `type redefined direct`·`type genDefined genBase[int]`, 새
+      `source/sharedfields_test.go`(선택자·키 리터럴·위치 리터럴·승격 경유 임베드·제네릭 인스턴스·keep 표지),
+      `cli/promotion_test.go`에 explain 표시 — 셋 다 `5fd7044`에서 실패한다. 스크래치 사본 변이 스물넷(앞 열다섯과
+      공유 선언·소유 타입 ID·explain 표시 변이 아홉)이 모두 잡힌다.
+    - 대조(main, 앞 수정만 든 빌드, 지금 — 한 번 수확한 심볼 문서에서 dead·`--retain-public`·cycles를 다시 셌다): 승격
+      수정의 몫은 `5fd7044` 시점과 같다(위 수, 빠진 수 = 수). 지금 바이너리의 심볼 문서는 main과 정점·기존 간선·문서
+      limitation이 같고, 더해진 간선은 자기 필드 승격 간선과 공유 선언 접근의 references뿐이다(pgx 1 + 182, x/text
+      52 + 281, x/net 45 + 26, x/tools 110, x/crypto 23, x/mod 7). type 레벨 문서와 `cycles --level symbol` JSON은 바이트가
+      같다. 이 저장소 심볼 문서(`--tests` 포함)는 같은 트리에서 main과 바이트가 같다.
+    - 검증(이 트리): `go vet`·gofmt 통과, `Scripts/coverage.sh` 92.9%(패키지 여섯 모두 ok), `Scripts/verify-cli-contract.sh`
+      OK, 자기 분석 dead 12건(main과 목록·루트 3이 같다)·rules `--strict` 0·cycles package/type/symbol `--strict` 0,
+      conformance drift current.
 
 ## 검증 방법
 
@@ -361,6 +390,14 @@ node ../isthmus/scripts/conformance-drift.mjs gartograph=.   # 벤더링 사본 
     같은 쪽). x/crypto autocert `lockedMathRand.Mutex`처럼 쓰는 메서드가 도달하지 않아도 struct가 `sync.Locker`를 구현하면
     살아난다 — 그 수는 dead limitation으로 센다. 좁히려면 변환 지점 사실이 필요하다(보존 범위를 좁히는 변경이라 반대
     코퍼스 증거와 함께).
+  - 선언을 공유하는 필드 정점(`type T2 T1`·`type H G[int]`)은 한 타입으로 읽혀도 모두 산다(리뷰 후속). 정점 단위
+    사실("그 타입으로 읽은 코드가 없다")이 필요하면 이름 있는 접근을 소유 타입별 간선으로 긋고(선택자 경로·리터럴
+    타입·비교 타입은 소유 타입을 안다), 선언을 공유하는 정점은 analysis의 도달 규칙으로 함께 살리며 그 몫을 센다 —
+    pgx `pgconn.Notice` 18개가 그 경우다. 간선 의미와 limitation이 바뀌어 별도 변경이다.
+  - 좁히는 다른 후보: 구현 메서드가 도달할 때만 필드를 살린다. 지금은 struct의 인터페이스 구현이 unreachable 메서드에
+    기대도 필드는 산다(리뷰 f6: outer가 two를 구현해 `(outer).mid`·`(mid).loud`가 사는데 two의 다른 구현 메서드
+    `(outer).other`는 unreachable로 보고된다 — 그 필드는 limitation에 든다). 메서드 → 필드 간선으로 바꾸면 되지만 승격
+    메서드는 선언 타입의 정점 하나라(여러 struct가 같은 `base.hello`를 승격) struct별로 가를 수 없어 설계가 더 필요하다.
 - 릴리스(0.12.0)와 tap 갱신은 승인된 별도 작업이다. 새 자격 증명은 만들지 않는다.
 
 ## 주의
