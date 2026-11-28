@@ -4,7 +4,7 @@
 [AGENTS.md](AGENTS.md), 이전 세션 원문(v0.2~v0.11 준비 기록·결정의 경위)은 [HANDOFF-HISTORY.md](HANDOFF-HISTORY.md)에
 있다. 이력의 "진행 중"·"다음 할 일"·수치는 당시 기록이며 현재 지시가 아니다.
 
-## 현재 상태 (2026-11-25)
+## 현재 상태 (2026-11-28)
 
 - 최신 발행본은 **v0.11.0**(태그 = main `aa69cc7`, GitHub Release 자산 6개). Homebrew tap은 `HOMEBREW_TAP_TOKEN`이
   없어 수동으로 0.11.0에 맞췄다 — 절차는 [RELEASING.md](RELEASING.md)의 "Homebrew tap 수동 갱신".
@@ -149,7 +149,7 @@
     x/text의 graph(심볼)·dead JSON은 main 바이너리와 바이트가 같다(규칙 파일이 없는 입력). Windows·macOS 테스트는
     CI에서만 돈다. 독립 리뷰(GLM `packet-ask`)는 이 환경에 없어 실행하지 못했다.
 
-- 브랜치 `ccr-37904670-hxdjsx`(PR #61, 2026-11-25, main `20c4479` 기준, 머지 전 — squash 머지되면 PR 번호로 찾는다).
+- PR #61(2026-11-25, squash 머지 `fd328a9`, main `20c4479` 기준 브랜치였다 — 아래 해시는 머지 전 브랜치 커밋이라 main에 없다).
   둘을 고쳤다(CHANGELOG Fixed 첫 두 항목 — 둘째는 리뷰 후속이다). 첫째를 찾은 방법: 자기 분석 심볼 문서에서 `export.JSON → graph.(Document).Sort` references
   간선의 위치가 같은 식 `d.Sort()`의 두 열(18:2·18:4)이었다.
   - 선택자 `x.Sel` 하나를 참조 지점 둘로 기록했다. `selectorEdge`가 선택자 시작으로 기록한 뒤 `ast.Inspect`가 Sel 식별자로
@@ -211,6 +211,131 @@
       5722, `--tests` 9900개·24772 → 15726, 실제 모듈 7개는 위 `5065cfa` 시점 수와 같다). `5065cfa` 대비 문서는 수 문장 밖이
       같다(이 저장소 type·symbol·`--pattern ./cli`, 실제 모듈 7개 type·symbol). Windows·macOS 테스트는 CI에서만 돈다.
 
+- 브랜치 `ccr-37904670-hxdjsx`(라운드 6, 2026-11-28, main `fd328a9` 기준, 머지 전 — squash 머지되면 PR 번호로 찾는다).
+  하나를 고쳤다(CHANGELOG Fixed 첫 항목). 찾은 방법: 적대 fixture(값 임베드·포인터 임베드·제네릭·별칭·봉인 인터페이스·
+  universe `error`·여러 단계 승격)에서 dead 필드 보고를 staticcheck v0.8.2 U1000(rule 6.3 "embedded fields that help
+  implement interfaces")과 대조했다.
+  - 인터페이스를 임베드 필드의 승격 메서드로 구현하는 struct의 그 필드가 unreachable로 나왔다 — 인터페이스 호출은 필드
+    이름을 적지 않아 references가 없었다. gRPC `Unimplemented…Server` 값 임베드, x/text의 `transform.NopResetter`
+    스물여덟 곳, x/tools `go/ssa`의 `anInstruction`·signature-fuzzer의 믹스인이 그 모양이고, 지우면 컴파일되지 않는다
+    (fixture 열셋과 코퍼스 셋을 실제로 지워 `go vet`이 `does not implement`로 실패함을 확인했다).
+  - 고친 방식: `source/promotion.go` — 구현 판정 지점 셋(`implementsEdges` 모듈 명명 인터페이스, `markTypeDispatch` 모듈
+    밖 인터페이스, `instanceImplementers` 이름 없는 모듈 인터페이스의 호출 지점)에서 인터페이스 메서드마다 고른 구현의
+    `Selection.Index()` 경로를 따라, 경로의 임베드 필드를 그 필드를 선언한 명명 타입에서 위치 없는 references로 긋는다.
+    정점 사실(satisfies처럼)이 아니라 문서 간선으로 둔 이유: 필드는 나가는 간선이 없어 순환이 생기지 않고(AGENTS가
+    satisfies를 간선으로 긋지 말라는 이유가 여기엔 없다), 필드를 지우면 struct의 메서드 집합이 바뀌므로 `impact`·`query`도
+    봐야 하는 실제 의존이다. 필드 ID를 그 단계의 소유 타입에서 만들어(`fieldOf`, 아래 리뷰 후속) 간선은 늘 "타입 → 자기
+    필드" 모양이고, 그래서 `analysis.InferredFieldRetention`(처음 이름 `PromotionOnlyFields`)이 이 간선으로만 산 필드를
+    세어 dead limitation(`N embedded fields count as reachable only because …`)으로 낸다 — 규칙이 struct가 실제로 그
+    인터페이스로 쓰이는지 보지 않는 과대 근사라서다.
+  - 회귀 테스트: `source/promotion_test.go`(간선 집합을 정확히 — 가려진·모호한·인터페이스에 안 쓰이는 승격은 간선 없음,
+    type 레벨 무변화), `analysis/promotion_test.go`(셈: 도달하지 않은 출발점의 이름 접근, 루트, 다른 타입의 이름 접근,
+    contains, 충돌 접미사), `cli/promotion_test.go`(CLI 텍스트·JSON과 MCP가 같은 limitation). main의 코드로 셋 다 실패하고
+    (analysis는 빌드 실패), 스크래치 사본의 변이 열다섯이 모두 잡힌다.
+  - 대조(`5fd7044` 시점 — 리뷰 후속 뒤의 수는 아래): 스크래치 사본의 main 바이너리와 같은 입력으로 비교했다(x/mod v0.41.0·x/sync v0.23.0·x/text v0.42.0·x/net v0.59.0·
+    x/crypto v0.57.0·x/tools v0.50.0·pgx v5.11.0, 이 저장소는 같은 트리). type 레벨 문서와 `cycles --level symbol` JSON은
+    바이트가 같고, 심볼 문서는 정점·기존 간선·limitation이 같고 이 간선만 더해진다(x/tools 110, x/text 52, x/net 45,
+    x/crypto 23, x/mod 7, pgx 1, x/sync·이 저장소 0 — 이 저장소는 `--tests` 문서도 같다). dead에서 빠진 것은 모두 필드,
+    새 보고 0, 빠진 수 = 새 limitation 수: 기본 x/tools 2386 → 2351, x/text 4526 → 4495, x/net 3960 → 3953, x/crypto
+    3663 → 3662, `--retain-public` x/tools 57 → 28, x/text 1268 → 1266, `--algo rta`도 같은 수(x/tools 2242 → 2207 등).
+    빠진 필드에는 실제로 쓰이지 않는 것도 있다(x/crypto autocert `lockedMathRand.Mutex` — 읽는 메서드 `int63n`이 도달하지
+    않는다). 이름 없는 모듈 인터페이스 판정 지점(`instanceImplementers`)은 코퍼스에서 간선을 더하지 않았다(그 훅 전후
+    문서 바이트 같음) — fixture로만 검증했다. x/tools 심볼 수확 사용자 CPU는 main 5.8–6.2초, 이 브랜치 5.8–6.2초(세 번씩,
+    부하 평균 20~30)로 차이가 잡히지 않는다.
+  - 검증: `go vet`·gofmt 통과, `Scripts/coverage.sh` 92.9%(기준 90%, 패키지 여섯 모두 ok — 부하 평균 20~30이라
+    `GOFLAGS=-timeout=90m`), `Scripts/verify-cli-contract.sh` OK, 자기 분석 dead 12건(main 바이너리와 목록·루트 3이 같다)·
+    rules `--strict` 0·cycles package/type/symbol `--strict` 0, conformance drift current(isthmus `c76e105`). Windows·macOS
+    테스트는 CI에서만 돈다. 독립 리뷰(GLM `packet-ask`)는 이 환경에 없어 실행하지 못했다.
+  - PR #62 독립 리뷰 후속(같은 브랜치, `5fd7044` 위 — 리뷰 fixture f1–f6):
+    - 차단 문제: 승격 간선이 남의 필드를 가리켰다. `fieldIDs`가 필드 객체(`*types.Var`) 하나에 ID 하나만 남겼는데
+      `type T2 T1`은 T1의 필드 객체를, `type H G[int]`은 같은 패키지의 `G[int]` 인스턴스 필드 객체를 공유해 나중에 만든
+      타입의 ID가 이겼다. 그래서 `T1 → (T2).base` 같은 간선이 생겼고 당시의 `PromotionOnlyFields`가 그 필드를 이름 접근으로 쳐
+      limitation 없이 보고에서 뺐다(f1: `(T2).base`가 수 없이 빠짐, f3: 둘이 빠졌는데 수 1이고 `(G).base`는 여전히
+      보고). 이제 승격 간선의 필드 ID는 그 단계의 소유 타입에서 만들고, 그 필드 객체가 실제로 가진 ID일 때만 쓴다
+      (`fieldOf`). main → 지금: f1 2 → 0 보고·수 2, f3 7 → 4·수 3, f2 14 → 6·수 8, f6 4 → 2·수 2(빠진 수 = 수).
+    - 같은 원인의 기존 버그(f5, main부터): 이름 있는 접근도 나중에 쓴 ID로만 기록돼 `t := T1{}; _ = t.base`가
+      `(T2).base`가 되고 실제로 읽힌 `(T1).base`가 보고됐다. 소유 타입별로 가르면(owner-aware) 다른 정점이 새로 보고된다
+      — main은 읽힌 `(T1).base`를, owner-aware는 `(T2).base`를 내는데 그 줄은 T1으로 읽혀 지울 수 없다. 그래서 이름
+      있는 접근은 선언을 공유하는 정점 모두를 잇는다(`fieldRefs`) — main 대비 보고는 줄기만 한다. 이 시점(`aa5e201`)에는
+      자기 타입으로는 읽히지 않고 다른 타입으로만 읽힌 정점(pgx `pgconn.Notice` 18개 — 정점 단위로는 참이던 보고)이
+      세지 않은 채 빠졌다 — 아래 계수 후속에서 센다.
+    - 사소한 것: limitation 문장을 중간 단계에도 맞게 고쳤다(f6의 `(mid).loud`는 mid가 아니라 outer가 two를 구현해
+      산다). `dead --explain`은 승격 간선 걸음에 `(interface promotion: …)`을 단다 — 외부 디스패치 표시와 같은 꼴의
+      설명 덧붙임이고 경로·다른 줄은 그대로다. "구현 메서드가 도달할 때만" 좁히는 후보는 남은 일에 적었다.
+    - 테스트: `source/promotion_test.go`에 `type redefined direct`·`type genDefined genBase[int]`, 새
+      `source/sharedfields_test.go`(선택자·키 리터럴·위치 리터럴·승격 경유 임베드·제네릭 인스턴스·keep 표지),
+      `cli/promotion_test.go`에 explain 표시 — 셋 다 `5fd7044`에서 실패한다. 스크래치 사본 변이 스물넷(앞 열다섯과
+      공유 선언·소유 타입 ID·explain 표시 변이 아홉)이 모두 잡힌다.
+    - 대조(`aa5e201` 시점 — main, 앞 수정만 든 빌드, 그 머리 — 한 번 수확한 심볼 문서에서 dead·`--retain-public`·cycles를 다시 셌다): 승격
+      수정의 몫은 `5fd7044` 시점과 같다(위 수, 빠진 수 = 수). 지금 바이너리의 심볼 문서는 main과 정점·기존 간선·문서
+      limitation이 같고, 더해진 간선은 자기 필드 승격 간선과 공유 선언 접근의 references뿐이다(pgx 1 + 182, x/text
+      52 + 281, x/net 45 + 26, x/tools 110, x/crypto 23, x/mod 7). type 레벨 문서와 `cycles --level symbol` JSON은 바이트가
+      같다. 이 저장소 심볼 문서(`--tests` 포함)는 같은 트리에서 main과 바이트가 같다.
+    - 검증(`aa5e201`): `go vet`·gofmt 통과, `Scripts/coverage.sh` 92.9%(패키지 여섯 모두 ok), `Scripts/verify-cli-contract.sh`
+      OK, 자기 분석 dead 12건(main과 목록·루트 3이 같다)·rules `--strict` 0·cycles package/type/symbol `--strict` 0,
+      conformance drift current.
+  - 계수 후속(`aa5e201` 위, 코디네이터 결정 — "참이던 보고가 세지 않은 채 사라지면 안 된다"): 공유 선언으로만 사는
+    필드를 센다. 공유 정점 모두를 잇는 방식은 그대로다.
+    - 간선 표시: `Edge.Shared`(`shared: true`) — 그 필드 정점을 자기 타입으로 읽은 지점이 없고 선언을 공유하는 다른
+      타입으로 읽은 지점에서만 나온 references다. 같은 관계에 자기 타입으로 읽은 지점이 하나라도 있으면 빠진다(수확의
+      간선 병합과 `Document.Sort` 모두 Candidate와 같은 규칙). 수확은 이름 있는 접근마다 코드가 거친 타입을 안다:
+      선택자는 선택 경로의 마지막 struct(`selectionFieldOwner`), 승격 경유 임베드는 그 단계의 타입, 키 리터럴은 리터럴
+      타입(키 식별자를 여기서 기록하고 identEdge가 다시 긋지 않게 표시), 위치 리터럴·`==`는 펼치는 타입 —
+      `fieldAccess`가 그 타입의 정점을 확정, 나머지를 공유로 긋는다. 소유 타입이 이름 없는 struct면 모두 공유, 소유
+      타입을 모르는 지점(지금은 없다)은 공유 정점이 있으면 모두 공유로 둬 세는 쪽에 둔다.
+    - 셈: `analysis.InferredFieldRetention`이 승격 수와 공유 수를 한 번에 겹치지 않게 센다 — 도달한 출발점에서 오는
+      확정 이름 접근이 있거나 루트면 세지 않고, 승격 간선이 있으면 승격 수, 공유 간선만 있으면 공유 수다. dead(CLI·
+      MCP)가 `N fields count as reachable only because another type that shares their declaration (type T2 T1, type H
+      G[int]) uses them; no reachable code names them through their own type`를 단다(재리뷰 후 문구 — 아래).
+      `dead --explain`은 공유 걸음에 `(shared declaration: this step names it through another type that shares its
+      declaration)`을 단다(재리뷰 후 문구). 필드 keep 표지는 공유 정점 모두를
+      루트로 둔다 — 표지가 붙은 줄이 모두의 선언이라 명시한 보존이고, 루트는 세지 않는다.
+    - 코퍼스(main, 승격 수정만 든 빌드, 이 머리 — 같은 방식으로 다시 쟀다, CHANGELOG Fixed 둘째 항목): 공유 선언 수정이
+      뺀 보고 = 자기 타입으로 읽히는 필드(전에 거짓, 세지 않음) + 공유 간선으로만 사는 필드(셈)이고 남는 것은 없다 — pgx
+      기본 54 = 36 + 18(`pgconn.Notice`), `--retain-public` 17 = 17 + 0, x/net 9 = 9 + 0, 12 = 10 + 2(`http2.bufferedWriter`),
+      x/text 8 = 8 + 0, 7 = 7 + 0. 새 수는 그 셈한 몫에 더해 예전에 잘못 붙은 간선으로 살아 있어 보고도 계수도 없던 필드를
+      함께 센다(그 간선이 이제 `shared: true`를 얻는다): pgx 54 = 18 + 36(`pgproto3.NoticeResponse` 19, `connRow` 17),
+      17 = 0 + 17, x/net 8 = 0 + 8(`http3.transportResponseBody`), 11 = 2 + 9, x/text 5 = 0 + 5, 4 = 0 + 4, x/crypto
+      16 = 0 + 16(모듈 밖 struct로 정의한 `acme.certOptTemplate`·`ssh.ecdsaPublicKey`·`ssh.rsaPublicKey`). 그래서 "공유
+      수정의 빠진 수 − 거짓이던 보고 = 새 수"는 잘못 붙은 간선의 몫만큼 성립하지 않는다 — 그 몫은 줄어든 보고가 아니라
+      예전부터 세지 않던 보존이다. 승격 수는 앞 빌드와 같다(승격과 공유 간선을 함께 가진 필드는 코퍼스에 없다). 셈은
+      dead 보고와 대조 스크립트의 같은 분류로 맞췄다(모든 모듈·두 모드에서 같은 값).
+    - 테스트: `source/sharedfields_test.go`(확정·공유 표시, 두 타입으로 읽는 함수에서 공유 표시가 빠짐),
+      `analysis/promotion_test.go`의 `TestInferredFieldRetention`(공유만·자기 타입으로도 읽힘·도달 안 한 출발점·루트·
+      승격과 겹침), `graph/graph_test.go`의 `TestSortMergesShared`, `cli/promotion_test.go`의
+      `TestDeadCountsSharedDeclarationFields`(pgconn `Notice` 꼴: PgError로만 읽힌 `(Notice).Message`는 세고 Notice로도
+      읽힌 `Detail`은 세지 않으며 아무도 읽지 않는 `Code`는 둘 다 보고, CLI·JSON·MCP 같은 값, explain 표시) —
+      `aa5e201`에서 실패한다(source·graph는 빌드 실패). 변이 서른다섯(앞 스물넷 중 구조가 바뀐 셋을 같은 뜻의 다섯으로
+      바꾸고, 공유 표시·병합·셈·소유 타입·explain·CLI 줄 변이 아홉을 더함)이 모두 잡힌다.
+    - 검증(`ad31d3b`): `go vet`·gofmt 통과, `Scripts/coverage.sh` 92.9%(패키지 여섯 모두 ok), `Scripts/verify-cli-contract.sh`
+      OK, 자기 분석 dead 12건(main과 목록·루트 3이 같다)·rules `--strict` 0·cycles package/type/symbol `--strict` 0, 이
+      저장소 심볼 문서(`--tests`)는 같은 트리에서 main과 바이트가 같다, conformance drift current. 리뷰 fixture: f1 0 보고·
+      승격 수 2, f2 6·8, f3 4·3, f4 0, f5 0·공유 수 1(`(T2).base` — T1으로만 읽힌다), f6 2·2, f1에 `use(T1{})` 0·2.
+  - 재리뷰 후속(`ad31d3b` 위, fixture g1–g4 — 차단 문제 없음, 고칠 것 하나와 사소한 것 넷):
+    - explain의 공유 표시가 필드 전체에 대한 거짓 문장이었다: "named only through another type"인데 `IsSharedStep`은 고른
+      경로의 간선 하나만 본다(g2: `f`가 P1으로, 도달하는 `h`가 P2로 `p`를 읽는데 짧은 경로 `main → f → (P2).p`에 그 문구가
+      붙었다). 경로 선택은 그대로 두고 문구를 걸음 단위로 바꿨다(`this step names it through another type that shares its
+      declaration`) — 경로 선택을 바꾸면 explain 계약이 흔들린다.
+    - 함수 안에서 패키지 타입과 같은 이름·같은 struct로 정의한 타입(g4: `func localRead() { type A2 B1 }`)으로 읽은 필드가
+      패키지 `(A2).s`로의 확정 간선이 됐다 — 그 지역 타입은 필드 객체를 공유하고 ID 문자열도 같다. 그래서 `(A2).s`가 세지
+      않은 채 빠졌다(거짓 간선이고 "모든 빠진 보고는 거짓이었거나 센다"를 깼다). 이제 `fieldOf`가 함수 안 타입이면
+      false를 돌려(`declaredInFunction`) 모든 정점이 공유 관계다 — g4는 0 보고·공유 수 1 → 2, g2는 공유 수 2 → 3(지역
+      `S2`). `fieldOf` 주석의 "함수 안 타입은 필드 객체가 달라 걸러진다"도 고쳤다(같은 struct로 정의하면 공유한다).
+    - 사소한 것: limitation 문장을 "no reachable code names them"으로(g1: 도달하지 않는 `deadA`의 읽기는 자기 타입 읽기로
+      치지 않는다 — 셈은 원래 그랬고 문장만 틀렸다). `G[int]` 묶임은 `H`와 같은 패키지 안의 `G[int]`에만 해당한다(g3:
+      다른 패키지의 `gen.G[int]` 읽기는 `(H).V`를 묶지 않아 보고된다 — 안전한 쪽) — README·README.ko·CHANGELOG에 밝혔다.
+      PR 본문의 "key names 안 바뀜"은 "기존 키는 안 바뀜"으로.
+    - 테스트: `source/sharedfields_test.go`의 `TestFunctionLocalDefinedTypeIsNotThePackageType`(g4), `cli/promotion_test.go`의
+      `TestExplainSharedStepIsPerStep`(g2 — 보고·셈 없음과 걸음 문구), 새 문구로 바꾼 CLI 기대값, analysis 셈에 "자기 타입
+      읽기가 도달하지 않는 함수뿐인 필드는 공유 수"(s6) — 앞 둘은 `ad31d3b`에서 실패하고 지역 타입 거르기를 빼는 변이가
+      잡힌다.
+    - 대조: 리뷰 fixture f1–f6은 앞 머리와 같고, g1 6 보고·공유 6, g2 2·3, g3 1(`(H).V`)·0, g4 0·2 — 리뷰 `classify.py`로
+      빠진 보고는 모두 확정 이름 접근(거짓이던 보고) 아니면 공유 수에 들고 어느 쪽도 아닌 것은 0이다. 코퍼스 확인(pgx·
+      x/text): 심볼 문서가 `ad31d3b`와 바이트가 같고 보고·수가 같다(limitation 문장만 바뀜) — g4 꼴은 그 둘에 없다.
+    - 검증(이 트리): `go vet`·gofmt 통과, `Scripts/coverage.sh` 92.9%(패키지 여섯 모두 ok), `Scripts/verify-cli-contract.sh`
+      OK, 자기 분석 dead 12건(main과 목록·루트 3이 같다)·rules `--strict` 0·cycles package/type/symbol `--strict` 0, 이
+      저장소 심볼 문서(`--tests`)는 같은 트리에서 main과 바이트가 같다, conformance drift current.
+
 ## 검증 방법
 
 ```sh
@@ -227,7 +352,7 @@ node ../isthmus/scripts/conformance-drift.mjs gartograph=.   # 벤더링 사본 
 - `go.mod`가 Go 1.27.1을 요구한다. 오래된 go가 PATH에 있으면 `GOTOOLCHAIN=auto`가 받아 오지만,
   `verify-cli-contract.sh`가 띄우는 바이너리는 PATH의 go로 `go list`를 부르므로 1.27.1을 PATH 앞에 둔다
   (`PATH="$(go env GOROOT)/bin:$PATH"`).
-- 자기 분석 `dead`는 `--strict` 없이 근거만 본다(CI도 같다). 2026-11-25 기준 12건(11-03·11-15·11-22와 같다) — 테스트에서만
+- 자기 분석 `dead`는 `--strict` 없이 근거만 본다(CI도 같다). 2026-11-28 기준 12건(11-03·11-15·11-22·11-25와 같다) — 테스트에서만
   쓰는 공개 함수(`analysis.DependencyReachable` 등), `internal/testutil`, 직렬화 태그 필드다. 지우라는 뜻이 아니다.
   전부 exported라 `--retain-public`이면 0건이 된다(결정 기록).
   수가 늘면 테스트 전용 코드가 제품 파일에 들어온 것인지 먼저 본다(스코프 적용 오라클은 그래서
@@ -318,6 +443,22 @@ node ../isthmus/scripts/conformance-drift.mjs gartograph=.   # 벤더링 사본 
   표시가 없다). 함수 타입 파라미터 제약을 넓히는 변경(`F[T C]` → `F[T any]`)은 `no longer references C`로 breaking이다
   (apidiff 호환). 놓치는 breaking(apidiff는 잡는다): 별칭 → 정의 타입(`type A = B` → `type A B`), `F(T)` → `F(*T)`, 값 →
   포인터 리시버, 공개 변수의 비공개 인터페이스 타입이 메서드를 얻는 경우 — 시그니처 참조 집합만 보는 휴리스틱의 범위다.
+- 승격 간선(라운드 6 브랜치)의 남은 공백과 과대 근사:
+  - 이름 없는 모듈 인터페이스(단언 리터럴·함수 안 선언)가 변환이나 comma-ok 단언에만 쓰이고 그 인터페이스로 메서드를
+    부르는 지점이 없으면 구현 판정 지점이 없어 임베드 필드가 지금처럼 unreachable로 나온다(그 필드의 승격 메서드도 함께
+    보고된다 — staticcheck U1000은 둘 다 쓰인 것으로 본다). 메우려면 구체 타입 → 인터페이스 변환 지점을 수확해야 한다.
+  - 규칙은 struct가 인터페이스를 그 필드로 "구현한다"만 보고 실제로 그 인터페이스로 쓰이는지는 보지 않는다(CHA·satisfies와
+    같은 쪽). x/crypto autocert `lockedMathRand.Mutex`처럼 쓰는 메서드가 도달하지 않아도 struct가 `sync.Locker`를 구현하면
+    살아난다 — 그 수는 dead limitation으로 센다. 좁히려면 변환 지점 사실이 필요하다(보존 범위를 좁히는 변경이라 반대
+    코퍼스 증거와 함께).
+  - 가능한 개선: 선언을 공유하는 필드 정점(`type T2 T1`·`type H G[int]`)은 한 타입으로 읽혀도 모두 살고 그 몫은
+    limitation으로 센다(리뷰 후속). 정점 단위 사실("그 타입으로 읽은 코드가 없다")로 보고하려면 이름 있는 접근을 소유
+    타입별 간선으로만 긋고, 공유 정점은 analysis의 도달 규칙으로 함께 살리는 방식이 있다 — 간선 의미가 바뀌어 별도
+    변경이다.
+  - 좁히는 다른 후보: 구현 메서드가 도달할 때만 필드를 살린다. 지금은 struct의 인터페이스 구현이 unreachable 메서드에
+    기대도 필드는 산다(리뷰 f6: outer가 two를 구현해 `(outer).mid`·`(mid).loud`가 사는데 two의 다른 구현 메서드
+    `(outer).other`는 unreachable로 보고된다 — 그 필드는 limitation에 든다). 메서드 → 필드 간선으로 바꾸면 되지만 승격
+    메서드는 선언 타입의 정점 하나라(여러 struct가 같은 `base.hello`를 승격) struct별로 가를 수 없어 설계가 더 필요하다.
 - 릴리스(0.12.0)와 tap 갱신은 승인된 별도 작업이다. 새 자격 증명은 만들지 않는다.
 
 ## 주의

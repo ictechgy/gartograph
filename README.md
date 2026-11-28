@@ -643,6 +643,37 @@ timeout, `ulimit`, or a container.
   named access (`x.F`, `T{F: v}`, positional literal, promotion path,
   `==`) is unreachable. Reflection, serialization, and whole-struct copies
   are invisible — the report carries that limitation when fields appear.
+  A type defined from another struct type (`type T2 T1`, or `type H G[int]`
+  from a generic instance) shares that struct's field declarations: each
+  type has its own field vertex (at the same line), and a named access
+  through either type references both vertices (for `type H G[int]`, an
+  access through `H` or through `G[int]` in `H`'s own package; `G[int]` in
+  another package, or another instance such as `G[string]`, references
+  `G`'s vertex only), since the line cannot go while one of them is read.
+  The edge to the vertex of the type the code did not go through carries
+  `shared: true` — so does every edge from a read through a type declared
+  inside a function, which has no vertex of its own. `dead` counts the
+  fields kept only by such edges (`N fields count as reachable only because
+  another type that shares their declaration … uses them; no reachable code
+  names them through their own type`), and `dead --explain` marks such a
+  step `(shared declaration: …)` — a fact about that step only; another
+  path may read the field through its own type. A keep marker on a shared
+  declaration roots every vertex of it.
+  An embedded field through which its struct implements an interface (a
+  method promoted from it is the implementation, as with a gRPC
+  `Unimplemented…Server` embedded by value or a `transform.NopResetter`) is
+  referenced by the struct type itself, so it stays alive while the struct
+  is reachable: calls through the interface name no field, yet removing the
+  field breaks the implementation. The interfaces are the module's named
+  ones, those `satisfies` knows (named interfaces of imported packages,
+  `error`, anonymous interfaces in dependency source), and module interfaces
+  with no package-scope name (assertion literals, interfaces declared in a
+  function, unnamed constraints) where a method is called through them; an
+  unnamed module interface used only in a conversion or a comma-ok assertion
+  does not count. A struct that is never used as that interface leaves the
+  field unused, so `dead` counts the fields kept only this way in a
+  limitation (`N embedded fields count as reachable only because …`), and
+  `dead --explain` marks the struct → field step `(interface promotion: …)`.
   A field finding keeps the vertex's `tagKeys`, and the report counts
   unreachable exported fields that carry struct tags in a limitation
   (encoders such as `encoding/json` skip unexported fields). Tagged fields
@@ -867,7 +898,14 @@ so reachability is unchanged.
 Edge `kind`:
 `import`/`contains`/`embeds`/`implements`/`references`/`call`/`signature`
 (signature = type references inside declaration signatures; a dependency
-edge, unlike `contains` which is ownership).
+edge, unlike `contains` which is ownership). A `references` edge with
+`shared: true` comes only from code that named the same field declaration
+through another type (`type T2 T1`, `type H G[int]`); a site through the
+field's own type drops the mark. At symbol level a struct type
+also `references` its own embedded field, with no position, when a method
+promoted through that field implements an interface method for the type (in
+a multi-level promotion each struct on the path references its own embedded
+field); fields have no outgoing edges, so these edges never form a cycle.
 
 Interface calls get CHA fan-out: an edge to the interface method *and* to
 every known implementation — over-approximation errs toward "alive" so

@@ -58,8 +58,10 @@ func dedupeEdges(edges []Edge) []Edge {
 	for i, e := range edges {
 		if i > 0 && sameEdge(e, edges[i-1]) {
 			out[len(out)-1].Positions = append(out[len(out)-1].Positions, e.Positions...)
-			// 한 지점이라도 확정 관계면 합친 관계도 확정이다.
+			// 한 지점이라도 확정 관계면 합친 관계도 확정이다. 공유 선언 관계도 같다 — 자기 타입으로 읽은
+			// 지점이 하나라도 있으면 공유 표시가 빠진다.
 			out[len(out)-1].Candidate = out[len(out)-1].Candidate && e.Candidate
+			out[len(out)-1].Shared = out[len(out)-1].Shared && e.Shared
 			continue
 		}
 		out = append(out, e)
