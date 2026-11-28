@@ -4,7 +4,7 @@
 [AGENTS.md](AGENTS.md), 이전 세션 원문(v0.2~v0.11 준비 기록·결정의 경위)은 [HANDOFF-HISTORY.md](HANDOFF-HISTORY.md)에
 있다. 이력의 "진행 중"·"다음 할 일"·수치는 당시 기록이며 현재 지시가 아니다.
 
-## 현재 상태 (2026-11-25)
+## 현재 상태 (2026-11-28)
 
 - 최신 발행본은 **v0.11.0**(태그 = main `aa69cc7`, GitHub Release 자산 6개). Homebrew tap은 `HOMEBREW_TAP_TOKEN`이
   없어 수동으로 0.11.0에 맞췄다 — 절차는 [RELEASING.md](RELEASING.md)의 "Homebrew tap 수동 갱신".
@@ -149,7 +149,7 @@
     x/text의 graph(심볼)·dead JSON은 main 바이너리와 바이트가 같다(규칙 파일이 없는 입력). Windows·macOS 테스트는
     CI에서만 돈다. 독립 리뷰(GLM `packet-ask`)는 이 환경에 없어 실행하지 못했다.
 
-- 브랜치 `ccr-37904670-hxdjsx`(PR #61, 2026-11-25, main `20c4479` 기준, 머지 전 — squash 머지되면 PR 번호로 찾는다).
+- PR #61(2026-11-25, squash 머지 `fd328a9`, main `20c4479` 기준 브랜치였다 — 아래 해시는 머지 전 브랜치 커밋이라 main에 없다).
   둘을 고쳤다(CHANGELOG Fixed 첫 두 항목 — 둘째는 리뷰 후속이다). 첫째를 찾은 방법: 자기 분석 심볼 문서에서 `export.JSON → graph.(Document).Sort` references
   간선의 위치가 같은 식 `d.Sort()`의 두 열(18:2·18:4)이었다.
   - 선택자 `x.Sel` 하나를 참조 지점 둘로 기록했다. `selectorEdge`가 선택자 시작으로 기록한 뒤 `ast.Inspect`가 Sel 식별자로
@@ -211,6 +211,41 @@
       5722, `--tests` 9900개·24772 → 15726, 실제 모듈 7개는 위 `5065cfa` 시점 수와 같다). `5065cfa` 대비 문서는 수 문장 밖이
       같다(이 저장소 type·symbol·`--pattern ./cli`, 실제 모듈 7개 type·symbol). Windows·macOS 테스트는 CI에서만 돈다.
 
+- 브랜치 `ccr-37904670-hxdjsx`(라운드 6, 2026-11-28, main `fd328a9` 기준, 머지 전 — squash 머지되면 PR 번호로 찾는다).
+  하나를 고쳤다(CHANGELOG Fixed 첫 항목). 찾은 방법: 적대 fixture(값 임베드·포인터 임베드·제네릭·별칭·봉인 인터페이스·
+  universe `error`·여러 단계 승격)에서 dead 필드 보고를 staticcheck v0.8.2 U1000(rule 6.3 "embedded fields that help
+  implement interfaces")과 대조했다.
+  - 인터페이스를 임베드 필드의 승격 메서드로 구현하는 struct의 그 필드가 unreachable로 나왔다 — 인터페이스 호출은 필드
+    이름을 적지 않아 references가 없었다. gRPC `Unimplemented…Server` 값 임베드, x/text의 `transform.NopResetter`
+    스물여덟 곳, x/tools `go/ssa`의 `anInstruction`·signature-fuzzer의 믹스인이 그 모양이고, 지우면 컴파일되지 않는다
+    (fixture 열셋과 코퍼스 셋을 실제로 지워 `go vet`이 `does not implement`로 실패함을 확인했다).
+  - 고친 방식: `source/promotion.go` — 구현 판정 지점 셋(`implementsEdges` 모듈 명명 인터페이스, `markTypeDispatch` 모듈
+    밖 인터페이스, `instanceImplementers` 이름 없는 모듈 인터페이스의 호출 지점)에서 인터페이스 메서드마다 고른 구현의
+    `Selection.Index()` 경로를 따라, 경로의 임베드 필드를 그 필드를 선언한 명명 타입에서 위치 없는 references로 긋는다.
+    정점 사실(satisfies처럼)이 아니라 문서 간선으로 둔 이유: 필드는 나가는 간선이 없어 순환이 생기지 않고(AGENTS가
+    satisfies를 간선으로 긋지 말라는 이유가 여기엔 없다), 필드를 지우면 struct의 메서드 집합이 바뀌므로 `impact`·`query`도
+    봐야 하는 실제 의존이다. 간선은 늘 "타입 → 자기 필드" 모양이라 `analysis.PromotionOnlyFields`가 이 간선으로만 산 필드를
+    세어 dead limitation(`N embedded fields count as reachable only because …`)으로 낸다 — 규칙이 struct가 실제로 그
+    인터페이스로 쓰이는지 보지 않는 과대 근사라서다.
+  - 회귀 테스트: `source/promotion_test.go`(간선 집합을 정확히 — 가려진·모호한·인터페이스에 안 쓰이는 승격은 간선 없음,
+    type 레벨 무변화), `analysis/promotion_test.go`(셈: 도달하지 않은 출발점의 이름 접근, 루트, 다른 타입의 이름 접근,
+    contains, 충돌 접미사), `cli/promotion_test.go`(CLI 텍스트·JSON과 MCP가 같은 limitation). main의 코드로 셋 다 실패하고
+    (analysis는 빌드 실패), 스크래치 사본의 변이 열다섯이 모두 잡힌다.
+  - 대조: 스크래치 사본의 main 바이너리와 같은 입력으로 비교했다(x/mod v0.41.0·x/sync v0.23.0·x/text v0.42.0·x/net v0.59.0·
+    x/crypto v0.57.0·x/tools v0.50.0·pgx v5.11.0, 이 저장소는 같은 트리). type 레벨 문서와 `cycles --level symbol` JSON은
+    바이트가 같고, 심볼 문서는 정점·기존 간선·limitation이 같고 이 간선만 더해진다(x/tools 110, x/text 52, x/net 45,
+    x/crypto 23, x/mod 7, pgx 1, x/sync·이 저장소 0 — 이 저장소는 `--tests` 문서도 같다). dead에서 빠진 것은 모두 필드,
+    새 보고 0, 빠진 수 = 새 limitation 수: 기본 x/tools 2386 → 2351, x/text 4526 → 4495, x/net 3960 → 3953, x/crypto
+    3663 → 3662, `--retain-public` x/tools 57 → 28, x/text 1268 → 1266, `--algo rta`도 같은 수(x/tools 2242 → 2207 등).
+    빠진 필드에는 실제로 쓰이지 않는 것도 있다(x/crypto autocert `lockedMathRand.Mutex` — 읽는 메서드 `int63n`이 도달하지
+    않는다). 이름 없는 모듈 인터페이스 판정 지점(`instanceImplementers`)은 코퍼스에서 간선을 더하지 않았다(그 훅 전후
+    문서 바이트 같음) — fixture로만 검증했다. x/tools 심볼 수확 사용자 CPU는 main 5.8–6.2초, 이 브랜치 5.8–6.2초(세 번씩,
+    부하 평균 20~30)로 차이가 잡히지 않는다.
+  - 검증: `go vet`·gofmt 통과, `Scripts/coverage.sh` 92.9%(기준 90%, 패키지 여섯 모두 ok — 부하 평균 20~30이라
+    `GOFLAGS=-timeout=90m`), `Scripts/verify-cli-contract.sh` OK, 자기 분석 dead 12건(main 바이너리와 목록·루트 3이 같다)·
+    rules `--strict` 0·cycles package/type/symbol `--strict` 0, conformance drift current(isthmus `c76e105`). Windows·macOS
+    테스트는 CI에서만 돈다. 독립 리뷰(GLM `packet-ask`)는 이 환경에 없어 실행하지 못했다.
+
 ## 검증 방법
 
 ```sh
@@ -227,7 +262,7 @@ node ../isthmus/scripts/conformance-drift.mjs gartograph=.   # 벤더링 사본 
 - `go.mod`가 Go 1.27.1을 요구한다. 오래된 go가 PATH에 있으면 `GOTOOLCHAIN=auto`가 받아 오지만,
   `verify-cli-contract.sh`가 띄우는 바이너리는 PATH의 go로 `go list`를 부르므로 1.27.1을 PATH 앞에 둔다
   (`PATH="$(go env GOROOT)/bin:$PATH"`).
-- 자기 분석 `dead`는 `--strict` 없이 근거만 본다(CI도 같다). 2026-11-25 기준 12건(11-03·11-15·11-22와 같다) — 테스트에서만
+- 자기 분석 `dead`는 `--strict` 없이 근거만 본다(CI도 같다). 2026-11-28 기준 12건(11-03·11-15·11-22·11-25와 같다) — 테스트에서만
   쓰는 공개 함수(`analysis.DependencyReachable` 등), `internal/testutil`, 직렬화 태그 필드다. 지우라는 뜻이 아니다.
   전부 exported라 `--retain-public`이면 0건이 된다(결정 기록).
   수가 늘면 테스트 전용 코드가 제품 파일에 들어온 것인지 먼저 본다(스코프 적용 오라클은 그래서
@@ -318,6 +353,14 @@ node ../isthmus/scripts/conformance-drift.mjs gartograph=.   # 벤더링 사본 
   표시가 없다). 함수 타입 파라미터 제약을 넓히는 변경(`F[T C]` → `F[T any]`)은 `no longer references C`로 breaking이다
   (apidiff 호환). 놓치는 breaking(apidiff는 잡는다): 별칭 → 정의 타입(`type A = B` → `type A B`), `F(T)` → `F(*T)`, 값 →
   포인터 리시버, 공개 변수의 비공개 인터페이스 타입이 메서드를 얻는 경우 — 시그니처 참조 집합만 보는 휴리스틱의 범위다.
+- 승격 간선(라운드 6 브랜치)의 남은 공백과 과대 근사:
+  - 이름 없는 모듈 인터페이스(단언 리터럴·함수 안 선언)가 변환이나 comma-ok 단언에만 쓰이고 그 인터페이스로 메서드를
+    부르는 지점이 없으면 구현 판정 지점이 없어 임베드 필드가 지금처럼 unreachable로 나온다(그 필드의 승격 메서드도 함께
+    보고된다 — staticcheck U1000은 둘 다 쓰인 것으로 본다). 메우려면 구체 타입 → 인터페이스 변환 지점을 수확해야 한다.
+  - 규칙은 struct가 인터페이스를 그 필드로 "구현한다"만 보고 실제로 그 인터페이스로 쓰이는지는 보지 않는다(CHA·satisfies와
+    같은 쪽). x/crypto autocert `lockedMathRand.Mutex`처럼 쓰는 메서드가 도달하지 않아도 struct가 `sync.Locker`를 구현하면
+    살아난다 — 그 수는 dead limitation으로 센다. 좁히려면 변환 지점 사실이 필요하다(보존 범위를 좁히는 변경이라 반대
+    코퍼스 증거와 함께).
 - 릴리스(0.12.0)와 tap 갱신은 승인된 별도 작업이다. 새 자격 증명은 만들지 않는다.
 
 ## 주의
