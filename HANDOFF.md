@@ -286,8 +286,9 @@
     - 셈: `analysis.InferredFieldRetention`이 승격 수와 공유 수를 한 번에 겹치지 않게 센다 — 도달한 출발점에서 오는
       확정 이름 접근이 있거나 루트면 세지 않고, 승격 간선이 있으면 승격 수, 공유 간선만 있으면 공유 수다. dead(CLI·
       MCP)가 `N fields count as reachable only because another type that shares their declaration (type T2 T1, type H
-      G[int]) uses them; no code names them through their own type`를 단다. `dead --explain`은 공유 걸음에
-      `(shared declaration: named only through another type that shares it)`을 단다. 필드 keep 표지는 공유 정점 모두를
+      G[int]) uses them; no reachable code names them through their own type`를 단다(재리뷰 후 문구 — 아래).
+      `dead --explain`은 공유 걸음에 `(shared declaration: this step names it through another type that shares its
+      declaration)`을 단다(재리뷰 후 문구). 필드 keep 표지는 공유 정점 모두를
       루트로 둔다 — 표지가 붙은 줄이 모두의 선언이라 명시한 보존이고, 루트는 세지 않는다.
     - 코퍼스(main, 승격 수정만 든 빌드, 이 머리 — 같은 방식으로 다시 쟀다, CHANGELOG Fixed 둘째 항목): 공유 선언 수정이
       뺀 보고 = 자기 타입으로 읽히는 필드(전에 거짓, 세지 않음) + 공유 간선으로만 사는 필드(셈)이고 남는 것은 없다 — pgx
@@ -306,10 +307,34 @@
       읽힌 `Detail`은 세지 않으며 아무도 읽지 않는 `Code`는 둘 다 보고, CLI·JSON·MCP 같은 값, explain 표시) —
       `aa5e201`에서 실패한다(source·graph는 빌드 실패). 변이 서른다섯(앞 스물넷 중 구조가 바뀐 셋을 같은 뜻의 다섯으로
       바꾸고, 공유 표시·병합·셈·소유 타입·explain·CLI 줄 변이 아홉을 더함)이 모두 잡힌다.
-    - 검증(이 트리): `go vet`·gofmt 통과, `Scripts/coverage.sh` 92.9%(패키지 여섯 모두 ok), `Scripts/verify-cli-contract.sh`
+    - 검증(`ad31d3b`): `go vet`·gofmt 통과, `Scripts/coverage.sh` 92.9%(패키지 여섯 모두 ok), `Scripts/verify-cli-contract.sh`
       OK, 자기 분석 dead 12건(main과 목록·루트 3이 같다)·rules `--strict` 0·cycles package/type/symbol `--strict` 0, 이
       저장소 심볼 문서(`--tests`)는 같은 트리에서 main과 바이트가 같다, conformance drift current. 리뷰 fixture: f1 0 보고·
       승격 수 2, f2 6·8, f3 4·3, f4 0, f5 0·공유 수 1(`(T2).base` — T1으로만 읽힌다), f6 2·2, f1에 `use(T1{})` 0·2.
+  - 재리뷰 후속(`ad31d3b` 위, fixture g1–g4 — 차단 문제 없음, 고칠 것 하나와 사소한 것 넷):
+    - explain의 공유 표시가 필드 전체에 대한 거짓 문장이었다: "named only through another type"인데 `IsSharedStep`은 고른
+      경로의 간선 하나만 본다(g2: `f`가 P1으로, 도달하는 `h`가 P2로 `p`를 읽는데 짧은 경로 `main → f → (P2).p`에 그 문구가
+      붙었다). 경로 선택은 그대로 두고 문구를 걸음 단위로 바꿨다(`this step names it through another type that shares its
+      declaration`) — 경로 선택을 바꾸면 explain 계약이 흔들린다.
+    - 함수 안에서 패키지 타입과 같은 이름·같은 struct로 정의한 타입(g4: `func localRead() { type A2 B1 }`)으로 읽은 필드가
+      패키지 `(A2).s`로의 확정 간선이 됐다 — 그 지역 타입은 필드 객체를 공유하고 ID 문자열도 같다. 그래서 `(A2).s`가 세지
+      않은 채 빠졌다(거짓 간선이고 "모든 빠진 보고는 거짓이었거나 센다"를 깼다). 이제 `fieldOf`가 함수 안 타입이면
+      false를 돌려(`declaredInFunction`) 모든 정점이 공유 관계다 — g4는 0 보고·공유 수 1 → 2, g2는 공유 수 2 → 3(지역
+      `S2`). `fieldOf` 주석의 "함수 안 타입은 필드 객체가 달라 걸러진다"도 고쳤다(같은 struct로 정의하면 공유한다).
+    - 사소한 것: limitation 문장을 "no reachable code names them"으로(g1: 도달하지 않는 `deadA`의 읽기는 자기 타입 읽기로
+      치지 않는다 — 셈은 원래 그랬고 문장만 틀렸다). `G[int]` 묶임은 `H`와 같은 패키지 안의 `G[int]`에만 해당한다(g3:
+      다른 패키지의 `gen.G[int]` 읽기는 `(H).V`를 묶지 않아 보고된다 — 안전한 쪽) — README·README.ko·CHANGELOG에 밝혔다.
+      PR 본문의 "key names 안 바뀜"은 "기존 키는 안 바뀜"으로.
+    - 테스트: `source/sharedfields_test.go`의 `TestFunctionLocalDefinedTypeIsNotThePackageType`(g4), `cli/promotion_test.go`의
+      `TestExplainSharedStepIsPerStep`(g2 — 보고·셈 없음과 걸음 문구), 새 문구로 바꾼 CLI 기대값, analysis 셈에 "자기 타입
+      읽기가 도달하지 않는 함수뿐인 필드는 공유 수"(s6) — 앞 둘은 `ad31d3b`에서 실패하고 지역 타입 거르기를 빼는 변이가
+      잡힌다.
+    - 대조: 리뷰 fixture f1–f6은 앞 머리와 같고, g1 6 보고·공유 6, g2 2·3, g3 1(`(H).V`)·0, g4 0·2 — 리뷰 `classify.py`로
+      빠진 보고는 모두 확정 이름 접근(거짓이던 보고) 아니면 공유 수에 들고 어느 쪽도 아닌 것은 0이다. 코퍼스 확인(pgx·
+      x/text): 심볼 문서가 `ad31d3b`와 바이트가 같고 보고·수가 같다(limitation 문장만 바뀜) — g4 꼴은 그 둘에 없다.
+    - 검증(이 트리): `go vet`·gofmt 통과, `Scripts/coverage.sh` 92.9%(패키지 여섯 모두 ok), `Scripts/verify-cli-contract.sh`
+      OK, 자기 분석 dead 12건(main과 목록·루트 3이 같다)·rules `--strict` 0·cycles package/type/symbol `--strict` 0, 이
+      저장소 심볼 문서(`--tests`)는 같은 트리에서 main과 바이트가 같다, conformance drift current.
 
 ## 검증 방법
 
