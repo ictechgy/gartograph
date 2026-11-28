@@ -647,14 +647,18 @@ timeout, `ulimit`, or a container.
   from a generic instance) shares that struct's field declarations: each
   type has its own field vertex (at the same line), and a named access
   through either type references both vertices (for `type H G[int]`, an
-  access through `H` or `G[int]`; another instance such as `G[string]`
-  references `G`'s vertex only), since the line cannot go while one of them
-  is read. The edge to the vertex of the type the code did not go through
-  carries `shared: true`; `dead` counts the fields kept only by such edges
-  (`N fields count as reachable only because another type that shares their
-  declaration … uses them`), and `dead --explain` marks that step
-  `(shared declaration: …)`. A keep marker on a shared declaration roots
-  every vertex of it.
+  access through `H` or through `G[int]` in `H`'s own package; `G[int]` in
+  another package, or another instance such as `G[string]`, references
+  `G`'s vertex only), since the line cannot go while one of them is read.
+  The edge to the vertex of the type the code did not go through carries
+  `shared: true` — so does every edge from a read through a type declared
+  inside a function, which has no vertex of its own. `dead` counts the
+  fields kept only by such edges (`N fields count as reachable only because
+  another type that shares their declaration … uses them; no reachable code
+  names them through their own type`), and `dead --explain` marks such a
+  step `(shared declaration: …)` — a fact about that step only; another
+  path may read the field through its own type. A keep marker on a shared
+  declaration roots every vertex of it.
   An embedded field through which its struct implements an interface (a
   method promoted from it is the implementation, as with a gRPC
   `Unimplemented…Server` embedded by value or a `transform.NopResetter`) is

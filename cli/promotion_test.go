@@ -137,7 +137,7 @@ func main() {
 `,
 	})
 	const limitation = "1 fields count as reachable only because another type that shares their declaration " +
-		"(type T2 T1, type H G[int]) uses them; no code names them through their own type"
+		"(type T2 T1, type H G[int]) uses them; no reachable code names them through their own type"
 	code, out, errb := run(t, "dead", "--dir", dir)
 	if code != 0 {
 		t.Fatalf("dead exited %d: %s", code, errb)
@@ -167,8 +167,48 @@ func main() {
 		t.Fatalf("dead --explain exited %d: %s", code, errb)
 	}
 	wantSteps := []string{"root: example.com/fixture.main",
-		"  -> example.com/fixture.(Notice).Message (shared declaration: named only through another type that shares it)"}
+		"  -> example.com/fixture.(Notice).Message (shared declaration: this step names it through another type that " +
+			"shares its declaration)"}
 	if got := strings.Split(strings.TrimSpace(out), "\n"); !slices.Equal(got, wantSteps) {
 		t.Fatalf("explain must mark the shared-declaration step:\n got %q\nwant %q", got, wantSteps)
+	}
+}
+
+// TestExplainSharedStepIsPerStep는 explain의 공유 선언 표시가 그 걸음만의 사실을 말하는지 본다. (P2).p는 f가 P1으로
+// 읽고(짧은 경로), g → h에서 h가 P2로 읽는다(자기 타입, 도달함). 그래서 dead는 (P2).p를 보고하지도 공유 수로 세지도
+// 않고, explain이 고른 짧은 경로의 공유 걸음은 "이 걸음은 다른 타입으로 읽는다"고만 말한다 — 예전 문구 "named only
+// through another type"은 h의 읽기와 맞지 않는 거짓이었다.
+func TestExplainSharedStepIsPerStep(t *testing.T) {
+	dir := testutil.WriteModule(t, map[string]string{
+		"main.go": `package main
+
+type P1 struct{ p int }
+
+type P2 P1
+
+func f() int { return P1{}.p }
+func g() int { return h() }
+func h() int { return P2{}.p }
+
+func main() {
+	_ = f()
+	_ = g()
+}
+`,
+	})
+	code, out, errb := run(t, "dead", "--dir", dir)
+	if code != 0 || strings.Contains(out, "(P2).p") || strings.Contains(out, "count as reachable only because another") {
+		t.Fatalf("(P2).p is read through P2 by the reachable h — neither reported nor counted (exit %d):\n%s%s",
+			code, out, errb)
+	}
+	code, out, errb = run(t, "dead", "--dir", dir, "--explain", "example.com/fixture.(P2).p")
+	if code != 0 {
+		t.Fatalf("dead --explain exited %d: %s", code, errb)
+	}
+	want := []string{"root: example.com/fixture.main", "  -> example.com/fixture.f",
+		"  -> example.com/fixture.(P2).p (shared declaration: this step names it through another type that shares " +
+			"its declaration)"}
+	if got := strings.Split(strings.TrimSpace(out), "\n"); !slices.Equal(got, want) {
+		t.Fatalf("explain:\n got %q\nwant %q", got, want)
 	}
 }

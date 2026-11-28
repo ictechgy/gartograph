@@ -68,8 +68,9 @@ func isOwnFieldEdge(kinds map[string]graph.VertexKind, e graph.Edge) bool {
 	return ok && (e.From == owner || e.From == owner+graph.CollisionSuffix)
 }
 
-// IsSharedStep은 경로의 한 걸음(from→to)이 공유 선언 간선(Edge.Shared)인지 본다 — dead --explain이 그 필드를 자기
-// 타입으로 읽은 코드가 없고 선언을 공유하는 다른 타입으로 읽었다는 것을 표시한다.
+// IsSharedStep은 경로의 한 걸음(from→to)이 공유 선언 간선(Edge.Shared)인지 본다 — dead --explain이 이 걸음의
+// 출발점은 선언을 공유하는 다른 타입으로 그 필드를 읽었다는 것을 표시한다. 그 걸음 하나의 사실이다: 다른 도달
+// 경로에서는 자기 타입으로 읽힐 수 있다.
 func IsSharedStep(d *graph.Document, from, to string) bool {
 	for _, e := range d.Edges {
 		if e.From == from && e.To == to && e.Shared {

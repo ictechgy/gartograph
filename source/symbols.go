@@ -1205,16 +1205,18 @@ func (h *harvester) fieldRefs(v *types.Var) []string {
 }
 
 // fieldOf는 소유 타입 owner(포인터·별칭이면 벗긴다)를 거쳐 만난 필드 f의 정점 ID다 — 소유 타입이 정해진
-// 사실(승격 경로의 단계)에 쓴다. ID는 owner의 원형 선언에서 만들고, f의 선언을 공유하는 정점일 때만
-// 돌려준다: 함수 안에서 같은 이름으로 선언한 타입은 필드 객체가 달라 여기서 걸러진다. 명명 타입이 아니거나
-// (이름 없는 struct) 정점이 없으면 false다.
+// 사실(승격 경로의 단계, 이름 있는 접근의 거친 타입)에 쓴다. ID는 owner의 원형 선언에서 만들고, f의 선언을
+// 공유하는 정점일 때만 돌려준다. 함수 안에서 선언한 타입은 정점이 없어 false다 — 이름이 패키지 타입과 같고
+// 같은 struct로 정의했으면(func f() { type A2 B1 }) 필드 객체도 그 패키지 타입과 공유해 ID 문자열만으로는
+// 패키지 A2의 정점과 구별되지 않으므로 선언 위치(declaredInFunction)로 거른다. 명명 타입이 아니거나(이름 없는
+// struct) 정점이 없어도 false다.
 func (h *harvester) fieldOf(owner types.Type, f *types.Var) (string, bool) {
 	owner = types.Unalias(owner)
 	if ptr, ok := owner.(*types.Pointer); ok {
 		owner = types.Unalias(ptr.Elem())
 	}
 	named, ok := owner.(*types.Named)
-	if !ok || named.Obj().Pkg() == nil {
+	if !ok || named.Obj().Pkg() == nil || declaredInFunction(named) {
 		return "", false
 	}
 	id := fieldID(named.Origin().Obj(), f)

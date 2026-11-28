@@ -102,3 +102,44 @@ func both() {
 		}
 	}
 }
+
+// TestFunctionLocalDefinedTypeIsNotThePackageType는 함수 안에서 패키지 타입과 같은 이름·같은 struct로 정의한 타입
+// (func localRead() { type A2 B1 })으로 읽은 필드가 패키지 A2의 정점을 확정 관계로 가리키지 않는지 본다. 그 지역
+// 타입은 B1·패키지 A2와 필드 객체를 공유하고 ID 문자열도 같아, 소유 타입 ID를 만들 때 선언 위치를 보지 않으면
+// localRead → (A2).s가 확정 간선이 돼 dead가 그 필드를 세지 않은 채 보고에서 뺐다. 이제 두 패키지 정점 모두 공유
+// 관계다(지역 타입은 정점이 없다).
+func TestFunctionLocalDefinedTypeIsNotThePackageType(t *testing.T) {
+	dir := testutil.WriteModule(t, map[string]string{
+		"main.go": `package main
+
+type B1 struct{ s int }
+
+type A2 B1
+
+func localRead() int {
+	type A2 B1
+	return A2{}.s
+}
+
+func main() {
+	_ = localRead()
+	_, _ = A2{}, B1{}
+}
+`,
+	})
+	doc, err := Load(Options{Dir: dir, Level: graph.LevelSymbol})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := "example.com/fixture."
+	var got []string
+	for _, e := range doc.Edges {
+		if e.From == m+"localRead" && strings.Contains(e.To, ").") {
+			got = append(got, e.To+map[bool]string{true: " (shared)"}[e.Shared])
+		}
+	}
+	sort.Strings(got)
+	if want := []string{m + "(A2).s (shared)", m + "(B1).s (shared)"}; !slices.Equal(got, want) {
+		t.Fatalf("a function-local type must not stand for the package type:\n got %q\nwant %q", got, want)
+	}
+}

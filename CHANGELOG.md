@@ -55,12 +55,15 @@
   `r.args undefined`), 읽은 적 없는 `(connRow).…`는 그 잘못 붙은 간선으로 살아 있었다. 이제 이름 있는 접근(선택자,
   승격 선택자의 경유 임베드, 키·위치 리터럴, `==` 비교)은 코드가 거친 타입의 정점을 확정 references로, 선언을
   공유하는 다른 정점을 `shared: true` references로 가리킨다(같은 관계에 자기 타입으로 읽은 지점이 하나라도 있으면
-  표시가 빠진다) — 정점은 타입마다 있지만 선언 줄은 하나라 한 타입으로라도 읽히면 지울 수 없다. 제네릭 인스턴스로
-  정의한 타입은 같은 인스턴스로 읽을 때만 묶인다(`type H G[int]`은 `H`·`G[int]`로 읽으면 `(H).v`와 `(G).v`,
-  `G[string]`로 읽으면 `(G).v`만). `dead`는 공유 간선으로만 산 필드(자기 타입으로는 아무도 이름을 적지 않은 필드)를
-  `N fields count as reachable only because another type that shares their declaration (type T2 T1, type H G[int])
-  uses them; no code names them through their own type`로 센다(CLI·MCP 같은 값, 위 승격 수와 겹치지 않는다 — 승격
-  간선도 있으면 승격 수에만 든다). `dead --explain`은 그 걸음을 `(shared declaration: …)`으로 표시한다. 필드 keep
+  표시가 빠진다) — 정점은 타입마다 있지만 선언 줄은 하나라 한 타입으로라도 읽히면 지울 수 없다. 함수 안에서 선언한
+  타입(정점이 없다)으로 읽으면 이름이 패키지 타입과 같아도 모든 정점이 공유 관계다. 제네릭 인스턴스로 정의한 타입은
+  같은 인스턴스로 읽을 때만 묶인다(`type H G[int]`은 `H`나 `H`와 같은 패키지 안의 `G[int]`로 읽으면 `(H).v`와
+  `(G).v`, 다른 패키지의 `G[int]`나 `G[string]`로 읽으면 `(G).v`만 — 그때 `(H).v`는 보고된다). `dead`는 공유
+  간선으로만 산 필드(도달하는 코드 어디서도 자기 타입으로 이름을 적지 않은 필드)를 `N fields count as reachable only
+  because another type that shares their declaration (type T2 T1, type H G[int]) uses them; no reachable code names
+  them through their own type`로 센다(CLI·MCP 같은 값, 위 승격 수와 겹치지 않는다 — 승격 간선도 있으면 승격 수에만
+  든다). `dead --explain`은 그런 걸음을 `(shared declaration: this step names it through another type that shares its
+  declaration)`으로 표시한다 — 그 걸음만의 사실이고 다른 경로에서는 자기 타입으로 읽힐 수 있다. 필드 keep
   표지는 그 선언을 공유하는 정점 모두를 루트로 삼는다(표지가 붙은 줄이 모두의 선언이다). 대조(위 승격 수정까지 든
   빌드와 비교, 같은 입력): 빠진 보고는 모두 필드이고 새 보고는 없으며, 빠진 수 = 자기 타입으로 읽히는 필드(전에
   거짓이던 보고, 세지 않는다) + 공유 간선으로만 사는 필드(센다)다 — pgx 기본 54 = 36(`baseRows` 17,

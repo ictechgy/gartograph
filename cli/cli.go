@@ -855,7 +855,7 @@ func deadLimitations(doc *graph.Document, algo string, retainPublic bool, unknow
 	if retained.Shared > 0 {
 		limitations = append(limitations, fmt.Sprintf(
 			"%d fields count as reachable only because another type that shares their declaration "+
-				"(type T2 T1, type H G[int]) uses them; no code names them through their own type", retained.Shared))
+				"(type T2 T1, type H G[int]) uses them; no reachable code names them through their own type", retained.Shared))
 	}
 	if n := taggedFieldFindings(reported); n > 0 {
 		limitations = append(limitations, fmt.Sprintf(
@@ -1085,7 +1085,9 @@ func explainDead(doc *graph.Document, id string, roots []string, algo string,
 		if ifaces, ok := analysis.IsExternalDispatch(doc, path[i-1], p); ok {
 			textLine(stdout, "  -> %s (external dispatch: %s)", p, strings.Join(ifaces, " | "))
 		} else if analysis.IsSharedStep(doc, path[i-1], p) {
-			textLine(stdout, "  -> %s (shared declaration: named only through another type that shares it)", p)
+			// 이 걸음의 간선만 본 사실이다 — 다른 경로에서 자기 타입으로 읽힐 수 있어 필드 전체를 말하지 않는다.
+			textLine(stdout, "  -> %s (shared declaration: this step names it through another type that shares "+
+				"its declaration)", p)
 		} else if analysis.IsPromotionStep(doc, path[i-1], p) {
 			// 문서 간선은 있지만 필드 이름을 적은 코드는 없다 — 승격 규칙에서 온 걸음임을 밝힌다.
 			textLine(stdout, "  -> %s (interface promotion: a struct embedding this field implements an "+
