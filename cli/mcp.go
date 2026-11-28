@@ -354,10 +354,12 @@ func (s *mcpServer) runTool(name string, args json.RawMessage) (string, error) {
 		}
 		// 루트·도달 집합은 서버의 질의 색인으로 구한다 — 호출마다 도달성 인접 맵을 다시 만들지 않는다.
 		roots, unknown := s.queries().RetentionRoots(a.RetainPublic, a.Roots)
-		findings := analysis.Dead(s.doc, s.queries().Reachable(roots))
+		reachable := s.queries().Reachable(roots)
+		findings := analysis.Dead(s.doc, reachable)
 		return marshal(deadReport{
 			Algorithm: "cha", Roots: roots, UnknownRoots: unknown, Unreachable: findings,
-			Limitations: deadLimitations(s.doc, "cha", a.RetainPublic, unknown, findings, findings, 0),
+			Limitations: deadLimitations(s.doc, "cha", a.RetainPublic, unknown, findings, findings, 0,
+				analysis.PromotionOnlyFields(s.doc, reachable, roots)),
 		})
 	case "gartograph_rules":
 		if s.cfgPath == "" {

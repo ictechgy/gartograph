@@ -643,6 +643,20 @@ timeout, `ulimit`, or a container.
   named access (`x.F`, `T{F: v}`, positional literal, promotion path,
   `==`) is unreachable. Reflection, serialization, and whole-struct copies
   are invisible — the report carries that limitation when fields appear.
+  An embedded field through which its struct implements an interface (a
+  method promoted from it is the implementation, as with a gRPC
+  `Unimplemented…Server` embedded by value or a `transform.NopResetter`) is
+  referenced by the struct type itself, so it stays alive while the struct
+  is reachable: calls through the interface name no field, yet removing the
+  field breaks the implementation. The interfaces are the module's named
+  ones, those `satisfies` knows (named interfaces of imported packages,
+  `error`, anonymous interfaces in dependency source), and module interfaces
+  with no package-scope name (assertion literals, interfaces declared in a
+  function, unnamed constraints) where a method is called through them; an
+  unnamed module interface used only in a conversion or a comma-ok assertion
+  does not count. A struct that is never used as that interface leaves the
+  field unused, so `dead` counts the fields kept only this way in a
+  limitation (`N embedded fields count as reachable only because …`).
   A field finding keeps the vertex's `tagKeys`, and the report counts
   unreachable exported fields that carry struct tags in a limitation
   (encoders such as `encoding/json` skip unexported fields). Tagged fields
@@ -867,7 +881,11 @@ so reachability is unchanged.
 Edge `kind`:
 `import`/`contains`/`embeds`/`implements`/`references`/`call`/`signature`
 (signature = type references inside declaration signatures; a dependency
-edge, unlike `contains` which is ownership).
+edge, unlike `contains` which is ownership). At symbol level a struct type
+also `references` its own embedded field, with no position, when a method
+promoted through that field implements an interface method for the type (in
+a multi-level promotion each struct on the path references its own embedded
+field); fields have no outgoing edges, so these edges never form a cycle.
 
 Interface calls get CHA fan-out: an edge to the interface method *and* to
 every known implementation — over-approximation errs toward "alive" so

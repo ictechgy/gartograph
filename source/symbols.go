@@ -649,7 +649,8 @@ func (h *harvester) embedEdges(tn *types.TypeName, named *types.Named,
 }
 
 // implementsEdges는 구체 타입이 인터페이스를 만족하면 implements 간선을 긋고,
-// 인터페이스 메서드별 구현 메서드 목록을 impls에 쌓는다.
+// 인터페이스 메서드별 구현 메서드 목록을 impls에 쌓고, 구현에 쓰이는 임베드 필드를
+// 승격 간선으로 잇는다(interfacePromotions).
 // 포인터 메서드 집합으로 검사해 리시버 종류와 무관한 만족을 잡는다.
 // 인터페이스 메서드 이름을 포인터 메서드 집합이 다 갖는 것은 엄격(Implements)·느슨(이름·모양)
 // 판정 모두의 필요조건이라, 이름이 모자란 쌍은 판정하지 않는다 — 모든 쌍을 go/types로 판정하면
@@ -672,6 +673,7 @@ func (h *harvester) implementsEdges(concrete []concreteType, ifaces []*types.Nam
 			// 지어낸 위치를 싣지 않는다.
 			h.edge(h.id(t.named.Obj()), h.id(i.named.Obj()), graph.EdgeImplements, nil)
 			h.recordImpls(t.mset, i.iface, recorded)
+			h.interfacePromotions(t.mset, i.iface)
 		}
 	}
 }
@@ -1407,7 +1409,9 @@ func functionLocalTypeKey(root types.Type) string {
 // 타입의 메서드 ID들이다. 메서드는 이름이 아니라 인터페이스 메서드 객체로 찾는다 — 비공개
 // 메서드는 패키지까지 맞아야 찾힌다. 인터페이스 인스턴스에 타입 파라미터가 섞였거나(제네릭
 // 함수 안의 G[X]) 구체 타입이 제네릭 원형(Box[X])이면 Implements로 판정할 수 없어 같은
-// 메서드를 가진 것으로 과대 근사한다("살아 있다" 쪽). 결과는 캐시한다.
+// 메서드를 가진 것으로 과대 근사한다("살아 있다" 쪽). 결과는 캐시한다. 구현한다고 판정한 타입은
+// 그 인터페이스의 모든 메서드에 쓰이는 임베드 필드를 승격 간선으로 잇는다(interfacePromotions) —
+// 이름 없는 모듈 인터페이스는 implementsEdges가 보지 않아, 호출 지점에서 처음 판정할 때 긋는다.
 func (h *harvester) instanceImplementers(iface types.Type, fn *types.Func) []string {
 	key := types.TypeString(iface, nil) + "\x00" + fn.Id() + functionLocalTypeKey(iface)
 	if out, ok := h.instanceImpls[key]; ok {
@@ -1419,6 +1423,7 @@ func (h *harvester) instanceImplementers(iface types.Type, fn *types.Func) []str
 		if it == nil || !implementsLoosely(t.named, t.mset, it, iface) {
 			continue
 		}
+		h.interfacePromotions(t.mset, it)
 		sel := t.mset.Lookup(fn.Pkg(), fn.Name())
 		if sel == nil {
 			continue

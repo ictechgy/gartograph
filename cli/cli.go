@@ -759,7 +759,8 @@ func cmdDead(args []string, stdout, stderr io.Writer) int {
 			return fail(stderr, err)
 		}
 	}
-	limitations := deadLimitations(doc, *algo, *retainPublic, unknown, all, findings, len(stale))
+	limitations := deadLimitations(doc, *algo, *retainPublic, unknown, all, findings, len(stale),
+		analysis.PromotionOnlyFields(doc, reachable, roots))
 
 	switch *format {
 	case "json":
@@ -815,9 +816,10 @@ func cmdDead(args []string, stdout, stderr io.Writer) int {
 // limitation을 정하고, baselined 보고도 같은 사각지대에 있다. reported는 baseline으로 거른 뒤 실제로 내는
 // 보고다 — 수를 말하는 limitation(생성 파일·태그 필드 보고 수)은 그 목록과 맞아야, baseline이 전부 흡수한
 // 빈 unreachable 옆에 "N unreachable findings"가 남지 않는다(MCP는 baseline이 없어 findings와 같다).
-// stale은 더 이상 나오지 않는 baseline 보고 수다(MCP는 baseline이 없어 0).
+// stale은 더 이상 나오지 않는 baseline 보고 수다(MCP는 baseline이 없어 0). promotionOnly는 승격 간선으로만
+// 도달해 보고에서 빠진 임베드 필드 수다(analysis.PromotionOnlyFields) — 보고가 아니라 도달 집합에서 센다.
 func deadLimitations(doc *graph.Document, algo string, retainPublic bool, unknown []string,
-	findings, reported []analysis.Finding, stale int) []string {
+	findings, reported []analysis.Finding, stale, promotionOnly int) []string {
 	limitations := append([]string(nil), doc.Limitations...)
 	for _, u := range unknown {
 		limitations = append(limitations,
@@ -841,6 +843,12 @@ func deadLimitations(doc *graph.Document, algo string, retainPublic bool, unknow
 		limitations = append(limitations,
 			"field reachability counts named accesses (x.F, T{F: v}, positional literals); "+
 				"reflection, serialization (encoding/json, gob), and whole-struct copies are invisible to this graph")
+	}
+	if promotionOnly > 0 {
+		limitations = append(limitations, fmt.Sprintf(
+			"%d embedded fields count as reachable only because their reachable struct type implements an "+
+				"interface through methods promoted from them (interface calls name no field); they are unused "+
+				"if that struct is never used as such an interface", promotionOnly))
 	}
 	if n := taggedFieldFindings(reported); n > 0 {
 		limitations = append(limitations, fmt.Sprintf(

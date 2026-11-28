@@ -528,6 +528,16 @@ gartograph가 실행하는 외부 프로그램은 둘입니다. 수확마다 패
   limitation으로 셉니다(`encoding/json` 같은 인코더는 비공개 필드를 건너뜁니다). 태그가 붙은 필드도 보고되고 `--strict`도 그대로
   실패합니다 — 키는 그 필드가 reflection으로 읽히는 와이어 형식(`json`·`yaml`·
   `db` 등)의 일부일 수 있다는 사실입니다.
+  struct가 인터페이스를 그 임베드 필드로 구현하면(그 필드에서 승격한 메서드가 구현인 경우 — 값으로
+  임베드한 gRPC `Unimplemented…Server`, `transform.NopResetter`) struct 타입 자신이 그 필드를 참조해,
+  struct가 도달하는 동안 필드도 살아 있습니다. 인터페이스 호출은 필드 이름을 적지 않지만 필드를
+  지우면 구현이 깨지기 때문입니다. 대상 인터페이스는 모듈의 명명 인터페이스, `satisfies`가 아는
+  것(import한 패키지의 명명 인터페이스, `error`, 의존 소스의 이름 없는 인터페이스), 그리고 패키지 스코프
+  이름이 없는 모듈 인터페이스(단언 리터럴, 함수 안에서 선언한 인터페이스, 이름 없는 제약) 중 그
+  인터페이스로 메서드를 부르는 지점이 있는 것입니다. 변환이나 comma-ok 단언에만 쓰인 이름 없는 모듈
+  인터페이스는 세지 않습니다. 그 인터페이스로 한 번도 쓰이지 않는 struct라면 필드는
+  쓰이지 않으므로, `dead`는 이 규칙으로만 산 필드 수를 limitation(`N embedded fields count as
+  reachable only because …`)으로 셉니다.
 - 생성 파일(`// Code generated ... DO NOT EDIT.`, 빌드 캐시에 있는 cgo의
   `_Cgo_*`·`_cgo_*` 인프라 포함)에 선언된 finding은 `generated: true`(텍스트는
   `(generated)`)를 싣고, 보고는 그런 finding 수(`--baseline`으로 거른 뒤 남은 것)를
@@ -667,6 +677,9 @@ SHA-256(hex)으로 적습니다 — 같은 타입은 같은 항목, 다른 타�
 타입이 앞부분 밖의 어떤 타입이든 담을 수 있다고 봅니다.
 간선 종류: `import`/`contains`/`embeds`/`implements`/`references`/`call`/
 `signature`(선언 시그니처 안의 타입 참조 — `contains`와 달리 의존 관계).
+심볼 레벨에서는 임베드 필드에서 승격한 메서드가 struct 타입의 인터페이스 메서드 구현이면 struct
+타입이 자기 임베드 필드를 위치 없이 `references`합니다(여러 단계 승격은 경로의 struct마다 자기
+임베드 필드를). 필드는 나가는 간선이 없어 이 간선은 순환을 만들지 않습니다.
 인터페이스 호출은 CHA 팬아웃으로 인터페이스 메서드와 모든 구현 메서드에
 간선을 긋습니다 — 과대 근사는 "살아 있다" 쪽으로만 기울어 `dead`가
 도달 가능 코드를 오판하지 않습니다.

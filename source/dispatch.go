@@ -96,7 +96,8 @@ func pruneHidden(satisfies []string, hidden map[string]bool) []string {
 }
 
 // markTypeDispatch는 한 구체 타입이 만족하는 외부 인터페이스마다
-// 그 인터페이스 메서드를 구현하는 메서드 정점에 사실을 싣는다.
+// 그 인터페이스 메서드를 구현하는 메서드 정점에 사실을 싣고, 구현에 쓰이는 임베드 필드를
+// 승격 간선으로 잇는다(interfacePromotions — 모듈 밖 타입에서 승격된 메서드도 필드는 모듈 것이다).
 // 포인터 메서드 집합으로 본다 — 값·포인터 리시버 어느 쪽이 인터페이스로
 // 변환돼도 외부 코드가 부를 수 있다.
 func (h *harvester) markTypeDispatch(named *types.Named, ifaces []externalIface,
@@ -111,6 +112,7 @@ func (h *harvester) markTypeDispatch(named *types.Named, ifaces []externalIface,
 		if !hasAllNames(have, ext.names) || !types.Implements(ptr, ext.iface) {
 			continue
 		}
+		h.interfacePromotions(mset, ext.iface)
 		for j := 0; j < ext.iface.NumMethods(); j++ {
 			m := ext.iface.Method(j)
 			sel := mset.Lookup(m.Pkg(), m.Name())
