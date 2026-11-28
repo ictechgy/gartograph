@@ -649,7 +649,12 @@ timeout, `ulimit`, or a container.
   through either type references both vertices (for `type H G[int]`, an
   access through `H` or `G[int]`; another instance such as `G[string]`
   references `G`'s vertex only), since the line cannot go while one of them
-  is read.
+  is read. The edge to the vertex of the type the code did not go through
+  carries `shared: true`; `dead` counts the fields kept only by such edges
+  (`N fields count as reachable only because another type that shares their
+  declaration … uses them`), and `dead --explain` marks that step
+  `(shared declaration: …)`. A keep marker on a shared declaration roots
+  every vertex of it.
   An embedded field through which its struct implements an interface (a
   method promoted from it is the implementation, as with a gRPC
   `Unimplemented…Server` embedded by value or a `transform.NopResetter`) is
@@ -889,7 +894,10 @@ so reachability is unchanged.
 Edge `kind`:
 `import`/`contains`/`embeds`/`implements`/`references`/`call`/`signature`
 (signature = type references inside declaration signatures; a dependency
-edge, unlike `contains` which is ownership). At symbol level a struct type
+edge, unlike `contains` which is ownership). A `references` edge with
+`shared: true` comes only from code that named the same field declaration
+through another type (`type T2 T1`, `type H G[int]`); a site through the
+field's own type drops the mark. At symbol level a struct type
 also `references` its own embedded field, with no position, when a method
 promoted through that field implements an interface method for the type (in
 a multi-level promotion each struct on the path references its own embedded

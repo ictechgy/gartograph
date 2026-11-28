@@ -183,6 +183,12 @@ type Edge struct {
 	// 순환 근거로 쓰지 않는다. 부재의 뜻은 문서의 DispatchEvidence가 가른다(표시 없는
 	// 옛 문서에서는 "몰랐다").
 	Candidate bool `json:"candidate,omitempty"`
+	// Shared는 대상 필드 정점을 이름으로 읽은 지점이 하나도 없고, 그 정점과 선언을 공유하는 다른 타입의 필드를
+	// 읽은 지점에서만 나온 관계라는 표시다 — type T2 T1·type H G[int]은 필드 선언을 공유해, T1 값으로 읽은 t.x는
+	// (T1).x를 읽고 (T2).x와는 이 관계로 이어진다(그 선언 줄은 한쪽만 읽혀도 지울 수 없다). 자기 타입으로 읽은
+	// 지점이 하나라도 있으면 거짓이다. dead는 이 관계로만 산 필드 수를 limitation으로 센다. 이 관계를 긋기 전의
+	// 옛 문서에는 이런 간선이 없어 따로 가를 표시가 필요 없다.
+	Shared bool `json:"shared,omitempty"`
 }
 
 // Document는 버전ed 그래프 산출물이다.

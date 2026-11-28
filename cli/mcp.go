@@ -359,7 +359,7 @@ func (s *mcpServer) runTool(name string, args json.RawMessage) (string, error) {
 		return marshal(deadReport{
 			Algorithm: "cha", Roots: roots, UnknownRoots: unknown, Unreachable: findings,
 			Limitations: deadLimitations(s.doc, "cha", a.RetainPublic, unknown, findings, findings, 0,
-				analysis.PromotionOnlyFields(s.doc, reachable, roots)),
+				analysis.InferredFieldRetention(s.doc, reachable, roots)),
 		})
 	case "gartograph_rules":
 		if s.cfgPath == "" {

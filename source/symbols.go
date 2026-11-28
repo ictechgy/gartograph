@@ -1221,6 +1221,53 @@ func (h *harvester) fieldOf(owner types.Type, f *types.Var) (string, bool) {
 	return id, slices.Contains(h.fieldRefs(f), id)
 }
 
+// fieldAccess는 소유 타입 owner로 이름 있게 읽은 필드 v의 references를 긋는다. owner의 정점은 확정 관계로,
+// 선언을 공유하는 다른 정점(type T2 T1의 (T2).x)은 공유 관계(sharedEdge)로 긋는다 — 그 줄은 지울 수 없어 정점이
+// 살아야 하지만, dead가 "자기 타입으로는 읽히지 않는다"를 세려면 둘을 갈라야 한다. owner가 이름 없는 struct면
+// 확정 정점이 없어 모두 공유 관계다. owner를 모르면(nil — refObject로 오는 필드, 지금은 그런 지점이 없다) 선언을
+// 공유하는 정점이 없을 때만 확정이고, 있으면 모두 공유 관계다: 어느 정점을 읽었는지 증명할 수 없으면 dead가 세는
+// 쪽에 둔다(세지 않고 보고에서 빼지 않는다). 정점이 하나도 없으면(모듈 밖·이름 없는 struct만의 필드) false다.
+func (h *harvester) fieldAccess(owner types.Type, v *types.Var, from string, pos *graph.Position) bool {
+	ids := h.fieldRefs(v)
+	if len(ids) == 0 {
+		return false
+	}
+	own := ""
+	switch {
+	case owner != nil:
+		own, _ = h.fieldOf(owner, v)
+	case len(ids) == 1:
+		own = ids[0]
+	}
+	for _, id := range ids {
+		if id == own {
+			h.edge(from, id, graph.EdgeReferences, pos)
+		} else {
+			h.sharedEdge(from, id, pos)
+		}
+	}
+	return true
+}
+
+// selectionFieldOwner는 필드 선택 x.f에서 f를 담은 struct의 타입이다 — 승격 선택(a.X가 임베드 B의 X)이면 경로의
+// 마지막 임베드 필드 타입이다. 경로 중간이 struct가 아니면 nil이다.
+func selectionFieldOwner(s *types.Selection) types.Type {
+	t := s.Recv()
+	path := s.Index()
+	for _, i := range path[:len(path)-1] {
+		t = types.Unalias(t)
+		if ptr, ok := t.(*types.Pointer); ok {
+			t = ptr.Elem()
+		}
+		st, ok := t.Underlying().(*types.Struct)
+		if !ok {
+			return nil
+		}
+		t = st.Field(i).Type()
+	}
+	return t
+}
+
 // inspect는 노드 아래의 호출·참조를 from 정점의 간선으로 기록한다.
 // 선택자 x.Sel은 참조 지점 하나다 — selectorEdge가 선택자 위치로 이미 기록했으므로 ast.Inspect가
 // Sel 식별자로 내려가도 identEdge를 다시 부르지 않는다(selectorIdents). 다시 부르면 같은 객체를
@@ -1237,7 +1284,7 @@ func (h *harvester) inspect(p *packages.Package, node ast.Node, from string) {
 			h.selectorEdge(p, x, from)
 			selected.mark(x)
 		case *ast.CompositeLit:
-			h.compositeLitFields(p, x, from)
+			h.compositeLitFields(p, x, from, selected)
 		case *ast.BinaryExpr:
 			if x.Op == token.EQL || x.Op == token.NEQ {
 				h.structCompareFields(p, x.X, from)
@@ -1252,9 +1299,9 @@ func (h *harvester) inspect(p *packages.Package, node ast.Node, from string) {
 	})
 }
 
-// selectorIdents는 순회 중 만난 선택자의 Sel 식별자 집합이다. ast.Inspect는 선택자를 자식(X, Sel)보다
-// 먼저 방문하므로, 선택자에서 표시해 두면 곧이어 오는 Sel 방문을 가릴 수 있다. 선택자는 중첩되므로
-// (a.b.c는 바깥 c, 안쪽 b) 마지막 하나가 아니라 집합으로 기억한다.
+// selectorIdents는 순회 중 이미 기록한 식별자 집합이다 — 선택자의 Sel 식별자와 struct 리터럴의 필드 키.
+// ast.Inspect는 선택자·리터럴을 자식보다 먼저 방문하므로, 거기서 표시해 두면 곧이어 오는 식별자 방문을 가릴 수
+// 있다. 선택자는 중첩되므로(a.b.c는 바깥 c, 안쪽 b) 마지막 하나가 아니라 집합으로 기억한다.
 type selectorIdents map[*ast.Ident]bool
 
 // mark는 선택자의 Sel 식별자를 이미 기록한 참조로 표시한다.
@@ -1267,19 +1314,29 @@ func (s selectorIdents) has(id *ast.Ident) bool { return s[id] }
 // 쓰는 사실을 references 간선으로 긋는다. 위치 리터럴은 필드명을 적지
 // 않아서 Uses/Selections에 필드 참조가 남지 않는다 — 안 적으면 전부 쓴
 // 리터럴인데도 필드가 unreachable로 나오는 오탐이다.
-// 키 리터럴(T{f: v})의 필드 키는 identEdge가 개별 참조로 이미 남긴다.
-func (h *harvester) compositeLitFields(p *packages.Package, cl *ast.CompositeLit, from string) {
+// 키 리터럴(T{f: v})의 필드 키는 리터럴 타입을 소유 타입으로 삼아 여기서 긋고, 그 키 식별자를 handled에 표시해
+// identEdge가 소유 타입 없이 다시 긋지 않게 한다.
+func (h *harvester) compositeLitFields(p *packages.Package, cl *ast.CompositeLit, from string, handled selectorIdents) {
+	owner := p.TypesInfo.TypeOf(cl)
 	positional := false
 	for _, el := range cl.Elts {
-		if _, keyed := el.(*ast.KeyValueExpr); !keyed {
+		kv, keyed := el.(*ast.KeyValueExpr)
+		if !keyed {
 			positional = true
-			break
+			continue
+		}
+		key, ok := kv.Key.(*ast.Ident)
+		if !ok {
+			continue
+		}
+		if v, isVar := p.TypesInfo.Uses[key].(*types.Var); isVar && v.IsField() {
+			h.fieldAccess(owner, v, from, position(p, key.Pos()))
+			handled[key] = true
 		}
 	}
-	if !positional {
-		return
+	if positional {
+		h.markAllFields(owner, from, position(p, cl.Pos()))
 	}
-	h.markAllFields(p.TypesInfo.TypeOf(cl), from, position(p, cl.Pos()))
 }
 
 // markAllFields는 t의 필드와 필드 타입 안으로 파고들어 만나는 struct 잎
@@ -1303,9 +1360,7 @@ func (h *harvester) markAllFields(t types.Type, from string, pos *graph.Position
 		case *types.Struct:
 			for i := 0; i < u.NumFields(); i++ {
 				f := u.Field(i)
-				for _, id := range h.fieldRefs(f) {
-					h.edge(from, id, graph.EdgeReferences, pos)
-				}
+				h.fieldAccess(cur, f, from, pos)
 				queue = append(queue, f.Type())
 			}
 		case *types.Array:
@@ -1539,7 +1594,11 @@ func (h *harvester) sigRef(obj types.Object, from string, pos *graph.Position) {
 func (h *harvester) selectorEdge(p *packages.Package, sel *ast.SelectorExpr, from string) {
 	if s, ok := p.TypesInfo.Selections[sel]; ok {
 		pos := position(p, sel.Pos())
-		h.refObject(s.Obj(), from, pos)
+		if v, isField := s.Obj().(*types.Var); isField && s.Kind() == types.FieldVal {
+			h.fieldAccess(selectionFieldOwner(s), v, from, pos)
+		} else {
+			h.refObject(s.Obj(), from, pos)
+		}
 		h.promotedFields(s, from, pos)
 		// 인터페이스 메서드 값(f := i.M)·메서드 표현식(e := I.M)도 나중에 불린다 — 호출처럼
 		// 구현으로 퍼뜨린다.
@@ -1572,9 +1631,7 @@ func (h *harvester) promotedFields(s *types.Selection, from string, pos *graph.P
 			return
 		}
 		f := st.Field(i)
-		for _, id := range h.fieldRefs(f) {
-			h.edge(from, id, graph.EdgeReferences, pos)
-		}
+		h.fieldAccess(t, f, from, pos)
 		t = f.Type()
 	}
 }
@@ -1589,19 +1646,15 @@ func (h *harvester) identEdge(p *packages.Package, id *ast.Ident, from string) {
 // refObject는 모듈 안 객체를 가리키는 references 간선을 긋는다.
 // 필드는 패키지 스코프 선언이 아니라 isPackageLevel이 걸러 버리므로
 // fieldIDs로 먼저 해석한다 — 필드 접근이 그래프 사실이어야 필드의
-// 도달성을 dead가 말할 수 있다. 선언을 공유하는 필드 정점은 모두 잇는다(fieldRefs).
+// 도달성을 dead가 말할 수 있다. 여기로 오는 필드는 소유 타입을 모르는 지점이다(fieldAccess의 nil 소유 타입) —
+// 선택자·리터럴 키·비교·위치 리터럴은 소유 타입을 알아 각자 fieldAccess를 부른다.
 // 지역 선언·모듈 밖 심볼은 정점이 없으므로 외부 참조는 개수만 세어 둔다.
 func (h *harvester) refObject(obj types.Object, from string, pos *graph.Position) {
 	if obj == nil || obj.Pkg() == nil {
 		return
 	}
-	if v, ok := obj.(*types.Var); ok {
-		if ids := h.fieldRefs(v); len(ids) > 0 {
-			for _, id := range ids {
-				h.edge(from, id, graph.EdgeReferences, pos)
-			}
-			return
-		}
+	if v, ok := obj.(*types.Var); ok && h.fieldAccess(nil, v, from, pos) {
+		return
 	}
 	if !isPackageLevel(obj) {
 		return
@@ -1660,19 +1713,26 @@ func (h *harvester) vertex(v graph.Vertex) {
 // pos는 이 관계가 성립하는 소스 지점이다 — 같은 관계가 지점마다 반복되면
 // 간선은 하나인 채 positions에 지점만 쌓인다.
 func (h *harvester) edge(from, to string, kind graph.EdgeKind, pos *graph.Position) {
-	h.addEdge(from, to, kind, pos, false)
+	h.addEdge(from, to, kind, pos, false, false)
+}
+
+// sharedEdge는 선언을 공유하는 다른 타입의 필드를 읽은 지점에서 나온 references를 긋는다(Edge.Shared). 같은
+// 관계가 자기 타입으로 읽은 지점에서도 그어지면 공유 표시가 빠진다.
+func (h *harvester) sharedEdge(from, to string, pos *graph.Position) {
+	h.addEdge(from, to, graph.EdgeReferences, pos, false, true)
 }
 
 // candidateEdge는 인터페이스 디스패치의 CHA 팬아웃 간선을 긋는다 — 대상은 가능한 구현일
 // 뿐 컴파일러가 확정하지 않았다(Edge.Candidate). 같은 관계가 확정 지점에서도 그어지면
 // 확정으로 남는다.
 func (h *harvester) candidateEdge(from, to string, kind graph.EdgeKind, pos *graph.Position) {
-	h.addEdge(from, to, kind, pos, true)
+	h.addEdge(from, to, kind, pos, true, false)
 }
 
-// addEdge는 edge·candidateEdge의 공통 본체다. candidate는 이 지점이 팬아웃 전용인지다.
+// addEdge는 edge·candidateEdge·sharedEdge의 공통 본체다. candidate는 이 지점이 팬아웃 전용인지, shared는
+// 선언을 공유하는 다른 타입의 필드를 읽은 지점인지다.
 // 정점 전용 수확(vertexOnly)은 간선을 기록하지 않는다 — 소비자가 정점만 읽어 간선 색인·위치 병합이 헛일이다.
-func (h *harvester) addEdge(from, to string, kind graph.EdgeKind, pos *graph.Position, candidate bool) {
+func (h *harvester) addEdge(from, to string, kind graph.EdgeKind, pos *graph.Position, candidate, shared bool) {
 	if h.vertexOnly {
 		return
 	}
@@ -1690,9 +1750,12 @@ func (h *harvester) addEdge(from, to string, kind graph.EdgeKind, pos *graph.Pos
 		if !candidate {
 			h.doc.Edges[i].Candidate = false
 		}
+		if !shared {
+			h.doc.Edges[i].Shared = false
+		}
 		return
 	}
-	e := graph.Edge{From: from, To: to, Kind: kind, Candidate: candidate}
+	e := graph.Edge{From: from, To: to, Kind: kind, Candidate: candidate, Shared: shared}
 	if pos != nil {
 		e.Positions = []graph.Position{*pos}
 	}

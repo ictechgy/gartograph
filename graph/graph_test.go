@@ -221,6 +221,21 @@ func TestSortMergesCandidate(t *testing.T) {
 	}
 }
 
+// TestSortMergesShared는 같은 관계를 합칠 때 자기 타입으로 읽은 지점이 하나라도 있으면 공유 선언 표시가 빠지는지
+// 확인한다 — 공유 표시가 남으면 dead가 실제로 읽힌 필드를 "다른 타입으로만 읽힌" 몫으로 센다.
+func TestSortMergesShared(t *testing.T) {
+	doc := &Document{Edges: []Edge{
+		{From: "a", To: "b", Kind: EdgeReferences, Shared: true},
+		{From: "a", To: "b", Kind: EdgeReferences},
+		{From: "a", To: "c", Kind: EdgeReferences, Shared: true},
+		{From: "a", To: "c", Kind: EdgeReferences, Shared: true},
+	}}
+	doc.Sort()
+	if len(doc.Edges) != 2 || doc.Edges[0].Shared || !doc.Edges[1].Shared {
+		t.Fatalf("shared merge wrong: %+v", doc.Edges)
+	}
+}
+
 // TestValidatePattern은 설정 패턴 검증이 MatchPath가 적힌 그대로 맞출 수 있는 문법만 받는지
 // 확인한다 — `?`·`[...]`·중간 `**`처럼 다른 글롭 도구의 문법은 MatchPath에서 글롭이 아니라서,
 // 받아 주면 그 규칙은 영원히 아무것도 맞지 않는다. 거부 사유와 지원 문법이 오류에 실려야

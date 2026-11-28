@@ -531,7 +531,10 @@ gartograph가 실행하는 외부 프로그램은 둘입니다. 수확마다 패
   다른 struct 타입으로 정의한 타입(`type T2 T1`, 제네릭 인스턴스로 정의한 `type H G[int]`)은 그 struct의
   필드 선언을 공유합니다. 필드 정점은 타입마다 있고(같은 줄), 어느 타입으로 이름 있는 접근을 해도 두 정점을
   모두 참조합니다(`type H G[int]`은 `H`나 `G[int]`로 접근할 때 — `G[string]` 같은 다른 인스턴스는 `G`의 정점만).
-  하나라도 읽히는 동안 그 줄은 지울 수 없기 때문입니다.
+  하나라도 읽히는 동안 그 줄은 지울 수 없기 때문입니다. 코드가 거치지 않은 타입의 정점으로 가는 간선에는
+  `shared: true`가 붙고, `dead`는 그 간선으로만 산 필드 수를 limitation(`N fields count as reachable only because
+  another type that shares their declaration … uses them`)으로 세며, `dead --explain`은 그 걸음을
+  `(shared declaration: …)`으로 표시합니다. 공유 선언에 붙인 keep 표지는 그 선언의 정점 모두를 루트로 삼습니다.
   struct가 인터페이스를 그 임베드 필드로 구현하면(그 필드에서 승격한 메서드가 구현인 경우 — 값으로
   임베드한 gRPC `Unimplemented…Server`, `transform.NopResetter`) struct 타입 자신이 그 필드를 참조해,
   struct가 도달하는 동안 필드도 살아 있습니다. 인터페이스 호출은 필드 이름을 적지 않지만 필드를
@@ -681,7 +684,9 @@ SHA-256(hex)으로 적습니다 — 같은 타입은 같은 항목, 다른 타�
 축약합니다. 축약이 든 항목 수는 `limitations`에 실리고, `--type-edges members`는 축약된 필드
 타입이 앞부분 밖의 어떤 타입이든 담을 수 있다고 봅니다.
 간선 종류: `import`/`contains`/`embeds`/`implements`/`references`/`call`/
-`signature`(선언 시그니처 안의 타입 참조 — `contains`와 달리 의존 관계).
+`signature`(선언 시그니처 안의 타입 참조 — `contains`와 달리 의존 관계). `shared: true`인 `references`는 같은
+필드 선언을 다른 타입(`type T2 T1`, `type H G[int]`)으로 읽은 코드에서만 나온 간선이고, 그 필드의 자기 타입으로
+읽은 지점이 하나라도 있으면 표시가 빠집니다.
 심볼 레벨에서는 임베드 필드에서 승격한 메서드가 struct 타입의 인터페이스 메서드 구현이면 struct
 타입이 자기 임베드 필드를 위치 없이 `references`합니다(여러 단계 승격은 경로의 struct마다 자기
 임베드 필드를). 필드는 나가는 간선이 없어 이 간선은 순환을 만들지 않습니다.

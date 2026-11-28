@@ -33,7 +33,7 @@ func (h *harvester) interfacePromotions(mset *types.MethodSet, iface *types.Inte
 // 참조(X → Y)로 Y가 도달하므로 경로 전체가 함께 도달한다. 필드 ID를 필드 객체가 아니라 그 단계의
 // 소유 타입에서 만들므로(ownFieldEdge → fieldOf) 간선은 필드 객체를 공유하는 타입(type T2 T1,
 // type H G[int])에서도 늘 "타입 → 자기 필드" 모양이고, dead가 이 규칙으로만 살아난 필드를 셀 수 있다
-// (analysis.PromotionOnlyFields).
+// (analysis.InferredFieldRetention).
 // 위치는 싣지 않는다 — implements처럼 메서드 집합 계산의 산물이라 사용 지점이 없다.
 // 필드는 나가는 간선이 없어 이 간선은 순환을 만들지 않는다. 정점이 없는 필드(모듈 밖 타입,
 // 이름 없는 struct, type 레벨)나 소유 타입은 건너뛴다 — 유령 정점도, 생략 참조 계수도 만들지 않는다.

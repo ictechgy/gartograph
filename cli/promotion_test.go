@@ -110,3 +110,65 @@ func TestDeadKeepsInterfacePromotedFields(t *testing.T) {
 		t.Fatalf("explain must mark the promotion step:\n got %q\nwant %q", got, wantSteps)
 	}
 }
+
+// TestDeadCountsSharedDeclarationFields는 선언을 공유하는 타입(type Notice PgError — pgx pgconn의 모양)에서 자기
+// 타입으로는 읽히지 않고 다른 타입으로만 읽힌 필드를 보고에서 빼되 limitation으로 세는지 본다(CLI 텍스트·JSON과
+// MCP가 같은 값, explain은 그 걸음을 표시). (Notice).Message는 PgError로만 읽혀 세고, (Notice).Detail은 Notice로도
+// 읽혀 세지 않으며, 아무도 읽지 않는 Code는 두 타입 모두 그대로 보고된다.
+func TestDeadCountsSharedDeclarationFields(t *testing.T) {
+	dir := testutil.WriteModule(t, map[string]string{
+		"main.go": `package main
+
+type PgError struct {
+	Message string
+	Detail  string
+	Code    string
+}
+
+type Notice PgError
+
+func main() {
+	e := &PgError{}
+	_ = e.Message
+	_ = e.Detail
+	n := (*Notice)(e)
+	_ = n.Detail
+}
+`,
+	})
+	const limitation = "1 fields count as reachable only because another type that shares their declaration " +
+		"(type T2 T1, type H G[int]) uses them; no code names them through their own type"
+	code, out, errb := run(t, "dead", "--dir", dir)
+	if code != 0 {
+		t.Fatalf("dead exited %d: %s", code, errb)
+	}
+	for _, want := range []string{"unreachable field: example.com/fixture.(Notice).Code (exported)\n",
+		"unreachable field: example.com/fixture.(PgError).Code (exported)\n", "  - " + limitation + "\n"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("dead output must contain %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "(Notice).Message") || strings.Contains(out, "(Notice).Detail") {
+		t.Fatalf("fields whose shared declaration is read must not be reported:\n%s", out)
+	}
+
+	answers := runMcpTools(t, []string{"--dir", dir}, mcpCall(1, "gartograph_dead", `{}`))
+	requireCLIReport(t, "dead", answers[0], cliReport(t, "dead", "--format", "json", "--dir", dir))
+	var rep deadReport
+	if err := json.Unmarshal([]byte(answers[0].text), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if !hasLimitation(rep.Limitations, limitation, "") {
+		t.Fatalf("MCP dead must carry the shared-declaration count: %v", rep.Limitations)
+	}
+
+	code, out, errb = run(t, "dead", "--dir", dir, "--explain", "example.com/fixture.(Notice).Message")
+	if code != 0 {
+		t.Fatalf("dead --explain exited %d: %s", code, errb)
+	}
+	wantSteps := []string{"root: example.com/fixture.main",
+		"  -> example.com/fixture.(Notice).Message (shared declaration: named only through another type that shares it)"}
+	if got := strings.Split(strings.TrimSpace(out), "\n"); !slices.Equal(got, wantSteps) {
+		t.Fatalf("explain must mark the shared-declaration step:\n got %q\nwant %q", got, wantSteps)
+	}
+}

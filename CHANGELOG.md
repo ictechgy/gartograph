@@ -51,21 +51,31 @@
   `type H G[int]`)과 선언을 공유하는 필드의 이름 있는 접근을 그 선언을 공유하는 정점 하나로만 기록하던 것. 두
   타입은 필드 객체를 공유하는데 수확이 필드 객체마다 정점 ID 하나(나중에 만든 타입의 것)만 남겨, 어느 타입으로
   읽든 그 ID로 기록됐다 — pgx v5.11.0은 `type connRow baseRows` 때문에 `baseRows`의 필드 접근이 전부
-  `(connRow).…`로 기록돼 dead가 실제로 읽히는 `(baseRows).args` 등 17개를 unreachable로 냈다(`args`를 지우면
-  `r.args undefined`). 이제 이름 있는 접근(선택자, 승격 선택자의 경유 임베드, 키·위치 리터럴, `==` 비교)은 그
-  선언을 공유하는 정점 모두를 references로 가리키고, 필드 keep 표지는 그 정점 모두를 루트로 삼는다 — 정점은
-  타입마다 있지만 선언 줄은 하나라, 한 타입으로라도 읽히면 지울 수 없다("살아 있다" 쪽). 제네릭 인스턴스로 정의한
-  타입은 같은 인스턴스로 읽을 때만 묶인다(`type H G[int]`은 `H`·`G[int]`로 읽으면 `(H).v`와 `(G).v`, `G[string]`로
-  읽으면 `(G).v`만). 대조(위 수정까지 든 빌드와 비교, 같은 입력): 빠진 보고는 모두 필드이고 새 보고는 없다 — pgx
-  기본 682 → 628(`baseRows` 17, `pgproto3.ErrorResponse` 19 — `type NoticeResponse ErrorResponse`, `pgconn.Notice` 18
-  — `type Notice PgError`), `--retain-public` 34 → 17, x/net 3953 → 3944(`http3.roundTripState` 9), 562 → 550, x/text
-  4495 → 4487, 1266 → 1259(`compact.Tag` — `language.Tag`이 그 정의 타입이다, `triegen.builder`, `pipeline.Text`);
-  x/mod·x/sync·x/crypto·x/tools·이 저장소는 같다. 더해진 것은 그 접근의 references 간선뿐이다(pgx 182, x/text 281,
-  x/net 26). `pgconn.Notice` 18개는 모듈 안에서 `Notice`로는 읽히지 않고(`(*Notice)(pgErr)` 변환뿐) `PgError`로 읽히는
-  같은 선언이다 — 정점 단위로는 "Notice로 읽은 코드가 없다"가 참이지만 그 줄은 지울 수 없어 보고하지 않는다. 그
-  밖의 빠진 보고는 자기 타입으로 읽히는 필드였다(소스에서 확인했고, `baseRows.args`·`roundTripState.cc`는 지우면
-  빌드가 실패한다). limitation 가운데 태그 필드 보고 수만 그만큼 줄었다(x/text 141 →
-  137).
+  `(connRow).…`로 기록돼 dead가 실제로 읽히는 `(baseRows).args` 등 17개를 unreachable로 냈고(`args`를 지우면
+  `r.args undefined`), 읽은 적 없는 `(connRow).…`는 그 잘못 붙은 간선으로 살아 있었다. 이제 이름 있는 접근(선택자,
+  승격 선택자의 경유 임베드, 키·위치 리터럴, `==` 비교)은 코드가 거친 타입의 정점을 확정 references로, 선언을
+  공유하는 다른 정점을 `shared: true` references로 가리킨다(같은 관계에 자기 타입으로 읽은 지점이 하나라도 있으면
+  표시가 빠진다) — 정점은 타입마다 있지만 선언 줄은 하나라 한 타입으로라도 읽히면 지울 수 없다. 제네릭 인스턴스로
+  정의한 타입은 같은 인스턴스로 읽을 때만 묶인다(`type H G[int]`은 `H`·`G[int]`로 읽으면 `(H).v`와 `(G).v`,
+  `G[string]`로 읽으면 `(G).v`만). `dead`는 공유 간선으로만 산 필드(자기 타입으로는 아무도 이름을 적지 않은 필드)를
+  `N fields count as reachable only because another type that shares their declaration (type T2 T1, type H G[int])
+  uses them; no code names them through their own type`로 센다(CLI·MCP 같은 값, 위 승격 수와 겹치지 않는다 — 승격
+  간선도 있으면 승격 수에만 든다). `dead --explain`은 그 걸음을 `(shared declaration: …)`으로 표시한다. 필드 keep
+  표지는 그 선언을 공유하는 정점 모두를 루트로 삼는다(표지가 붙은 줄이 모두의 선언이다). 대조(위 승격 수정까지 든
+  빌드와 비교, 같은 입력): 빠진 보고는 모두 필드이고 새 보고는 없으며, 빠진 수 = 자기 타입으로 읽히는 필드(전에
+  거짓이던 보고, 세지 않는다) + 공유 간선으로만 사는 필드(센다)다 — pgx 기본 54 = 36(`baseRows` 17,
+  `pgproto3.ErrorResponse` 19) + 18(`pgconn.Notice`, `type Notice PgError`), `--retain-public` 17 = 17 + 0, x/net 기본
+  9 = 9(`http3.roundTripState`) + 0, `--retain-public` 12 = 10 + 2(`http2.bufferedWriter`), x/text 기본 8 = 8 + 0,
+  `--retain-public` 7 = 7 + 0(`compact.Tag`·`triegen.builder`·`pipeline.Text`); x/mod·x/sync·x/crypto·x/tools·이
+  저장소는 보고가 같다. 새 limitation 수는 그 빠진 몫에 더해, 예전에 잘못 붙은 간선으로 살아 있어 보고도 계수도
+  없던 필드를 함께 센다: pgx 기본 54 = 18 + 36(`NoticeResponse` 19, `connRow` 17), `--retain-public` 17 = 0 + 17,
+  x/net 기본 8 = 0 + 8(`http3.transportResponseBody`), `--retain-public` 11 = 2 + 9, x/text 기본 5 = 0 + 5
+  (`pipeline.rawText` 4, `triegen.simpleCompacter` 1), `--retain-public` 4 = 0 + 4, x/crypto 기본 16 = 0 + 16(모듈 밖
+  struct로 정의한 `acme.certOptTemplate` 11 — `x509.Certificate`, `ssh.ecdsaPublicKey` 3, `ssh.rsaPublicKey` 2 — 그
+  필드는 모듈 밖 타입으로만 읽힌다). 심볼 문서는 정점·문서 limitation이 같고, 간선은 더해지거나(확정 references
+  pgx 156, x/text 240, x/net 23, 공유 references pgx 26, x/text 41, x/net 3) 예전의 잘못 붙은 간선이 `shared: true`를
+  얻을 뿐이다(pgx 156, x/crypto 146, x/text 240, x/net 23 — 다른 바뀐 간선은 없다). type 레벨 문서와 `cycles` 출력은
+  같다. dead limitation 가운데 태그 필드 보고 수만 그만큼 줄었다(x/text 141 → 137).
 - type·symbol 레벨 수확(`graph`, 그 문서를 읽는 `dead`·`cycles`·`query`·`impact`·`path`·`shared`·`reach`·`metrics`·
   MCP): 선택자 `x.Sel` 하나를 참조 지점 둘로 기록하던 것. 선택자 시작 위치로 참조를 기록한 뒤 Sel 식별자에서 같은
   객체를 다시 기록해, references 간선의 `positions`에 같은 식이 두 번(선택자 시작 열·Sel 열 — 이 저장소

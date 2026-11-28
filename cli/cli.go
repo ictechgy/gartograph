@@ -760,7 +760,7 @@ func cmdDead(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	limitations := deadLimitations(doc, *algo, *retainPublic, unknown, all, findings, len(stale),
-		analysis.PromotionOnlyFields(doc, reachable, roots))
+		analysis.InferredFieldRetention(doc, reachable, roots))
 
 	switch *format {
 	case "json":
@@ -816,10 +816,11 @@ func cmdDead(args []string, stdout, stderr io.Writer) int {
 // limitation을 정하고, baselined 보고도 같은 사각지대에 있다. reported는 baseline으로 거른 뒤 실제로 내는
 // 보고다 — 수를 말하는 limitation(생성 파일·태그 필드 보고 수)은 그 목록과 맞아야, baseline이 전부 흡수한
 // 빈 unreachable 옆에 "N unreachable findings"가 남지 않는다(MCP는 baseline이 없어 findings와 같다).
-// stale은 더 이상 나오지 않는 baseline 보고 수다(MCP는 baseline이 없어 0). promotionOnly는 승격 간선으로만
-// 도달해 보고에서 빠진 임베드 필드 수다(analysis.PromotionOnlyFields) — 보고가 아니라 도달 집합에서 센다.
+// stale은 더 이상 나오지 않는 baseline 보고 수다(MCP는 baseline이 없어 0). retained는 이름 있는 접근 없이 승격
+// 간선이나 공유 선언 간선으로만 도달해 보고에서 빠진 필드 수다(analysis.InferredFieldRetention) — 보고가 아니라
+// 도달 집합에서 센다.
 func deadLimitations(doc *graph.Document, algo string, retainPublic bool, unknown []string,
-	findings, reported []analysis.Finding, stale, promotionOnly int) []string {
+	findings, reported []analysis.Finding, stale int, retained analysis.FieldRetention) []string {
 	limitations := append([]string(nil), doc.Limitations...)
 	for _, u := range unknown {
 		limitations = append(limitations,
@@ -844,12 +845,17 @@ func deadLimitations(doc *graph.Document, algo string, retainPublic bool, unknow
 			"field reachability counts named accesses (x.F, T{F: v}, positional literals); "+
 				"reflection, serialization (encoding/json, gob), and whole-struct copies are invisible to this graph")
 	}
-	if promotionOnly > 0 {
+	if retained.Promotion > 0 {
 		limitations = append(limitations, fmt.Sprintf(
 			"%d embedded fields count as reachable only because a reachable struct type that embeds them "+
 				"(directly or through other embedded fields) implements an interface through methods promoted "+
 				"from them (interface calls name no field); they are unused if that struct is never used as such "+
-				"an interface", promotionOnly))
+				"an interface", retained.Promotion))
+	}
+	if retained.Shared > 0 {
+		limitations = append(limitations, fmt.Sprintf(
+			"%d fields count as reachable only because another type that shares their declaration "+
+				"(type T2 T1, type H G[int]) uses them; no code names them through their own type", retained.Shared))
 	}
 	if n := taggedFieldFindings(reported); n > 0 {
 		limitations = append(limitations, fmt.Sprintf(
@@ -1078,6 +1084,8 @@ func explainDead(doc *graph.Document, id string, roots []string, algo string,
 		// 합성 걸음은 문서 간선이 없다 — 표시하지 않으면 소비자가 간선을 찾다 실패한다.
 		if ifaces, ok := analysis.IsExternalDispatch(doc, path[i-1], p); ok {
 			textLine(stdout, "  -> %s (external dispatch: %s)", p, strings.Join(ifaces, " | "))
+		} else if analysis.IsSharedStep(doc, path[i-1], p) {
+			textLine(stdout, "  -> %s (shared declaration: named only through another type that shares it)", p)
 		} else if analysis.IsPromotionStep(doc, path[i-1], p) {
 			// 문서 간선은 있지만 필드 이름을 적은 코드는 없다 — 승격 규칙에서 온 걸음임을 밝힌다.
 			textLine(stdout, "  -> %s (interface promotion: a struct embedding this field implements an "+
