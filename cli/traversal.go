@@ -246,7 +246,7 @@ func collectRoots(positional []string, rootsFrom string) ([]string, error) {
 func readRootsFrom(path string) ([]string, error) {
 	var r io.Reader = stdinReader
 	if path != "-" {
-		f, err := os.Open(path)
+		f, _, err := graph.OpenRegular(path)
 		if err != nil {
 			return nil, &usageError{fmt.Sprintf("--roots-from could not be read: %v; pass a readable file or - for stdin", err)}
 		}
@@ -762,6 +762,10 @@ func traversalLimitations(doc *graph.Document, res *analysis.TraversalResult, mi
 	if res.EvidenceApproximated {
 		out = append(out, "evidence-approximated: too many roots for exact per-root evidence; "+
 			"symbols downstream of any reached candidate edge are reported as candidate")
+	}
+	if res.FieldTypesInferred {
+		out = append(out, "field-types-inferred: the graph document predates fieldTypeRefs; --type-edges members "+
+			"matched field types by their spelling, which misses aliases and can match names inside struct tags — re-harvest")
 	}
 	if res.TypeEdgesNarrowed > 0 {
 		out = append(out, fmt.Sprintf("type-edges-members: %d symbol(s) were not reached because struct field types "+

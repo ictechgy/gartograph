@@ -262,7 +262,7 @@ func scanVerticesForFiles(d *graph.Document, files []string) (roots, unmapped []
 			}
 			matched = true
 		}
-		if pkg := packageForFile(d, abs); pkg != "" && d.HasVertex(pkg) {
+		if pkg := packageForFile(d, abs, realPaths{}); pkg != "" && d.HasVertex(pkg) {
 			if !seen[pkg] {
 				seen[pkg] = true
 				roots = append(roots, pkg)

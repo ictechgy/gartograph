@@ -49,8 +49,8 @@ func (h *harvester) markExternalDispatch(internal []*packages.Package) {
 	for i, v := range h.doc.Vertices {
 		index[v.ID] = i
 	}
-	for _, named := range concreteTypes(internal) {
-		h.markTypeDispatch(named, ifaces, index)
+	for _, t := range h.concrete {
+		h.markTypeDispatch(t, ifaces, index)
 	}
 	h.finalizeSatisfies(index, hiddenNames(ifaces))
 }
@@ -99,17 +99,16 @@ func pruneHidden(satisfies []string, hidden map[string]bool) []string {
 // 그 인터페이스 메서드를 구현하는 메서드 정점에 사실을 싣고, 구현에 쓰이는 임베드 필드를
 // 승격 간선으로 잇는다(interfacePromotions — 모듈 밖 타입에서 승격된 메서드도 필드는 모듈 것이다).
 // 포인터 메서드 집합으로 본다 — 값·포인터 리시버 어느 쪽이 인터페이스로
-// 변환돼도 외부 코드가 부를 수 있다.
-func (h *harvester) markTypeDispatch(named *types.Named, ifaces []externalIface,
-	index map[string]int) {
-	ptr := types.NewPointer(named)
-	mset := types.NewMethodSet(ptr)
+// 변환돼도 외부 코드가 부를 수 있다. 제네릭 타입은 코드에 나타난 인스턴스(R[byte])가 만족하는 인터페이스를
+// 원형 메서드에 싣는다 — 원형만 보면 Read([]T)가 io.Reader와 맞지 않는다.
+func (h *harvester) markTypeDispatch(t concreteType, ifaces []externalIface, index map[string]int) {
+	mset := t.mset
 	if mset.Len() == 0 {
 		return
 	}
 	have := methodNameSet(mset)
 	for _, ext := range ifaces {
-		if !hasAllNames(have, ext.names) || !types.Implements(ptr, ext.iface) {
+		if !hasAllNames(have, ext.names) || !satisfiesExternal(t, ext.iface) {
 			continue
 		}
 		h.interfacePromotions(mset, ext.iface)
@@ -204,29 +203,14 @@ func methodNames(iface *types.Interface) []string {
 	return names
 }
 
-// concreteTypes는 모듈 안 패키지 스코프의 인터페이스가 아닌 명명 타입을 모은다.
-func concreteTypes(internal []*packages.Package) []*types.Named {
-	var out []*types.Named
-	for _, p := range internal {
-		if p.Types == nil {
-			continue
-		}
-		scope := p.Types.Scope()
-		for _, name := range scope.Names() {
-			tn, ok := scope.Lookup(name).(*types.TypeName)
-			if !ok || tn.IsAlias() {
-				continue
-			}
-			named, ok := tn.Type().(*types.Named)
-			if !ok {
-				continue
-			}
-			if _, isIface := named.Underlying().(*types.Interface); !isIface {
-				out = append(out, named)
-			}
-		}
+// satisfiesExternal은 구체 타입이 모듈 밖 인터페이스를 만족하는지 본다. 제네릭 원형은 타입 인자와 무관하게
+// 만족할 때만이고(인스턴스는 observedConcrete가 따로 담는다), 제네릭 함수 안의 인스턴스(R[X])는 타입 인자를
+// 알 수 없어 서명이 맞을 수 있으면 만족한다고 본다.
+func satisfiesExternal(t concreteType, iface *types.Interface) bool {
+	if isGenericOrigin(t.typ) || !t.open {
+		return types.Implements(types.NewPointer(t.typ), iface)
 	}
-	return out
+	return t.match(implTarget{typ: iface, iface: iface}) != implNone
 }
 
 // externalInterfaces는 모듈 패키지가 전이적으로 import하는 모듈 밖 패키지의
@@ -280,11 +264,12 @@ func newExternalIface(name string, iface *types.Interface) externalIface {
 	return externalIface{name: name, iface: iface, names: methodNames(iface)}
 }
 
-// importClosure는 모듈 패키지에서 출발한 types 레벨 import 전이 폐포를
-// 경로 순으로 돌려준다 — 순회 순서가 결과 순서를 흔들지 않게 한다.
+// importClosure는 모듈 패키지에서 출발한 types 레벨 import 전이 폐포를 경로 순으로 돌려준다 — 순회 순서가
+// 결과 순서를 흔들지 않게 한다. 방문은 경로가 아니라 패키지 객체로 가른다 — 테스트 변형은 원 패키지와 경로가
+// 같고 _test.go만 import하는 패키지를 더 가진다.
 func importClosure(internal []*packages.Package) []*types.Package {
-	seen := map[string]*types.Package{}
-	var queue []*types.Package
+	seen := map[*types.Package]bool{}
+	var out, queue []*types.Package
 	for _, p := range internal {
 		if p.Types != nil {
 			queue = append(queue, p.Types)
@@ -293,20 +278,13 @@ func importClosure(internal []*packages.Package) []*types.Package {
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
-		if _, ok := seen[cur.Path()]; ok {
+		if seen[cur] {
 			continue
 		}
-		seen[cur.Path()] = cur
+		seen[cur] = true
+		out = append(out, cur)
 		queue = append(queue, cur.Imports()...)
 	}
-	paths := make([]string, 0, len(seen))
-	for path := range seen {
-		paths = append(paths, path)
-	}
-	sort.Strings(paths)
-	out := make([]*types.Package, len(paths))
-	for i, path := range paths {
-		out[i] = seen[path]
-	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Path() < out[j].Path() })
 	return out
 }

@@ -321,7 +321,7 @@ func legacyServeMuxModule(m *packages.Module) bool {
 	if m.GoMod == "" {
 		return false
 	}
-	data, err := os.ReadFile(m.GoMod)
+	data, err := graph.ReadRegularFile(m.GoMod, maxModuleFile)
 	return err == nil && muxGoDebug.Match(godebugLines(string(data)))
 }
 

@@ -332,6 +332,8 @@ func buildDocument(root string, reachable []*packages.Package, includeDeps bool,
 		Tool:    graph.Tool,
 		Level:   graph.LevelPackage,
 		Root:    root,
+		// keep·vertexFor가 모든 패키지 정점의 External을 적재 사실(Module.Main)로 정한다.
+		PackageOwnership: true,
 	}
 	kept := make(map[string]*packages.Package)
 	// 생략 수는 (패키지, 대상) 집합으로 센다 — 테스트 변형("p [p.test]")은 원 패키지의 import와
@@ -517,17 +519,14 @@ const maxGeneratedHeader = 1 << 20
 
 // isGeneratedFile은 파일의 패키지 절 이전에 생성 표지가 있는지 본다.
 // 정규 파일만 읽는다 — 쓰는 쪽이 없는 FIFO는 open에서 영원히 막히고 장치는 끝없이 읽히므로,
-// 막히지 않게 연 뒤(readFlags) 연 파일의 종류를 fstat로 본다. 경로를 Lstat하지 않는 이유는
+// 막히지 않게 연 뒤 연 파일의 종류를 fstat로 본다(graph.OpenRegular). 경로를 Lstat하지 않는 이유는
 // 링크를 따라간 정상 .go 파일의 판정을 그대로 두기 위해서다.
 func isGeneratedFile(path string) bool {
-	f, err := os.OpenFile(path, readFlags, 0)
+	f, _, err := graph.OpenRegular(path)
 	if err != nil {
 		return false
 	}
 	defer f.Close()
-	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
-		return false
-	}
 	sc := bufio.NewScanner(io.LimitReader(f, maxGeneratedHeader))
 	for sc.Scan() {
 		line := sc.Text()

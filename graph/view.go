@@ -67,6 +67,9 @@ func (d *Document) View(l Level) (*Document, error) {
 		InitializerRoots:    d.InitializerRoots,
 		DispatchEvidence:    d.DispatchEvidence,
 		ModuleLocalDispatch: d.ModuleLocalDispatch,
+		APIShapes:           d.APIShapes,
+		FieldTypeRefs:       d.FieldTypeRefs,
+		PackageOwnership:    d.PackageOwnership,
 	}
 	alive := make(map[string]bool)
 	for _, v := range d.Vertices {

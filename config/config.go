@@ -5,8 +5,8 @@
 package config
 
 import (
+	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -193,29 +193,19 @@ func Load(path string) (*File, error) {
 // readRulesFile은 규칙 파일을 상한까지 읽는다. .gartograph.yml은 분석 대상 저장소가 고르는
 // 경로라 /dev/zero나 FIFO를 가리키는 링크일 수 있다 — os.ReadFile은 그런 입력에서 메모리를
 // 다 쓰거나 open에서 영원히 막히고, 수확 명령은 전부 exclude를 읽으려고 이 파일을 연다.
-// 그래서 막히지 않게 열고(readFlags) 연 파일이 정규 파일인지 fstat로 본 뒤 읽는다.
+// 그래서 막히지 않게 열고 연 파일이 정규 파일인지 본 뒤 읽는다(graph.ReadRegularFile).
 // 링크 자체는 막지 않는다 — 대상이 정규 파일이면 공유 설정을 링크로 두는 저장소가 그대로 돈다.
 func readRulesFile(path string) ([]byte, error) {
-	f, err := os.OpenFile(path, readFlags, 0)
-	if err != nil {
-		return nil, fmt.Errorf("reading rules file: %w", err)
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("reading rules file: %w", err)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("rules file %s is not a regular file (mode %s); "+
-			"replace it with a YAML file or a link to one", path, info.Mode())
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxRulesFileSize+1))
-	if err != nil {
-		return nil, fmt.Errorf("reading rules file: %w", err)
-	}
-	if len(data) > maxRulesFileSize {
+	data, err := graph.ReadRegularFile(path, maxRulesFileSize)
+	switch {
+	case errors.Is(err, graph.ErrNotRegular):
+		return nil, fmt.Errorf("rules file %s is not a regular file; "+
+			"replace it with a YAML file or a link to one", path)
+	case errors.Is(err, graph.ErrTooLarge):
 		return nil, fmt.Errorf("rules file %s is larger than %d MiB; "+
 			"check that it is the intended YAML rules file", path, maxRulesFileSize>>20)
+	case err != nil:
+		return nil, fmt.Errorf("reading rules file: %w", err)
 	}
 	return data, nil
 }

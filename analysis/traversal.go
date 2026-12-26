@@ -81,6 +81,8 @@ type TraversalResult struct {
 	// TypeEdgesNarrowed는 members 모드 때문에 닿지 않은 정점 수다(같은 root·깊이로 all이 더 닿는 정점,
 	// countNarrowed).
 	TypeEdgesNarrowed int
+	// FieldTypesInferred는 members 모드가 필드의 타입을 표기 문자열에서 짐작했는지다(InferredFieldTypes).
+	FieldTypesInferred bool
 }
 
 // Traverse는 모든 root를 한 번에 출발시키는 단계 동기 너비 우선 순회다(isthmus
@@ -107,7 +109,8 @@ func Traverse(d *graph.Document, req TraversalRequest) *TraversalResult {
 	adj, moved := buildTraversalAdjacency(d, req.Direction, false, req.TypeEdges)
 	prop := propagate(adj, req.Roots, req.MaxDepth)
 	rows := reachedRows(adj, prop.levels, req.Roots)
-	res := &TraversalResult{EvidenceClassified: d.DispatchEvidence}
+	res := &TraversalResult{EvidenceClassified: d.DispatchEvidence,
+		FieldTypesInferred: req.TypeEdges == TypeEdgesMembers && InferredFieldTypes(d)}
 	if len(moved) > 0 {
 		res.TypeEdgesNarrowed = countNarrowed(d, req.Direction, req.Roots, req.MaxDepth, rows)
 	}

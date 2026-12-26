@@ -6,7 +6,6 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -93,11 +92,14 @@ type baselineEnvelope struct {
 	Version int    `json:"version"`
 }
 
+// maxBaselineFile은 baseline 파일에서 읽는 상한이다.
+const maxBaselineFile = 16 << 20
+
 // loadBaselineJSON은 baseline 파일을 읽어 봉투를 검증한 뒤 out에 디코드한다.
 // 봉투 검증이 본체다 — 그래프 JSON이나 다른 kind의 baseline을 읽으면
 // 모든 항목이 fresh로 보고돼 "알려진 항목" 계약이 깨진다.
 func loadBaselineJSON(path, wantKind, genHint string, out any) error {
-	data, err := os.ReadFile(path)
+	data, err := graph.ReadRegularFile(path, maxBaselineFile)
 	if err != nil {
 		return fmt.Errorf("reading baseline %s: %w", path, err)
 	}

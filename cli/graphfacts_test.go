@@ -1,0 +1,394 @@
+package cli
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/ictechgy/gartograph/analysis"
+	"github.com/ictechgy/gartograph/internal/testutil"
+)
+
+const fixMod = "example.com/fixture"
+
+// deadIDs는 dead --format json의 미도달 ID와 원문이다.
+func deadIDs(t *testing.T, args ...string) ([]string, string) {
+	t.Helper()
+	code, out, errb := run(t, append([]string{"dead", "--format", "json"}, args...)...)
+	if code != 0 {
+		t.Fatalf("dead %q: %d %s", args, code, errb)
+	}
+	var rep struct {
+		Unreachable []analysis.Finding `json:"unreachable"`
+	}
+	if err := json.Unmarshal([]byte(out), &rep); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	var ids []string
+	for _, f := range rep.Unreachable {
+		ids = append(ids, f.ID)
+	}
+	return ids, out
+}
+
+// TestDeadKeepsRuntimeDispatchTargets는 실제로 실행되는 메서드가 CHA dead에 나오지 않는지 본다. 리뷰에서 확인한
+// 네 갈래다: 철자가 같은 이름 없는 인터페이스가 다른 패키지의 비공개 메서드를 가리킬 때의 캐시 충돌, 이름 없는
+// struct의 승격, 제네릭 타입의 인스턴스가 만족하는 모듈 밖 인터페이스, 별칭 포인터로 임베드한 승격 필드.
+// want는 끝까지 미도달이어야 하는 대조군이다.
+func TestDeadKeepsRuntimeDispatchTargets(t *testing.T) {
+	sealed := func(pkg string) string {
+		return "package " + pkg + "\n\ntype T struct{}\n\nfunc (T) M() {}\nfunc (T) seal() {}\n\nfunc Run(v any) { v.(interface{ M(); seal() }).M() }\n"
+	}
+	for name, tc := range map[string]struct {
+		files map[string]string
+		want  []string
+	}{
+		"same spelling, different package": {files: map[string]string{
+			"main.go": "package main\n\nimport (\n\t\"example.com/fixture/a\"\n\t\"example.com/fixture/b\"\n)\n\nfunc main() { a.Run(a.T{}); b.Run(b.T{}) }\n",
+			"a/a.go":  sealed("a"), "b/b.go": sealed("b"),
+		}, want: []string{fixMod + "/a.(T).seal", fixMod + "/b.(T).seal"}},
+		"anonymous composite": {files: map[string]string{"main.go": `package main
+
+type I interface{ A(); B() }
+type X struct{}
+type Y struct{}
+
+func (X) A() {}
+func (Y) B() {}
+func (Y) Unused() {}
+
+func main() {
+	var v I = struct{ X; Y }{}
+	v.A()
+	v.B()
+}
+`}, want: []string{fixMod + ".(Y).Unused"}},
+		"generic instance": {files: map[string]string{"main.go": `package main
+
+import "io"
+
+type R[T any] struct{}
+
+func (R[T]) Read([]T) (int, error) { return 0, nil }
+
+func main() {
+	var r io.Reader = R[byte]{}
+	r.Read(nil)
+}
+`}},
+		"generic instance that cannot match": {files: map[string]string{"main.go": `package main
+
+type R[T any] struct{}
+
+func (R[T]) Read([]T) (int, error) { return 0, nil }
+
+func main() { _ = R[string]{} }
+`}, want: []string{fixMod + ".(R).Read"}},
+		"alias pointer embed": {files: map[string]string{"main.go": `package main
+
+type S struct{ V int }
+type P = *S
+type U struct{ P }
+
+func main() { println(U{&S{}}.V) }
+`}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, out := deadIDs(t, "--dir", testutil.WriteModule(t, tc.files))
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("want %q, got %q\n%s", tc.want, got, out)
+			}
+		})
+	}
+}
+
+// TestDeadSeesTestOnlyDependencyDispatch는 _test.go만 import한 모듈의 인터페이스 호출이 메서드를 살리는지 본다.
+func TestDeadSeesTestOnlyDependencyDispatch(t *testing.T) {
+	dir := testutil.WriteModule(t, map[string]string{
+		"go.mod":     "module example.com/fixture\n\ngo 1.27\n\nrequire x.test/dep v0.0.0\n\nreplace x.test/dep => ./dep\n",
+		"s.go":       "package fixture\n\ntype S struct{}\n\nfunc (S) RunTestOnly() {}\nfunc (S) Never() {}\n",
+		"s_test.go":  "package fixture\n\nimport (\n\t\"testing\"\n\n\t\"x.test/dep\"\n)\n\nfunc TestUse(t *testing.T) { dep.Use(S{}) }\n",
+		"dep/go.mod": "module x.test/dep\n\ngo 1.27\n",
+		"dep/dep.go": "package dep\n\ntype I interface{ RunTestOnly() }\n\nfunc Use(i I) { i.RunTestOnly() }\n",
+	})
+	if got, out := deadIDs(t, "--dir", dir, "--tests"); !slices.Equal(got, []string{fixMod + ".(S).Never"}) {
+		t.Fatalf("only Never is unreachable: %q\n%s", got, out)
+	}
+}
+
+// TestDeadIgnoresExternalMethodsAndInitMethods는 --deps가 표준 라이브러리 메서드를 정리 후보로 만들지 않고, init이라는
+// 이름의 메서드가 초기화 루트가 되지 않는지 본다. 진짜 init은 여전히 루트다.
+func TestDeadIgnoresExternalMethodsAndInitMethods(t *testing.T) {
+	dir := testutil.WriteModule(t, map[string]string{"main.go": `package main
+
+import "sync"
+
+type holder struct{ sync.Mutex }
+
+type T struct{}
+
+func (T) init() { hidden() }
+func hidden()   {}
+func init()     { seen() }
+func seen()     {}
+
+func main() {
+	var h holder
+	h.Lock()
+	h.Unlock()
+	_ = T{}
+}
+`})
+	want := []string{fixMod + ".(T).init", fixMod + ".hidden"}
+	for _, args := range [][]string{{"--dir", dir}, {"--dir", dir, "--deps"}, {"--dir", dir, "--algo", "rta"}} {
+		if got, out := deadIDs(t, args...); !slices.Equal(got, want) {
+			t.Errorf("%q: want %q, got %q\n%s", args, want, got, out)
+		}
+	}
+}
+
+// TestAssemblyCallersKeepGoFunctions는 어셈블리만 부르는 함수가 CHA·RTA 모두에서 살고, 어셈블리 함수의 선언에서
+// impact가 이어지며, 파일 안 심볼과 주석 속 이름은 아무것도 살리지 않는지 본다.
+func TestAssemblyCallersKeepGoFunctions(t *testing.T) {
+	dir := testutil.WriteModule(t, map[string]string{
+		"main.go": "package main\n\nfunc entry()\n\nfunc helper() {}\nfunc local() {}\nfunc commented() {}\n\nfunc main() { entry() }\n",
+		"asm.s": "// CALL ·commented(SB)\n/* CALL ·commented(SB)\n*/\nTEXT local<>(SB), $0\n\tRET\n\nTEXT ·entry(SB), $0-0\n" +
+			"\tCALL ·helper(SB)\n\tCALL ·local<>(SB)\n\tJMP example·com∕fixture·missing(SB)\n\tRET\n",
+	})
+	want := []string{fixMod + ".commented", fixMod + ".local"}
+	for _, algo := range []string{"cha", "rta"} {
+		if got, out := deadIDs(t, "--dir", dir, "--algo", algo); !slices.Equal(got, want) {
+			t.Errorf("%s: want %q, got %q\n%s", algo, want, got, out)
+		}
+	}
+	if code, out, errb := run(t, "impact", fixMod+".helper", "--dir", dir); code != 0 || !strings.Contains(out, fixMod+".entry") {
+		t.Fatalf("impact must reach the assembly function: %d %s%s", code, out, errb)
+	}
+}
+
+// TestSignatureRuleSeesTypeParameterConstraints는 공개 제네릭 타입의 제약이 드러낸 의존을 signature 규칙이 잡는지 본다.
+func TestSignatureRuleSeesTypeParameterConstraints(t *testing.T) {
+	dir := testutil.WriteModule(t, map[string]string{
+		"api/api.go":      "package api\n\nimport \"example.com/fixture/db\"\n\ntype Box[T db.C] struct{}\n",
+		"db/db.go":        "package db\n\ntype C interface{ ~int }\n",
+		".gartograph.yml": "components:\n  api: [api]\n  db: [db]\nsignature:\n  api: []\n",
+	})
+	if code, out, errb := run(t, "rules", "--dir", dir, "--strict"); code != 1 || !strings.Contains(out, "Box") {
+		t.Fatalf("a constraint leak must violate the signature rule: %d %s%s", code, out, errb)
+	}
+}
+
+// TestImpossibleGenericImplementationIsNoCycle은 어떤 타입 인자로도 만족할 수 없는 구현을 확정 순환으로 세지 않는지 본다.
+func TestImpossibleGenericImplementationIsNoCycle(t *testing.T) {
+	dir := testutil.WriteModule(t, map[string]string{"a.go": `package fixture
+
+type A[T any] struct{}
+
+func (A[T]) M(string) {}
+
+type I interface{ M(A[int]) }
+`})
+	if code, out, errb := run(t, "cycles", "--level", "type", "--strict", "--dir", dir); code != 0 {
+		t.Fatalf("no instance of A implements I: %d %s%s", code, out, errb)
+	}
+}
+
+// reached는 순회 문서의 도달 ID → 근거 등급이다.
+func reached(t *testing.T, args ...string) map[string]string {
+	t.Helper()
+	code, out, errb := run(t, append(args, "--revision", "fixture")...)
+	if code != 0 {
+		t.Fatalf("%q: %d %s", args, code, errb)
+	}
+	var doc struct {
+		Reached []struct {
+			Symbol struct {
+				USR string `json:"usr"`
+			} `json:"symbol"`
+			Evidence string `json:"evidence"`
+		} `json:"reached"`
+	}
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	got := map[string]string{}
+	for _, r := range doc.Reached {
+		got[r.Symbol.USR] = r.Evidence
+	}
+	return got
+}
+
+// TestReachFollowsDeclaredFieldTypes는 members 순회가 표기 문자열이 아니라 필드 선언의 타입 참조를 따르는지 본다:
+// 별칭 필드는 별칭으로 이어지고 필드를 쓰지 않는 메서드로는 번지지 않으며, 태그 안의 이름은 타입이 아니다. 선언을
+// 공유하는 다른 타입의 필드는 후보로만 닿고, 실제로 읽으면 확정이다.
+func TestReachFollowsDeclaredFieldTypes(t *testing.T) {
+	dir := testutil.WriteModule(t, map[string]string{"a.go": `package fixture
+
+type Row struct{ ID int }
+type Alias = Row
+type H struct{ User Alias }
+
+func (H) Health() {}
+
+type Order struct{}
+type Store struct {
+	Meta struct {
+		X int ` + "`note:\"example.com/fixture.Order\"`" + `
+	}
+	Last Order
+}
+
+func Get(s Store) { _ = s.Meta }
+
+type A struct{ X Order }
+type B A
+
+func Read(a A) { _ = a.X }
+func Both(a A, b B) { _, _ = a.X, b.X }
+`})
+	if got := reached(t, "reach", fixMod+".(H).Health", "--dir", dir); got[fixMod+".Alias"] != "" || got[fixMod+".Row"] != "" {
+		t.Errorf("Health does not use the User field: %v", got)
+	}
+	if got := reached(t, "reach", fixMod+".(H).User", "--dir", dir); got[fixMod+".Alias"] != "direct" || got[fixMod+".Row"] != "direct" {
+		t.Errorf("the User field names Alias, which is Row: %v", got)
+	}
+	if got := reached(t, "reach", fixMod+".Get", "--dir", dir); got[fixMod+".(Store).Meta"] != "direct" || got[fixMod+".Order"] != "" {
+		t.Errorf("a name inside a struct tag is not a type reference: %v", got)
+	}
+	if got := reached(t, "reach", fixMod+".Read", "--dir", dir); got[fixMod+".(A).X"] != "direct" || got[fixMod+".(B).X"] != "candidate" {
+		t.Errorf("only A's field is read: %v", got)
+	}
+	if got := reached(t, "reach", fixMod+".Both", "--dir", dir); got[fixMod+".(B).X"] != "direct" {
+		t.Errorf("a real read of B's field must restore direct evidence: %v", got)
+	}
+	if got := reached(t, "reach", fixMod+".(B).X", "--dir", dir); got[fixMod+".Order"] != "direct" {
+		t.Errorf("a field that shares a declaration still has its declared type: %v", got)
+	}
+}
+
+// TestExplainRTAThroughClosures는 클로저 안에서만 불리는 함수의 RTA 설명이 판정과 같은지 본다.
+func TestExplainRTAThroughClosures(t *testing.T) {
+	dir := testutil.WriteModule(t, map[string]string{"main.go": `package main
+
+func live() {}
+func dead() {}
+
+func main() { func() { func() { live() }() }() }
+`})
+	args := []string{"dead", "--dir", dir, "--algo", "rta", "--explain"}
+	if code, out, errb := run(t, append(args, fixMod+".live")...); code != 0 || !strings.Contains(out, "root: "+fixMod+".main") ||
+		!strings.Contains(out, "-> "+fixMod+".live") {
+		t.Errorf("live is called through closures: %d %s%s", code, out, errb)
+	}
+	if code, out, errb := run(t, append(args, fixMod+".dead")...); code != 0 || !strings.Contains(out, "no path from") {
+		t.Errorf("dead has no path: %d %s%s", code, out, errb)
+	}
+}
+
+// TestRulesMatchNestedExternalModuleByFullPath는 단일 모듈에서도 외부 중첩 모듈이 전체 경로 패턴에 맞는지 본다.
+func TestRulesMatchNestedExternalModuleByFullPath(t *testing.T) {
+	dir := testutil.WriteModule(t, map[string]string{
+		"go.mod":          "module example.com/m\n\ngo 1.27\n\nrequire example.com/m/lib v0.0.0\n\nreplace example.com/m/lib => ./lib\n",
+		"app/app.go":      "package app\n\nimport _ \"example.com/m/lib\"\n",
+		"lib/go.mod":      "module example.com/m/lib\n\ngo 1.27\n",
+		"lib/lib.go":      "package lib\n",
+		".gartograph.yml": "components:\n  app: [app]\n  lib: [example.com/m/lib]\ndeny:\n  app: [lib]\n",
+	})
+	if code, out, errb := run(t, "rules", "--dir", dir, "--deps", "--strict"); code != 1 || !strings.Contains(out, "example.com/m/lib") {
+		t.Fatalf("the deny rule must match the external module: %d %s%s", code, out, errb)
+	}
+}
+
+// TestImpactFilesResolveRealPaths는 심볼릭 링크로 적은 --dir과 실제 경로가 같은 파일로 풀리는지, 경로로 만든 패키지 ID가
+// 같은 이름의 함수로 새지 않는지 본다.
+func TestImpactFilesResolveRealPaths(t *testing.T) {
+	dir := testutil.WriteModule(t, map[string]string{
+		"pkg/pkg.go":     "package pkg\n\nfunc F() {}\n\nfunc G() { F() }\n",
+		"pkg.F/other.go": "package other\n",
+	})
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	type affected struct {
+		Roots         []string `json:"roots"`
+		UnmappedFiles []string `json:"unmappedFiles"`
+	}
+	impact := func(from, file string) affected {
+		t.Helper()
+		code, out, errb := run(t, "impact", "--dir", from, "--pattern", "./pkg", "--files", file, "--format", "json")
+		var got affected
+		if err := json.Unmarshal([]byte(out), &got); code != 0 || err != nil {
+			t.Fatalf("impact --files %s: %d %v %s%s", file, code, err, out, errb)
+		}
+		return got
+	}
+	for _, from := range []string{link, real} {
+		for _, base := range []string{link, real} {
+			got := impact(from, filepath.Join(base, "pkg/pkg.go"))
+			if !slices.Contains(got.Roots, fixMod+"/pkg.F") || !slices.Contains(got.Roots, fixMod+"/pkg") || len(got.UnmappedFiles) != 0 {
+				t.Errorf("--dir %s, file under %s: %+v", from, base, got)
+			}
+		}
+	}
+	if got := impact(real, "pkg.F/other.go"); len(got.Roots) != 0 || len(got.UnmappedFiles) != 1 {
+		t.Errorf("a directory named like a function must stay unmapped: %+v", got)
+	}
+}
+
+// TestDiffStrictComparesDeclarationShapes는 저장 문서(JSON 왕복)의 diff --strict가 선언 형태로 판정하는지 본다: 빈
+// struct는 여전히 struct이고, 임베드 해제·기본 타입 서명·제약·변수 타입 변경은 breaking이며, 파라미터나 타입
+// 파라미터 이름만 바꾼 것은 변경이 아니다.
+func TestDiffStrictComparesDeclarationShapes(t *testing.T) {
+	const base = "type Base struct{}\n\nfunc (Base) Do() {}\n"
+	for name, tc := range map[string]struct{ old, new, want string }{
+		"empty struct stays a struct": {"type T struct{ x int }", "type T struct{}", ""},
+		"empty struct gains fields":   {"type T struct{}", "type T struct{ X int }", ""},
+		"struct becomes int":          {"type T struct{}", "type T int", "is no longer a struct"},
+		"int becomes struct":          {"type T int", "type T struct{}", "int -> struct"},
+		"unembed":                     {base + "type U struct{ Base }", base + "type U struct{ Base Base }", "is no longer embedded"},
+		"embed":                       {base + "type U struct{ Base Base }", base + "type U struct{ Base }", ""},
+		"parameter type":              {"func F(int) {}", "func F(string) {}", "(int) -> (string)"},
+		"parameter name":              {"func F(a int) {}", "func F(b int) {}", ""},
+		"result added":                {"func F() {}", "func F() error { return nil }", "() -> () error"},
+		"method type":                 {"type T struct{}\n\nfunc (T) M(int) {}", "type T struct{}\n\nfunc (T) M(int64) {}", "(int) -> (int64)"},
+		"interface method once":       {"type I interface{ M(int) }", "type I interface{ M(string) }", "changed method M signature"},
+		"variable type":               {"var V int", "var V string", "int -> string"},
+		"defined type":                {"type T int", "type T string", "int -> string"},
+		"constraint":                  {"func F[T any](T) {}", "func F[T ~int](T) {}", "changed signature"},
+		"type parameter name":         {"func F[S interface{ ~[]E }, E any](S) {}", "func F[A interface{ ~[]B }, B any](A) {}", ""},
+		"unexported":                  {"func f(int) {}", "func f(string) {}", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			saved := make([]string, 2)
+			for i, src := range []string{tc.old, tc.new} {
+				dir := testutil.WriteModule(t, map[string]string{"a.go": "package fixture\n\n" + src + "\n"})
+				saved[i] = filepath.Join(t.TempDir(), "g.json")
+				if code, _, errb := run(t, "graph", "--dir", dir, "--level", "symbol", "--out", saved[i]); code != 0 {
+					t.Fatalf("graph: %s", errb)
+				}
+			}
+			code, out, errb := run(t, "diff", saved[0], saved[1], "--strict", "--format", "json")
+			var d analysis.Diff
+			if err := json.Unmarshal([]byte(out), &d); err != nil {
+				t.Fatalf("%v: %s%s", err, out, errb)
+			}
+			if tc.want == "" {
+				if code != 0 || len(d.Breaking) != 0 {
+					t.Fatalf("compatible change reported: %d %q", code, d.Breaking)
+				}
+				return
+			}
+			if code != 1 || len(d.Breaking) != 1 || !strings.Contains(d.Breaking[0], tc.want) {
+				t.Fatalf("want one breaking entry with %q: %d %q", tc.want, code, d.Breaking)
+			}
+		})
+	}
+}

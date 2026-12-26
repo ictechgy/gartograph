@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/ictechgy/gartograph/graph"
 	"golang.org/x/mod/modfile"
 	"golang.org/x/mod/module"
 	"golang.org/x/tools/go/packages"
@@ -282,7 +283,7 @@ func prunedGoVersion(v string) bool {
 // dependencyGoMod는 의존 모듈 go.mod를 읽는다. 모르는 지시문은 무시한다(ParseLax) — 의존 모듈의 go.mod는 더 새 Go의
 // 지시문을 쓸 수 있고, replace·exclude는 주 모듈의 것만 효력이 있어 쓰지 않는다.
 func dependencyGoMod(path string) (*modfile.File, error) {
-	data, err := os.ReadFile(path)
+	data, err := graph.ReadRegularFile(path, maxModuleFile)
 	if err != nil {
 		return nil, fmt.Errorf("reading %s: %w", path, err)
 	}

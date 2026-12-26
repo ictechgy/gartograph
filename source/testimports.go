@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/ictechgy/gartograph/graph"
 	"golang.org/x/tools/go/packages"
 )
 
@@ -133,7 +134,7 @@ func testFilesOnly(dir string) ([]fs.FileInfo, error) {
 // 남은 차이: `go env -w`로 저장한 GOFLAGS·CGO_ENABLED는 읽지 않는다(loaderEnv와 같은 이유로 분석 대상에서 go env를
 // 돌리지 않는다). C 컴파일러가 없어 go 명령이 cgo를 끄는 호스트도 구분하지 않는다. 둘 다 `//go:build cgo`나
 // 저장된 태그로만 켜지는 테스트 파일의 import를 세는지만 바꾼다.
-// 파일은 readFlags로 열고 정규 파일만 읽는다 — 분석 대상이 _test.go 이름의 FIFO를 두면 보통의 open이 영원히
+// 파일은 graph.OpenRegular로 정규 파일만 읽는다 — 분석 대상이 _test.go 이름의 FIFO를 두면 보통의 open이 영원히
 // 막힌다(isGeneratedFile과 같은 이유).
 func buildContext(opts Options) build.Context {
 	env := loaderEnv(opts)
@@ -190,14 +191,9 @@ func goflagsTags(goflags string) string {
 
 // openRegular는 path를 막히지 않는 플래그로 열고 정규 파일이 아니면 거부한다.
 func openRegular(path string) (io.ReadCloser, error) {
-	f, err := os.OpenFile(path, readFlags, 0)
+	f, _, err := graph.OpenRegular(path)
 	if err != nil {
-		return nil, err
-	}
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		f.Close()
-		return nil, fmt.Errorf("%s: not a regular file", path)
+		return nil, err // nil *os.File을 인터페이스에 담지 않는다
 	}
 	return f, nil
 }

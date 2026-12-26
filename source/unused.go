@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/ictechgy/gartograph/graph"
 	"golang.org/x/mod/modfile"
 	"golang.org/x/tools/go/packages"
 )
@@ -222,10 +223,13 @@ type goModFacts struct {
 	replaces []*modfile.Replace
 }
 
+// maxModuleFile은 go.mod·go.work 하나에서 읽는 상한이다 — cmd/go의 모듈 프록시가 받는 go.mod 상한(16 MiB)과 같다.
+const maxModuleFile = 16 << 20
+
 // readGoMod는 go.mod의 require·ignore·exclude·replace 지시문을 한 번의 파싱으로 읽는다.
 // tool·toolchain 지시문은 require가 아니라 건너뛴다.
 func readGoMod(path string) (goModFacts, error) {
-	data, err := os.ReadFile(path)
+	data, err := graph.ReadRegularFile(path, maxModuleFile)
 	if err != nil {
 		return goModFacts{}, fmt.Errorf("reading %s: %w", path, err)
 	}
@@ -468,21 +472,14 @@ const importHeaderChunk = 16 << 10
 
 // parseImportHeader는 파일 머리를 막히지 않게 읽어 빌드 제약 주석과 import 선언만 파싱한다.
 // 제외 파일은 go list가 내용을 열지 않았을 수 있다(이름의 GOOS 접미사로 거른 파일) — 그래서
-// FIFO·장치일 수 있어 isGeneratedFile과 같은 규칙(readFlags로 열고 fstat가 정규 파일일 때만
+// FIFO·장치일 수 있어 isGeneratedFile과 같은 규칙(graph.OpenRegular — 정규 파일일 때만
 // 읽기)을 쓴다.
 func parseImportHeader(path string) (*ast.File, error) {
-	f, err := os.OpenFile(path, readFlags, 0)
+	f, _, err := graph.OpenRegular(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a regular file", path)
-	}
 	return parseHeaderFrom(path, f)
 }
 

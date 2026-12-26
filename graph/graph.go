@@ -127,6 +127,21 @@ type Vertex struct {
 	// 목록·순서·타입이기 때문에 diff의 breaking 판정 재료다.
 	// struct가 아닌 타입이나 필드를 수확하지 않은 옛 문서는 nil이다.
 	Fields []string `json:"fields,omitempty"`
+	// Struct는 type 정점의 밑 타입이 struct라는 표시다 — 빈 struct는 Fields가 omitempty로 빠져 struct가 아닌
+	// 타입과 구분되지 않는다. 부재의 뜻은 문서의 APIShapes가 가른다.
+	Struct bool `json:"struct,omitempty"`
+	// Embedded는 Fields 중 임베드 필드의 이름이다(선언 순서). `struct{ Base }`와 `struct{ Base Base }`는
+	// Fields가 같지만 승격 필드·메서드가 다르다. 부재의 뜻은 문서의 APIShapes가 가른다.
+	Embedded []string `json:"embedded,omitempty"`
+	// Signature는 선언의 정규 타입 표기다 — func·method는 "[제약](params) results"(파라미터 이름 없음), var·const는
+	// 타입, type은 타입 파라미터 제약과 struct·인터페이스가 아닌 밑 타입(별칭이면 실체 타입)이다. signature 간선은
+	// 모듈 안 타입만 가리켜 `func F(int)`가 `func F(string)`이 된 변경이 보이지 않는다. 메서드는 선언(제네릭
+	// 원형)의 서명이다. 부재의 뜻은 문서의 APIShapes가 가른다.
+	Signature string `json:"signature,omitempty"`
+	// TypeRefs는 field 정점의 선언 타입이 직접 이름 부른 모듈 타입 정점 ID다(정렬). 별칭은 별칭에서 멈추고 이름
+	// 없는 struct·함수 타입 안의 이름은 담으며 태그 문자열은 담지 않는다. Fields의 표기는 별칭을 풀고 태그를
+	// 담아서 문자열로 찾으면 실제 참조를 잃거나 지어낸다. 부재의 뜻은 문서의 FieldTypeRefs가 가른다.
+	TypeRefs []string `json:"typeRefs,omitempty"`
 	// TagKeys는 field 정점의 struct tag 키를 정렬해 담는다(`json:"a" yaml:"b"`면 json·yaml).
 	// 태그는 reflection으로만 읽히므로 키가 있는 필드는 인코더·ORM·검증기처럼 그래프가 못 보는
 	// 접근 경로를 가진다는 수확 사실이다 — 판정(보존 여부)은 analysis·소비자가 한다. 값이 정확히
@@ -244,6 +259,16 @@ type Document struct {
 	// 없는 옛 문서에서는 그런 선택적 인터페이스 관용구로만 불리는 메서드가 거짓으로 dead일 수
 	// 있다 — dead가 재수확을 권하는 근거다.
 	ModuleLocalDispatch bool `json:"moduleLocalDispatch,omitempty"`
+	// APIShapes는 정점의 Struct·Embedded·Signature를 수확했다는 표시다 — 없는 옛 문서에서 그 필드의 부재는
+	// "몰랐다"이고, diff는 필드·간선 사실로 증명되는 차이만 판정한다.
+	APIShapes bool `json:"apiShapes,omitempty"`
+	// FieldTypeRefs는 field 정점의 TypeRefs를 수확했다는 표시다 — 없는 옛 문서에서는 members 순회가 필드 표기의
+	// 문자열로 필드의 타입을 짐작한다.
+	FieldTypeRefs bool `json:"fieldTypeRefs,omitempty"`
+	// PackageOwnership은 패키지 정점의 External이 빠짐없는 수확 사실이라는 표시다 — 있으면 External 패키지는
+	// 경로가 문서 Module로 시작해도(중첩 모듈) 전체 import 경로로 패턴에 맞춘다. 없는 옛 문서는 예전처럼
+	// 접두사를 벗긴다.
+	PackageOwnership bool `json:"packageOwnership,omitempty"`
 }
 
 // WorkspaceModule은 워크스페이스 주 모듈 하나의 경로와 go.mod 디렉터리(Dir, 절대 경로)다.

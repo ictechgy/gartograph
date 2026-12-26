@@ -1049,6 +1049,12 @@ func explainDead(doc *graph.Document, id string, roots []string, algo string,
 		}
 		adj = analysis.WithAbstractCalls(doc, adj, analysis.Reachable(doc, roots), rtaReach)
 		path, found := analysis.ExplainAdjacency(adj, id, source.ExplainRoots(doc, roots))
+		if !found && rtaReach[id] {
+			// 판정은 살렸다 — 리플렉션으로 불릴 수 있는 메서드처럼 호출 간선 없이 도달로 잡힌 것이다.
+			textLine(stdout, "%s is reachable in the rta call graph, but no call path through named functions "+
+				"explains it (for example, a method kept because its type is converted to an interface)", id)
+			return 0
+		}
 		if !found {
 			textLine(stdout, "no path from %d retention roots to %s (rta call graph)", len(roots), id)
 			return 0

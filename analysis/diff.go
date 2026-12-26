@@ -38,11 +38,13 @@ type SignatureChange struct {
 // 필드 변화는 이름(added/removed)과 재형(declared name은 같지만
 // 타입이 다름 — removed로도 잡힌다)으로 나눠 적는다.
 type FieldChange struct {
-	ID        string   `json:"id"`
-	Added     []string `json:"added,omitempty"`
-	Removed   []string `json:"removed,omitempty"`
-	Retyped   []string `json:"retyped,omitempty"`
-	Reordered bool     `json:"reordered,omitempty"`
+	ID      string   `json:"id"`
+	Added   []string `json:"added,omitempty"`
+	Removed []string `json:"removed,omitempty"`
+	Retyped []string `json:"retyped,omitempty"`
+	// Unembedded는 이름과 타입은 그대로인데 임베드가 아니게 된 필드다 — 승격 필드·메서드가 사라진다.
+	Unembedded []string `json:"unembedded,omitempty"`
+	Reordered  bool     `json:"reordered,omitempty"`
 }
 
 // Diff는 두 문서 사이의 차이다.
@@ -81,6 +83,10 @@ func DiffDocuments(old, new *graph.Document) *Diff {
 		d.Notes = append(d.Notes, fmt.Sprintf(
 			"module mismatch: old=%q new=%q", old.Module, new.Module))
 	}
+	if old.APIShapes != new.APIShapes {
+		d.Notes = append(d.Notes, "one document lacks declaration shapes (apiShapes) — signature, empty-struct, and "+
+			"underlying-type changes were not compared; re-harvest both to compare them")
+	}
 	diffVertices(d, old, new)
 	diffEdges(d, old, new)
 	diffIfaceMethods(d, old, new)
@@ -95,7 +101,7 @@ func diffVertices(d *Diff, old, new *graph.Document) {
 	newV := indexVertices(new)
 	oldSig := signatureTargets(old)
 	newSig := signatureTargets(new)
-	embeds := fieldEmbeds{old: structEmbeds(old), new: structEmbeds(new)}
+	embeds := fieldEmbeds{old: structEmbeds(old), new: structEmbeds(new), newV: newV, exact: old.APIShapes && new.APIShapes}
 
 	for _, k := range sortedKeys(oldV) {
 		ov := oldV[k]
@@ -111,6 +117,9 @@ func diffVertices(d *Diff, old, new *graph.Document) {
 		// 짝지어진 정점은 새 문서의 ID로 보고한다 — 소비자가 지금 찾을 수 있는 이름이다.
 		recordVertexChanges(d, nv.ID, ov, nv)
 		recordFieldChanges(d, nv.ID, ov, nv, embeds)
+		if embeds.exact {
+			recordShapeChange(d, nv.ID, ov, nv, newV)
+		}
 		recordSignatureChange(d, nv.ID, ov, oldSig[k], newSig[k])
 	}
 	for _, k := range sortedKeys(newV) {
@@ -191,22 +200,20 @@ func recordVertexChanges(d *Diff, id string, ov, nv *graph.Vertex) {
 //   - 비공개 필드가 섞인 struct는 unkeyed literal이 원래 불가라
 //     필드 추가는 호환 변경이다.
 //
-// 어느 쪽 문서도 필드를 수확하지 않았으면(옛 형식·비struct) 건너뛴다 —
-// 모르는 것을 변경으로 울리지 않는다.
+// 이름과 타입이 그대로여도 임베드가 아니게 된 필드는 breaking이다 — 승격 필드·메서드가 사라진다.
+//
+// 양쪽 문서가 형태 사실(APIShapes)을 담았으면 struct인지를 그 사실로 가린다. 옛 문서가 끼면 필드 목록만으로는 빈
+// struct와 struct가 아닌 타입을 가릴 수 없다 — 어느 쪽이든 사라진 공개 필드만 breaking이고, 인터페이스가 된 것처럼
+// 증명되는 것만 "no longer a struct"다. 옛 문서의 필드가 비었으면(옛 형식·비struct) 모르는 것이라 건너뛴다.
 func recordFieldChanges(d *Diff, id string, ov, nv *graph.Vertex, embeds fieldEmbeds) {
-	if ov.Fields == nil && nv.Fields == nil {
-		return
-	}
-	if ov.Fields != nil && nv.Fields == nil {
-		// 같은 레벨 문서에서 필드가 사라졌다는 건 struct가 아닌
-		// 타입으로 바뀌었다는 뜻이다 — 필드를 쓰는 모든 코드가 깨진다.
+	if (embeds.exact && ov.Struct && !nv.Struct) || (len(ov.Fields) > 0 && nv.Interface) {
 		if ov.Exported {
 			d.Breaking = append(d.Breaking, fmt.Sprintf(
 				"exported type %s is no longer a struct", id))
 		}
 		return
 	}
-	if ov.Fields == nil {
+	if len(ov.Fields) == 0 && !(embeds.exact && ov.Struct && nv.Struct) {
 		// 옛 문서에는 필드 정보가 없었다 — "생겼다"가 아니라 "몰랐다"다.
 		return
 	}
@@ -224,8 +231,9 @@ func recordFieldChanges(d *Diff, id string, ov, nv *graph.Vertex, embeds fieldEm
 			added = append(added, name)
 		}
 	}
-	var removed, retyped []string
-	allExported := true
+	var removed, retyped, unembedded []string
+	// 빈 struct는 필드가 없어 T{}가 필드 추가 뒤에도 컴파일된다.
+	allExported := len(ov.Fields) > 0
 	for _, f := range ov.Fields {
 		name, typ, _ := strings.Cut(f, ":")
 		if !isExportedName(name) {
@@ -237,10 +245,12 @@ func recordFieldChanges(d *Diff, id string, ov, nv *graph.Vertex, embeds fieldEm
 			removed = append(removed, name)
 		case nt != typ:
 			retyped = append(retyped, name)
+		case embeds.unembedded(ov, nv, name, typ):
+			unembedded = append(unembedded, name)
 		}
 	}
 	reordered := !sameOrder(ov.Fields, nv.Fields)
-	if len(added) == 0 && len(removed) == 0 && len(retyped) == 0 && !reordered {
+	if len(added) == 0 && len(removed) == 0 && len(retyped) == 0 && len(unembedded) == 0 && !reordered {
 		return
 	}
 	sort.Strings(added)
@@ -248,7 +258,7 @@ func recordFieldChanges(d *Diff, id string, ov, nv *graph.Vertex, embeds fieldEm
 	sort.Strings(retyped)
 	d.FieldChanges = append(d.FieldChanges, FieldChange{
 		ID: id, Added: added, Removed: removed,
-		Retyped: retyped, Reordered: reordered,
+		Retyped: retyped, Unembedded: unembedded, Reordered: reordered,
 	})
 	if !ov.Exported {
 		// 비공개 struct의 필드 계약은 패키지 안에만 닿는다 — breaking 집계에서 뺀다.
@@ -259,6 +269,10 @@ func recordFieldChanges(d *Diff, id string, ov, nv *graph.Vertex, embeds fieldEm
 			d.Breaking = append(d.Breaking, fmt.Sprintf(
 				"exported field %s.%s was removed", id, name))
 		}
+	}
+	for _, name := range unembedded {
+		d.Breaking = append(d.Breaking, fmt.Sprintf(
+			"field %s.%s is no longer embedded — its promoted fields and methods are gone", id, name))
 	}
 	for _, name := range retyped {
 		switch {
@@ -320,7 +334,55 @@ func isExportedName(name string) bool {
 }
 
 // fieldEmbeds는 두 문서의 struct 임베드 색인이다 — 필드 재형을 양쪽 문서 기준으로 가린다.
-type fieldEmbeds struct{ old, new embedIndex }
+type fieldEmbeds struct {
+	old, new embedIndex
+	newV     map[string]*graph.Vertex
+	exact    bool // 두 문서 모두 임베드 여부를 정점에 담았는지(APIShapes)
+}
+
+// unembedded는 타입이 그대로인 필드가 임베드가 아니게 됐는지 본다. 옛 문서가 끼면 embeds 간선으로 가리는데, 간선은
+// 대상 타입 정점이 있을 때만 있다 — 새 문서에 그 정점이 없으면(수확 범위가 다르면) 증명되지 않는다.
+func (e fieldEmbeds) unembedded(ov, nv *graph.Vertex, name, typ string) bool {
+	if e.exact {
+		return slices.Contains(ov.Embedded, name) && !slices.Contains(nv.Embedded, name)
+	}
+	target, _ := namedFieldType(typ)
+	return e.old.embedded(ov.ID, name, typ) && !e.new.embedded(nv.ID, name, typ) && e.newV["sym\x00"+target] != nil
+}
+
+// recordShapeChange는 선언의 정규 타입 표기(Signature)가 바뀐 것을 적는다 — signature 간선은 모듈 안 타입만
+// 가리켜 기본 타입 변경(func F(int) → func F(string))이 다른 규칙으로 보이지 않는다. 종류가 바뀐 정점은
+// recordVertexChanges가, 인터페이스가 가진 메서드는 메서드 집합 비교가 이미 판정하므로 건너뛴다.
+func recordShapeChange(d *Diff, id string, ov, nv *graph.Vertex, newV map[string]*graph.Vertex) {
+	if ov.Kind != nv.Kind || (ov.Kind == graph.KindType && (ov.Struct && !nv.Struct || ov.Interface && !nv.Interface)) {
+		return // "no longer a struct/an interface"로 보고했다
+	}
+	from, to := shapeText(ov), shapeText(nv)
+	if from == to {
+		return
+	}
+	if owner, ok := graph.MemberOwner(nv.ID); ok && ov.Kind == graph.KindMethod {
+		if v := newV["sym\x00"+owner]; v != nil && v.Interface {
+			return
+		}
+	}
+	d.ChangedVertices = append(d.ChangedVertices, VertexChange{ID: id, Field: "signature", From: from, To: to})
+	if ov.Exported {
+		d.Breaking = append(d.Breaking, fmt.Sprintf("exported %s %s changed signature: %s -> %s", ov.Kind, id, from, to))
+	}
+}
+
+// shapeText는 비교할 표기다. struct·인터페이스 타입은 형태가 다른 필드에 있어 종류 이름을 붙인다 — 그래야
+// `type T int`가 struct가 된 변경도 표기 차이로 보인다.
+func shapeText(v *graph.Vertex) string {
+	switch {
+	case v.Struct:
+		return v.Signature + "struct"
+	case v.Interface:
+		return v.Signature + "interface"
+	}
+	return v.Signature
+}
 
 // embedIndex는 struct 타입의 정규 ID → 그 struct가 임베드한 명명 타입의 정규 ID 집합이다.
 // 필드 목록("name:Type")에는 임베드 표지가 없어 수확의 embeds 간선으로 가린다. 수확은 struct 임베드
@@ -352,11 +414,17 @@ func structEmbeds(d *graph.Document) embedIndex {
 // 타입의 명명 필드(parent *node)는 이름이 달라 빠진다. 별칭으로 임베드한 필드(이름이 별칭 이름)와
 // universe 타입(error) 임베드는 가려내지 못한다.
 func (x embedIndex) embedded(owner, name, typ string) bool {
-	target := strings.TrimPrefix(typ, "*")
-	if open := strings.IndexByte(target, '['); open >= 0 {
-		target = target[:open]
+	target, short := namedFieldType(typ)
+	return short == name && x[graph.CanonicalID(owner)][target]
+}
+
+// namedFieldType은 필드의 정규 타입에서 명명 타입의 정규 ID와 비한정 이름을 뗀다.
+func namedFieldType(typ string) (id, short string) {
+	id = strings.TrimPrefix(typ, "*")
+	if open := strings.IndexByte(id, '['); open >= 0 {
+		id = id[:open]
 	}
-	return target[strings.LastIndexByte(target, '.')+1:] == name && x[graph.CanonicalID(owner)][target]
+	return id, id[strings.LastIndexByte(id, '.')+1:]
 }
 
 // diffTypeSets는 공개 제약 인터페이스의 타입 집합 변경을 breaking으로 잡는다 — 좁히면

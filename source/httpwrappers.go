@@ -18,9 +18,9 @@ import (
 	"fmt"
 	"go/ast"
 	"go/types"
-	"os"
 	"strings"
 
+	"github.com/ictechgy/gartograph/graph"
 	"golang.org/x/tools/go/packages"
 )
 
@@ -54,10 +54,13 @@ type WrapperArgRef struct {
 // wrapperLanguages는 계약이 받는 호출 측 생산자 언어다. go 외의 항목은 검증만 하고 적용하지 않는다.
 var wrapperLanguages = map[string]bool{"swift": true, "kotlin": true, "dart": true, "js": true, "go": true}
 
+// maxWrapperFile은 --wrappers 선언 파일에서 읽는 상한이다.
+const maxWrapperFile = 16 << 20
+
 // LoadWrapperFile은 선언 파일을 읽고 검증한다. 모르는 필드와 잘못된 선언은 오류다 — 조용히 무시하면
 // 낡은 선언이 호출 0건을 내어 "호출 없음"으로 읽힌다.
 func LoadWrapperFile(path string) (*WrapperFile, error) {
-	data, err := os.ReadFile(path)
+	data, err := graph.ReadRegularFile(path, maxWrapperFile)
 	if err != nil {
 		return nil, fmt.Errorf("reading --wrappers %s: %w", path, err)
 	}

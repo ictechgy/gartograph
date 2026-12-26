@@ -214,7 +214,7 @@ func fileViolations(d *graph.Document, cfg *config.File, e graph.Edge,
 // 수확 머신의 절대 경로가 아니라 이식 가능한 경로에 맞도록. 기준은 fileModule이 고른다(go.work
 // 워크스페이스면 파일을 담는 워크스페이스 모듈, 아니면 ModuleDir, 그것도 없으면 Root).
 func relFile(d *graph.Document, abs string) string {
-	_, base := fileModule(d, abs)
+	_, base := fileModule(d, abs, filepath.Clean)
 	if rel, err := filepath.Rel(base, abs); err == nil {
 		return filepath.ToSlash(rel)
 	}
@@ -538,14 +538,15 @@ func isWorkspaceDocument(d *graph.Document) bool {
 // packageModule은 패키지 정점의 패턴 기준 모듈 경로다 — graph.ModuleRelative에 넘기는 값이다.
 // 워크스페이스 문서는 수확 사실을 그대로 쓴다: 외부 패키지는 ""(전체 import 경로로 맞춘다), 형제
 // 워크스페이스 모듈의 패키지는 정점의 Module, 나머지는 문서 Module이다. exclude(source.excludeMatch)와
-// 같은 기준이다. 그 밖의 문서는 지금처럼 모든 패키지를 문서 Module 기준으로 벗긴다 — 접두사가 맞는
-// 패키지만 벗겨지므로 외부 패키지는 전체 경로로 남는다.
+// 같은 기준이다. 단일 모듈 문서도 소속을 빠짐없이 수확했으면(PackageOwnership) 외부 패키지는 전체 경로다 —
+// 경로가 문서 Module로 시작하는 중첩 모듈(example.com/m/lib)을 벗기면 전체 경로로 쓴 deny 규칙이 맞지 않는다.
+// 옛 문서는 예전처럼 모든 패키지를 문서 Module 기준으로 벗긴다.
 func packageModule(d *graph.Document, v graph.Vertex) string {
 	switch {
+	case v.External && (d.PackageOwnership || isWorkspaceDocument(d)):
+		return ""
 	case !isWorkspaceDocument(d):
 		return d.Module
-	case v.External:
-		return ""
 	case v.Module != "":
 		return v.Module
 	default:
@@ -553,26 +554,26 @@ func packageModule(d *graph.Document, v graph.Vertex) string {
 	}
 }
 
-// fileModule은 파일이 속한 모듈의 경로와 go.mod 디렉터리를 고른다 — 파일→패키지 해석(packageForFile)과
+// fileModule은 resolve로 맞춘 모듈 디렉터리들에서 파일이 속한 모듈의 경로와 go.mod 디렉터리를 고른다 — 파일→패키지 해석(packageForFile)과
 // fileRules의 파일 경로(relFile)가 같은 기준을 쓴다. 워크스페이스 문서에서는 파일을 담는 워크스페이스 모듈
 // 디렉터리 중 가장 깊은 것이다(다른 워크스페이스 모듈 디렉터리 안에 놓인 모듈도 맞게 고른다). 담는 모듈이
 // 없거나 워크스페이스 문서가 아니면 문서 Module과 ModuleDir(없으면 Root)이다 — 예전 기준 그대로다.
-func fileModule(d *graph.Document, abs string) (modulePath, dir string) {
+func fileModule(d *graph.Document, abs string, resolve func(string) string) (modulePath, dir string) {
 	modulePath, dir = d.Module, d.ModuleDir
 	if dir == "" {
 		dir = d.Root
 	}
 	depth := -1
 	for _, m := range d.WorkspaceModules {
-		if len(m.Dir) > depth && containsFile(m.Dir, abs) {
-			modulePath, dir, depth = m.Path, m.Dir, len(m.Dir)
+		if resolved := resolve(m.Dir); m.Dir != "" && len(resolved) > depth && containsFile(resolved, abs) {
+			modulePath, dir, depth = m.Path, m.Dir, len(resolved)
 		}
 	}
 	return modulePath, dir
 }
 
 // containsFile은 절대 경로 abs가 dir 아래에 있는지 어휘적으로 본다(심링크를 풀지 않는다 — 저장 문서의
-// 경로는 이 머신에 없을 수 있다). 상대 경로를 만들 수 없으면(다른 볼륨, 빈 dir·상대 dir) 담지 않는다.
+// 경로는 이 머신에 없을 수 있다 — 실제 경로로 견줄 호출자는 두 경로를 미리 푼다). 상대 경로를 만들 수 없으면(다른 볼륨, 빈 dir·상대 dir) 담지 않는다.
 func containsFile(dir, abs string) bool {
 	rel, err := filepath.Rel(dir, abs)
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))

@@ -930,11 +930,10 @@ func checkedPackage(t testing.TB, path, src string, deps ...*packages.Package) *
 // 정점으로 등록해 implements가 실제 수확처럼 문서에 그어진다.
 func structuralHarvester(pkgs ...*packages.Package) *harvester {
 	h := &harvester{
-		doc:           &graph.Document{},
-		vertices:      map[string]bool{},
-		edgeIdx:       map[string]int{},
-		impls:         map[string][]string{},
-		instanceImpls: map[string][]string{},
+		doc:      &graph.Document{},
+		vertices: map[string]bool{},
+		edgeIdx:  map[string]int{},
+		impls:    map[string][]string{},
 	}
 	for _, p := range pkgs {
 		scope := p.Types.Scope()
@@ -1084,10 +1083,12 @@ func referenceImplements(h *harvester, pkgs []*packages.Package) (edges, impls m
 		}
 	}
 	for _, t := range concrete {
-		tset := types.NewMethodSet(types.NewPointer(t))
+		candidate := newConcreteType(t)
+		tset := candidate.mset
 		for _, i := range ifaces {
 			it := i.Underlying().(*types.Interface)
-			if it.NumMethods() == 0 || !implementsLoosely(t, tset, it, i) {
+			target, ok := newImplTarget(i)
+			if !ok || candidate.match(target) == implNone {
 				continue
 			}
 			edges[[2]string{h.id(t.Obj()), h.id(i.Obj())}] = true
