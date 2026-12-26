@@ -20,6 +20,9 @@
   - isthmus 적합성 벡터 재벤더링(`c76e105`, `http-limitation-scope`·`sql-relations` 추가, 생산자 사례 155건).
     소비자가 거부할 limitationScopes는 문서에 싣지 않는다.
   - CI: gofmt, CLI 계약, Windows·macOS 테스트. Release: tap 미갱신 경고·실행 요약.
+- 병렬 검토 반영(2026-12-26, 브랜치 `fix/parallel-review-20261226`): 라우트·schema·심볼 수확·diff·impact·프로세스
+  격리의 Critical·High·합의 P0/P1을 고쳤다. 항목은 CHANGELOG `[Unreleased]`에 있다. `go list`의 표준 출력 상한은
+  `go/packages`가 읽는 통로라 걸지 못했다(기한만 있다).
 - PR #57(2026-11-15, squash 머지 `b7e771d`):
   - `--retain-public` 기본 꺼짐이 의도임을 이력으로 확인하고 README·README.ko "출력 계약"(라이브러리 모듈 사용법),
     AGENTS의 dead 절, 아래 결정 기록에 남겼다. 동작은 그대로다.

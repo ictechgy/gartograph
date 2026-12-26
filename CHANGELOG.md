@@ -6,6 +6,10 @@
 
 ### Added
 
+- `schema --tags`·`--goos`·`--goarch`: 다른 수확 명령과 같은 빌드 범위를 받는다. 빌드 제약으로 빠진 파일은
+  `unparsed-sources:`로 센다.
+- 그래프 문서: type 정점의 `struct`·`embedded`, 선언의 `signature`(파라미터 이름을 뺀 정규 타입), field 정점의
+  `typeRefs`와 문서 표시 `apiShapes`·`fieldTypeRefs`·`packageOwnership`. 표시가 없는 옛 문서에서 부재는 "몰랐다"다.
 - `bridges`·`schema --generated-at TS`: bridge-facts 문서의 `generatedAt`(계약상 추출 시각, 기본 지금)을 고정한다.
   `routes`·`reach`와 같은 문법(RFC 3339, 문서에는 UTC 밀리초 `2026-09-30T00:00:00.000Z`)이고, 틀린 값은 스캔과
   `--out` 쓰기 전에 같은 문구(`--generated-at must be an RFC 3339 timestamp such as …`)의 종료 2다. 같은 입력과 같은
@@ -16,6 +20,29 @@
 
 ### Fixed
 
+- `routes --role server`: 라우터 값이 함수 값·반환·필드·`StripPrefix`·미들웨어로 흘러가 접두사를 증명할 수 없는데도
+  전체 경로를 확정하던 것. 이제 따라가거나, 따라가지 못하면 `pathAnchor: "base"`·dynamic으로 낮춘다.
+- `routes --role client`: 별칭이나 도우미 함수로 고친 `*url.URL`·바이트 슬라이스를 옛 경로로 확정하던 것, resty
+  설정이 다른 요청으로 새던 것, 분기 안에서만 정한 base URL을 유일한 base로 보던 것, `String()`이 있는 상수와
+  문자 변환을 원시 값으로 찍던 것. 래퍼 선언은 이름 대신 타입 객체로 맞춘다.
+- `schema`: `FOR UPDATE`·`ON DUPLICATE KEY UPDATE`·트리거·외래 키의 UPDATE 뒤 단어, 준비된 문장의 바인드 값을 테이블로
+  내던 것. 겹친 인용 부호·달러 인용·역슬래시·배열 첨자를 어휘 단계에서 구분하고, 역슬래시 해석이 갈리면 공통
+  관계만 낸다. 승격·별칭·`DBTX` 인터페이스로 부른 SQL과 `AutoMigrate`의 둘째 이후 인자를 놓치지 않는다. 테이블은
+  이름이 아니라 타입 객체에 묶는다.
+- 심볼 레벨 수확·`dead`: 이름 없는 인터페이스의 구현자를 철자로 묶어 다른 타입의 구현자를 쓰던 것, 이름 없는
+  struct·함수 안 타입·제네릭 인스턴스의 구현을 놓치던 것, 별칭 포인터로 승격한 필드와 어셈블리(`.s`)만 부르는
+  함수를 unreachable로 내던 것, 타입 파라미터 제약의 의존이 빠지던 것. `--deps`가 외부 메서드를, `init`이라는
+  이름의 메서드가 초기화 루트를 만들지 않는다. 구현이 타입 인자에 달린 관계는 후보(`candidate`)로 싣는다.
+- `reach`·`impact --format language-traversal`: `members`가 필드 표기 문자열에서 타입을 짐작해 태그나 같은 철자의
+  이름에 닿던 것. 이제 `typeRefs`를 따라가고, 옛 문서면 `field-types-inferred:` 한계로 알린다.
+- `impact --files`: 심볼릭 링크를 거친 경로와 `--dir`을 맞추지 못하던 것, 경로로 만든 ID가 외부 패키지에 맞던 것.
+- `dead --algo rta --explain`: 클로저를 지나는 경로를 찾고, 도달했지만 경로를 댈 수 없는 경우를 미도달과 구분한다.
+- `path`: 최단 경로의 관계 종류를 간선 한 번 훑기로 싣는다(8,000개 사슬에서 약 114 ms → 1.75 ms).
+- SARIF: `startColumn`을 바이트가 아니라 UTF-16 코드 단위로 적는다.
+- `mcp`: 8 MiB를 넘은 줄에 `-32600`으로 답하고 계속한다. stdout에 쓰지 못하면 종료 2로 끝난다. 모르는 규격
+  버전에는 요청한 버전을 되풀이하지 않고 지원하는 가장 새 버전으로 답한다.
+- README의 `//go:linkname` 설명을 실제 동작(본문 없는 선언 → 본문, 한 방향)으로 고치고, 보안 절의 git·go 호출
+  목록과 적합성 벡터 커밋(`c76e105`)을 맞췄다.
 - 심볼 레벨 수확(`graph`, 그 문서를 읽는 `dead`(`--algo rta`·`--explain` 포함)·`query`·`impact`·`path`·`shared`·
   `reach`·MCP): struct가 인터페이스를 임베드 필드에서 승격한 메서드로 구현해도 그 임베드 필드를 아무도 참조하지 않아
   `dead`가 unreachable로 보고하던 것. 필드 참조는 이름 있는 접근(`x.F`, `T{F: v}`, 위치 리터럴, 승격 선택자)만
@@ -243,6 +270,14 @@
 
 ### Security
 
+- git에 물려받은 `GIT_*` 환경 변수를 모두 지운다. 훅 안에서 실행하면 `GIT_DIR`·`GIT_INDEX_FILE`이 `--dir`보다
+  우선해 다른 저장소의 변경 파일과 커밋이 오류 없이 실렸다.
+  - 영향: `GIT_CONFIG_COUNT`·`GIT_CONFIG_PARAMETERS`·`GIT_CONFIG_GLOBAL`로 준 설정도 쓰이지 않는다. 필요한
+    `safe.directory`는 자신의 git 설정 파일에 둔다.
+- 자식 프로세스에 기한(git 5분, `go env` 1분, 패키지 로드 15분)을, git·`go env`의 출력에 상한을 건다.
+- `impact --base/--head`: git 설정의 `include`가 표준 입력·장치·파이프를 가리키면 거부한다.
+- `bridges`: 프로젝트 밖을 가리키는 `.go` 링크, 일반 파일이 아닌 것, 16 MiB를 넘는 파일을 읽지 않고
+  `unparsed-sources:`로 센다.
 - stderr 오류 문구의 제어 문자를 텍스트 출력과 같은 규칙으로 이스케이프한다(C0·C1·DEL·U+2028/U+2029·잘못된 UTF-8 →
   `\xNN`·`\uNNNN`, 줄 첫머리 `::`와 `##[` 무력화). 전에는 `error: reading <경로>: open <경로>: …`, `vertex not found:
   <ID>`, `no .gartograph.yml found in <dir>`, 저장 문서의 `level`, 플래그 파싱 오류(`flag provided but not defined:
@@ -255,6 +290,16 @@
 
 ### Changed
 
+- **Breaking**: `diff`가 더 많은 변경을 breaking으로 본다 — 모듈 밖 타입만 바뀐 서명(`func F(int)` →
+  `func F(string)`), 임베드 해제, 빈 struct의 변경. `diff --strict`가 전에 통과하던 변경에서 1로 끝날 수 있다.
+  두 문서가 모두 `apiShapes`를 실어야 판정하고, 한쪽만 실으면 안내로 알린다.
+  - 마이그레이션: 비교 기준 문서를 이 판으로 다시 수확한다.
+- **Breaking**: 단일 모듈 문서에서도 외부 중첩 모듈 패키지를 전체 import 경로로 규칙에 맞춘다. 전에는 문서 모듈의
+  접두사를 벗겨 모듈 안 패키지로 읽었다.
+  - 마이그레이션: 중첩 모듈을 상대 경로로 적은 컴포넌트 패턴을 전체 import 경로로 바꾼다.
+- **Breaking**: `--graph`·`--baseline`·`--wrappers`·`--roots-from FILE`과 `diff`의 두 문서는 일반 파일(또는 그 링크)만
+  받는다. 장치·이름 있는 파이프·프로세스 치환(`<(…)`)은 오류다. 그래프 문서는 512 MiB, 나머지는 16 MiB까지다.
+  - 마이그레이션: 임시 파일로 저장해 넘기거나, 표준 입력이면 `--roots-from -`를 쓴다.
 - **Breaking**: 규칙 파일(`.gartograph.yml`·`--config`): 모르는 키와 내용 있는 둘째 YAML 문서를 거부한다(종료 2,
   `line N: unknown key "forbiden" (known keys: …)`). yaml.v3가 구조체에 없는 키를 조용히 버려, `forbiden:` 오타 하나가
   forbidden 규칙을 통째로 끈 채 `rules --strict`가 "0 violations"로 0을 돌려줬고(철자를 고치면 위반 1건으로 1),
