@@ -463,7 +463,8 @@ func interfaceParts(t *types.Interface) []any {
 	return append(out, "}")
 }
 
-// structParts는 struct를 선언 순서의 "name type" 필드로 편다(태그 포함 — 타입 동일성의 일부).
+// structParts는 struct를 선언 순서의 "name type" 필드로 편다(태그·임베드 표시 포함 — 타입 동일성의 일부). 임베드를
+// 적지 않으면 `struct{ Base }`와 `struct{ Base Base }`가 같은 표기가 되어 승격 필드가 사라진 변경이 diff에 보이지 않는다.
 func structParts(t *types.Struct) []any {
 	out := []any{"struct{"}
 	for i := 0; i < t.NumFields(); i++ {
@@ -471,7 +472,11 @@ func structParts(t *types.Struct) []any {
 			out = append(out, "; ")
 		}
 		f := t.Field(i)
-		out = append(out, f.Name()+" ", f.Type())
+		mark := ""
+		if f.Embedded() {
+			mark = graph.EmbeddedFieldMark
+		}
+		out = append(out, mark+f.Name()+" ", f.Type())
 		if tag := t.Tag(i); tag != "" {
 			out = append(out, " "+strconv.Quote(tag))
 		}

@@ -86,6 +86,7 @@ func DiffDocuments(old, new *graph.Document) *Diff {
 	if old.APIShapes != new.APIShapes {
 		d.Notes = append(d.Notes, "one document lacks declaration shapes (apiShapes) — signature, empty-struct, and "+
 			"underlying-type changes were not compared; re-harvest both to compare them")
+		old, new = withoutEmbeddedMarks(old), withoutEmbeddedMarks(new)
 	}
 	diffVertices(d, old, new)
 	diffEdges(d, old, new)
@@ -93,6 +94,24 @@ func DiffDocuments(old, new *graph.Document) *Diff {
 	diffTypeSets(d, old, new)
 	sort.Strings(d.Notes)
 	return d
+}
+
+// withoutEmbeddedMarks는 표기에서 임베드 표지를 뗀 문서 사본이다. 표지를 적지 않던 옛 문서와 견주면 이름 없는 struct를
+// 담은 필드·메서드가 바뀌지 않았는데도 바뀐 것으로 보인다.
+func withoutEmbeddedMarks(d *graph.Document) *graph.Document {
+	out := *d
+	out.Vertices = slices.Clone(d.Vertices)
+	for i := range out.Vertices {
+		v := &out.Vertices[i]
+		for _, entries := range []*[]string{&v.Fields, &v.Methods, &v.TypeSet} {
+			plain := slices.Clone(*entries)
+			for j := range plain {
+				plain[j] = graph.WithoutEmbeddedMarks(plain[j])
+			}
+			*entries = plain
+		}
+	}
+	return &out
 }
 
 // diffVertices는 정점 집합 차이와 공개 심볼의 signature 간선 변화를 채운다.

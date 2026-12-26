@@ -169,6 +169,24 @@ func TestAssemblyCallersKeepGoFunctions(t *testing.T) {
 	}
 }
 
+// TestAssemblyTablesKeepGoFunctions는 데이터 표에만 적힌 함수가 살고, 레지스터를 거친 호출을 한계로 세는지 본다.
+func TestAssemblyTablesKeepGoFunctions(t *testing.T) {
+	dir := testutil.WriteModule(t, map[string]string{
+		"main.go": "package main\n\nfunc entry()\n\nfunc helper() {}\nfunc second() {}\nfunc unused() {}\n\nfunc main() { entry() }\n",
+		"asm.s": "DATA table<>+0(SB)/8, $·helper(SB)\nDATA table<>+8(SB)/8, $·second+0(SB)\nGLOBL table<>(SB), 8, $16\n\n" +
+			"TEXT ·entry(SB), $0-0\n\tMOVD table<>(SB), R0\n\tCALL (R0)\n\tRET\n",
+	})
+	for _, algo := range []string{"cha", "rta"} {
+		got, out := deadIDs(t, "--dir", dir, "--algo", algo)
+		if !slices.Equal(got, []string{fixMod + ".unused"}) {
+			t.Errorf("%s: got %q\n%s", algo, got, out)
+		}
+		if !strings.Contains(out, "1 Go assembly calls go through a register or memory") {
+			t.Errorf("%s: the indirect call must be counted:\n%s", algo, out)
+		}
+	}
+}
+
 // TestSignatureRuleSeesTypeParameterConstraints는 공개 제네릭 타입의 제약이 드러낸 의존을 signature 규칙이 잡는지 본다.
 func TestSignatureRuleSeesTypeParameterConstraints(t *testing.T) {
 	dir := testutil.WriteModule(t, map[string]string{
@@ -193,6 +211,23 @@ type I interface{ M(A[int]) }
 `})
 	if code, out, errb := run(t, "cycles", "--level", "type", "--strict", "--dir", dir); code != 0 {
 		t.Fatalf("no instance of A implements I: %d %s%s", code, out, errb)
+	}
+}
+
+// TestGenericConstraintDecidesImplementation은 타입 인자가 제약을 어기면 구현으로 세지 않고, 지키면 세는지 본다.
+func TestGenericConstraintDecidesImplementation(t *testing.T) {
+	for name, tc := range map[string]struct {
+		constraint string
+		code       int
+	}{"violated": {"~int", 0}, "satisfied": {"any", 1}} {
+		t.Run(name, func(t *testing.T) {
+			dir := testutil.WriteModule(t, map[string]string{"a.go": "package fixture\n\ntype A[T " + tc.constraint +
+				"] struct{}\n\nfunc (A[T]) M(T) {}\n\ntype I interface{ M(A[int]) }\n\ntype J interface{ M(int); N(A[int]) }\n\nvar _ I\n"})
+			// A[A[int]]만 I를 구현할 수 있다. A[int]의 밑 타입은 struct라 ~int를 만족하지 않는다.
+			if code, out, errb := run(t, "cycles", "--level", "type", "--strict", "--dir", dir); code != tc.code {
+				t.Fatalf("code = %d, want %d: %s%s", code, tc.code, out, errb)
+			}
+		})
 	}
 }
 
@@ -266,6 +301,24 @@ func Both(a A, b B) { _, _ = a.X, b.X }
 	}
 	if got := reached(t, "reach", fixMod+".(B).X", "--dir", dir); got[fixMod+".Order"] != "direct" {
 		t.Errorf("a field that shares a declaration still has its declared type: %v", got)
+	}
+}
+
+// TestReachFollowsArrayLengthTypes는 배열 길이 상수식에 적힌 타입이 그 필드의 참조이고, 같은 타입의 메서드로는 번지지
+// 않는지 본다. 타입 정보에는 계산한 길이만 남는다.
+func TestReachFollowsArrayLengthTypes(t *testing.T) {
+	dir := testutil.WriteModule(t, map[string]string{"a.go": `package fixture
+
+type Row [4]byte
+type H struct{ Data [len(Row{})]byte }
+
+func (H) Health() {}
+`})
+	if got := reached(t, "reach", fixMod+".(H).Data", "--dir", dir, "--type-edges", "members"); got[fixMod+".Row"] != "direct" {
+		t.Errorf("the length of Data names Row: %v", got)
+	}
+	if got := reached(t, "reach", fixMod+".(H).Health", "--dir", dir, "--type-edges", "members"); got[fixMod+".Row"] != "" {
+		t.Errorf("Health does not use Data: %v", got)
 	}
 }
 
@@ -354,6 +407,8 @@ func TestDiffStrictComparesDeclarationShapes(t *testing.T) {
 		"struct becomes int":          {"type T struct{}", "type T int", "is no longer a struct"},
 		"int becomes struct":          {"type T int", "type T struct{}", "int -> struct"},
 		"unembed":                     {base + "type U struct{ Base }", base + "type U struct{ Base Base }", "is no longer embedded"},
+		"unembed in a nested struct":  {base + "type T struct{ In struct{ Base } }", base + "type T struct{ In struct{ Base Base } }", "changed type"},
+		"unembed in a variable":       {base + "var V struct{ Base }", base + "var V struct{ Base Base }", "changed signature"},
 		"embed":                       {base + "type U struct{ Base Base }", base + "type U struct{ Base }", ""},
 		"parameter type":              {"func F(int) {}", "func F(string) {}", "(int) -> (string)"},
 		"parameter name":              {"func F(a int) {}", "func F(b int) {}", ""},

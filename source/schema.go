@@ -91,7 +91,7 @@ func SchemaFacts(opts Options, generatedAt time.Time, toolVersion string) (*Brid
 	if err != nil {
 		return nil, err
 	}
-	scan := &schemaScan{root: root, ids: newSymbolIDs(symbolDoc), tableNames: map[*types.TypeName]string{}}
+	scan := &schemaScan{root: root, binds: map[ast.Expr]bool{}, ids: newSymbolIDs(symbolDoc), tableNames: map[*types.TypeName]string{}}
 	kept := map[string]*packages.Package{}
 	// `./...`는 점이나 밑줄로 시작하는 디렉터리와 testdata를 고르지 않는다 — 그런 곳이라도 모듈 코드가 import하면
 	// 실행되는 SQL이라 import를 따라가 함께 읽는다(routes와 같다).
@@ -140,16 +140,17 @@ func SchemaFacts(opts Options, generatedAt time.Time, toolVersion string) (*Brid
 type schemaScan struct {
 	root         string
 	list         []RelationFact
-	unparsed     int       // 타입 로더·파서가 실패한 패키지의 오류 수
-	unattributed int       // 관계를 알 수 없는 컬럼 태그 수
-	unresolved   int       // TableName을 찾지 못한 모델 인자 수
-	sqlFunctions int       // 의존 관계를 증명하지 못한 테이블 값 함수 피연산자 수
-	ambiguous    int       // 역슬래시 해석에 따라 관계가 달라지는 SQL 텍스트 수
-	excluded     int       // 빌드 제약으로 빠져 읽지 않은 소스 파일 수
-	placeholders int       // 관계 자리에 자리표시자가 와 관계를 읽지 못한 SQL 피연산자 수(함수 수와 따로 센다)
-	dynamic      int       // 리터럴로 읽히지 않아 조인 불가한 SQL 인자 수
-	missingUsrs  int       // 감싸는 심볼 정점이 없어 usr를 싣지 못한 사실 수
-	latest       time.Time // 읽은 소스의 최신 mtime
+	binds        map[ast.Expr]bool // SQL이 아니라 바인드 값으로 넘긴 식
+	unparsed     int               // 타입 로더·파서가 실패한 패키지의 오류 수
+	unattributed int               // 관계를 알 수 없는 컬럼 태그 수
+	unresolved   int               // TableName을 찾지 못한 모델 인자 수
+	sqlFunctions int               // 의존 관계를 증명하지 못한 테이블 값 함수 피연산자 수
+	ambiguous    int               // 역슬래시 해석에 따라 관계가 달라지는 SQL 텍스트 수
+	excluded     int               // 빌드 제약으로 빠져 읽지 않은 소스 파일 수
+	placeholders int               // 관계 자리에 자리표시자가 와 관계를 읽지 못한 SQL 피연산자 수(함수 수와 따로 센다)
+	dynamic      int               // 리터럴로 읽히지 않아 조인 불가한 SQL 인자 수
+	missingUsrs  int               // 감싸는 심볼 정점이 없어 usr를 싣지 못한 사실 수
+	latest       time.Time         // 읽은 소스의 최신 mtime
 	seen         map[string]bool
 	// tableNames는 TableName()이 상수를 돌려주는 모델 타입의 테이블이다. 이름이 아니라 타입 객체로 맞춘다 —
 	// 함수 안에서 같은 이름으로 선언한 구조체나 다른 패키지의 같은 이름 타입에 테이블을 붙이지 않는다.
@@ -265,8 +266,12 @@ func scanNode(scan *schemaScan, p *packages.Package, root ast.Node) {
 		case *ast.TypeSpec:
 			scan.structTags(p, node)
 		case *ast.CallExpr:
+			scan.noteBinds(p.TypesInfo, node)
 			scanCall(scan, p, node)
 		case *ast.BinaryExpr:
+			if scan.binds[node] {
+				return false
+			}
 			// 상수로 이어 붙인 문자열은 완성된 값으로 한 번만 읽는다 — 조각마다 읽으면 `"FROM us"+"ers"`가
 			// 테이블 us가 된다.
 			if text, ok := constantString(p.TypesInfo, node); ok {
@@ -274,10 +279,58 @@ func scanNode(scan *schemaScan, p *packages.Package, root ast.Node) {
 				return false
 			}
 		case *ast.BasicLit:
-			scanLiteral(scan, p, node)
+			if !scan.binds[node] {
+				scanLiteral(scan, p, node)
+			}
 		}
 		return true
 	})
+}
+
+// preparedStatements는 준비된 문장 타입이다. 실행 메서드의 인자는 모두 바인드 값(이나 결과를 받을 자리)이고 SQL은
+// Prepare 계열에서 이미 읽는다.
+var preparedStatements = map[string]bool{
+	"database/sql.Stmt": true, "github.com/jmoiron/sqlx.Stmt": true, "github.com/jmoiron/sqlx.NamedStmt": true,
+}
+
+// noteBinds는 바인드 자리에 바로 넘긴 상수 식을 적어 SQL로 읽지 않게 한다: 준비된 문장 메서드의 모든 인자와, SQL을 받는
+// 메서드에서 SQL 뒤의 인자다. 인자 안에서 부르는 다른 호출(`st.Query(load(db.Prepare("…")))`)은 그대로 읽는다.
+func (s *schemaScan) noteBinds(info *types.Info, call *ast.CallExpr) {
+	sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
+	if !ok || info.Selections[sel] == nil {
+		return
+	}
+	args := call.Args
+	if rule, ok := sqlArgRule(info, sel); ok {
+		if rule.kind != argSQL || len(args) <= rule.arg {
+			return
+		}
+		args = args[rule.arg+1:]
+	} else {
+		fn, isMethod := info.Selections[sel].Obj().(*types.Func)
+		if !isMethod {
+			return
+		}
+		owner := methodOwner(fn)
+		if owner == nil || owner.Pkg() == nil || !preparedStatements[owner.Pkg().Path()+"."+owner.Name()] {
+			return
+		}
+	}
+	for _, arg := range args {
+		s.binds[directValue(info, arg)] = true
+	}
+}
+
+// directValue는 괄호와 타입 변환을 벗긴 식이다.
+func directValue(info *types.Info, expr ast.Expr) ast.Expr {
+	for {
+		expr = ast.Unparen(expr)
+		call, ok := expr.(*ast.CallExpr)
+		if !ok || len(call.Args) != 1 || !info.Types[call.Fun].IsType() {
+			return expr
+		}
+		expr = call.Args[0]
+	}
 }
 
 // mtime은 읽은 파일의 mtime을 문서의 sourceModifiedAt 근거로 모은다.

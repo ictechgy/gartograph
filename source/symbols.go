@@ -42,6 +42,8 @@ type harvester struct {
 	// asmFiles는 이미 읽은 어셈블리 파일이고 asmUnread는 읽지 못한 수다(assemblyEdges).
 	asmFiles  map[string]bool
 	asmUnread int
+	// asmIndirect는 어셈블리에서 레지스터로 부르는 대상을 풀지 못한 호출 수다.
+	asmIndirect int
 	// moduleRefs는 정점이 없는 모듈 심볼 참조 수다 — type 레벨의 함수·메서드·변수·상수·필드, --pattern 밖이거나
 	// exclude에 걸린 모듈 패키지의 심볼. 모듈 밖 참조와 섞어 세면 "outside the module"이 거짓 문장이 된다.
 	moduleRefs int
@@ -133,7 +135,7 @@ func harvestSymbols(doc *graph.Document, internal []*packages.Package, level gra
 
 	h.addSymbolVertices(internal, wantSymbols)
 	if wantSymbols {
-		h.fillFieldTypeRefs()
+		h.fillFieldTypeRefs(internal)
 	}
 	// 구조 간선(embeds·implements, 구체 타입 × 인터페이스 판정)과 외부 디스패치 사실(satisfies)은 정점을 만들지 않는다.
 	if !vertexOnly {
@@ -171,6 +173,10 @@ func harvestSymbols(doc *graph.Document, internal []*packages.Package, level gra
 	if h.asmUnread > 0 {
 		doc.Limitation(fmt.Sprintf("%d Go assembly files could not be read; functions called only from them "+
 			"may appear unreachable", h.asmUnread))
+	}
+	if h.asmIndirect > 0 {
+		doc.Limitation(fmt.Sprintf("%d Go assembly calls go through a register or memory and were not resolved; "+
+			"functions called only that way may appear unreachable", h.asmIndirect))
 	}
 	if h.linknameUnmodeled > 0 {
 		doc.Limitation(fmt.Sprintf(

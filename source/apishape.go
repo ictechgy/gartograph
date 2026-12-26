@@ -5,11 +5,13 @@
 package source
 
 import (
+	"go/ast"
 	"go/types"
 	"sort"
 	"strings"
 
 	"github.com/ictechgy/gartograph/graph"
+	"golang.org/x/tools/go/packages"
 )
 
 // sign은 정점에 선언의 정규 타입 표기를 싣고, 축약했으면 센다. 심볼 레벨이 아니어도 type 정점에는 싣는다.
@@ -78,16 +80,25 @@ func (s *typeSpeller) constraintList(params *types.TypeParamList) (string, bool)
 
 // fillFieldTypeRefs는 필드 정점마다 선언 타입이 이름 부른 모듈 타입 정점을 싣는다(graph.Vertex.TypeRefs). 타입
 // 정점이 모두 만들어진 뒤여야 앞에서 뒤쪽 타입을 가리키는 필드도 이어진다. 필드 객체마다 읽으므로 선언을
-// 공유하는 필드(type T2 T1)와 제네릭 인스턴스로 정의한 타입의 필드(type H G[X])도 자기 타입 그대로다.
-func (h *harvester) fillFieldTypeRefs() {
+// 공유하는 필드(type T2 T1)와 제네릭 인스턴스로 정의한 타입의 필드(type H G[X])도 자기 타입 그대로다. 배열 길이는
+// go/types가 숫자로 계산해 버리므로 `[len(Row{})]byte`가 이름 부른 심볼은 선언 식에서 따로 읽는다.
+func (h *harvester) fillFieldTypeRefs(pkgs []*packages.Package) {
+	declared := fieldDeclarationUses(pkgs)
 	refs := map[string][]string{}
 	for obj, ids := range h.fieldIDs {
-		var named []string
+		var used []types.Object
 		for _, tn := range namedInType(obj.Type()) {
-			if tn.Pkg() == nil || !isPackageLevel(tn) {
+			used = append(used, tn)
+		}
+		if field, ok := obj.(*types.Var); ok {
+			used = append(used, declared[field.Origin()]...)
+		}
+		var named []string
+		for _, o := range used {
+			if o.Pkg() == nil || !isPackageLevel(o) {
 				continue
 			}
-			if id := h.id(tn); h.vertices[id] {
+			if id := h.id(o); h.vertices[id] {
 				named = append(named, id)
 			}
 		}
@@ -101,6 +112,66 @@ func (h *harvester) fillFieldTypeRefs() {
 			v.TypeRefs = uniqueSorted(refs[v.ID])
 		}
 	}
+}
+
+// fieldDeclarationUses는 struct 필드마다 선언의 타입 식이 이름 부른 객체들이다(필드 이름을 여럿 둔 선언은 이름마다).
+func fieldDeclarationUses(pkgs []*packages.Package) map[*types.Var][]types.Object {
+	out := map[*types.Var][]types.Object{}
+	for _, p := range pkgs {
+		if p.TypesInfo == nil {
+			continue
+		}
+		for _, file := range p.Syntax {
+			ast.Inspect(file, func(n ast.Node) bool {
+				if st, ok := n.(*ast.StructType); ok {
+					for _, field := range st.Fields.List {
+						used := usedObjects(p.TypesInfo, field.Type)
+						for _, v := range declaredFields(p.TypesInfo, field) {
+							out[v] = used
+						}
+					}
+				}
+				return true
+			})
+		}
+	}
+	return out
+}
+
+// usedObjects는 식이 이름 부른 객체들이다.
+func usedObjects(info *types.Info, expr ast.Expr) []types.Object {
+	var out []types.Object
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok && info.Uses[id] != nil {
+			out = append(out, info.Uses[id])
+		}
+		return true
+	})
+	return out
+}
+
+// declaredFields는 필드 선언 하나가 만드는 필드 객체들이다. 임베드 필드의 객체는 타입 이름 자리에 정의된다.
+func declaredFields(info *types.Info, field *ast.Field) []*types.Var {
+	names := field.Names
+	if len(names) == 0 {
+		expr := field.Type
+		if star, ok := unparen(expr).(*ast.StarExpr); ok {
+			expr = star.X
+		}
+		switch e := stripInstance(expr).(type) {
+		case *ast.Ident:
+			names = []*ast.Ident{e}
+		case *ast.SelectorExpr:
+			names = []*ast.Ident{e.Sel}
+		}
+	}
+	var out []*types.Var
+	for _, name := range names {
+		if v, ok := info.Defs[name].(*types.Var); ok {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 // namedInType은 타입 표현이 직접 이름 부르는 타입 이름들이다. 명명 타입과 별칭에서 멈추되 타입 인자로는 내려간다.

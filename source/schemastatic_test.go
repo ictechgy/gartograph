@@ -192,6 +192,34 @@ func run(ctx context.Context, q, id string, st *sql.Stmt, w wrapped, tx alias, d
 	})
 }
 
+// TestSchemaStatementBinds는 준비된 문장에 넘긴 값이 SQL처럼 보여도 관계로 읽지 않고, 진짜 SQL 인자와 값 자리 안의
+// 중첩 호출은 읽는지 본다.
+func TestSchemaStatementBinds(t *testing.T) {
+	doc := schemaDoc(t, map[string]string{"main.go": `package fixture
+
+import (
+	"context"
+	"database/sql"
+)
+
+func id(rows *sql.Rows, err error) string { return "" }
+
+func run(ctx context.Context, db *sql.DB, st *sql.Stmt) {
+	st.Query("SELECT * FROM bind_only")
+	st.QueryContext(ctx, "SELECT * FROM bind_only")
+	st.QueryRow("SELECT * FROM bind_only")
+	st.QueryRowContext(ctx, "SELECT * FROM bind_only")
+	st.Exec("SELECT * FROM bind_only", "DELETE FROM bind_only")
+	st.ExecContext(ctx, "DELETE FROM bind_only")
+	(*sql.Stmt).Query(st, "SELECT * FROM bind_only")
+	prepared, _ := db.Prepare("SELECT * FROM prepared")
+	prepared.Query(id(db.Query("SELECT * FROM nested")))
+	db.Query("SELECT * FROM texts WHERE body = ?", "SELECT * FROM bind_only")
+}
+`}, Options{})
+	assertRelations(t, doc, []string{"18 prepared", "19 nested", "20 texts"})
+}
+
 // gormFiles는 gorm 스텁을 붙인 모듈이다.
 func gormFiles(files map[string]string) map[string]string {
 	out := map[string]string{

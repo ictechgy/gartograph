@@ -88,9 +88,12 @@ func (t concreteType) match(target implTarget) implMatch {
 			return implNone
 		}
 	}
-	concrete, okType := u.instance(t.typ)
-	iface, okIface := u.instance(target.typ)
-	if okType && okIface {
+	concrete, typeResult := u.instance(t.typ)
+	iface, ifaceResult := u.instance(target.typ)
+	if typeResult == implNone || ifaceResult == implNone {
+		return implNone
+	}
+	if typeResult == implConfirmed && ifaceResult == implConfirmed {
 		if it, ok := iface.Underlying().(*types.Interface); ok && implements(concrete, it) {
 			return implConfirmed
 		}
@@ -213,30 +216,48 @@ func (u *typeUnifier) bind(x, y types.Type) bool {
 	if !ok {
 		return false
 	}
-	if u.free[p] {
-		u.bound[p] = y
-	} else if q, isParam := y.(*types.TypeParam); isParam && u.free[q] {
+	q, isParam := y.(*types.TypeParam)
+	switch {
+	case isParam && u.free[q] && (!u.free[p] || (!satisfies(q, p) && satisfies(p, q))):
+		// 둘 다 풀 수 있으면 제약이 좁은 쪽을 남긴다 — 넓은 쪽을 남기면 인스턴스가 제약을 어겨 확정하지 못한다.
 		u.bound[q] = x
+	case u.free[p]:
+		u.bound[p] = y
 	}
 	return true
 }
 
+// satisfies는 타입 파라미터 arg를 파라미터 param의 타입 인자로 쓸 수 있는지 본다.
+func satisfies(arg, param *types.TypeParam) bool {
+	constraint, ok := param.Constraint().Underlying().(*types.Interface)
+	return ok && types.Satisfies(arg, constraint)
+}
+
 // instance는 원형을 푼 타입 인자로 인스턴스화한다(원형이 아니면 그대로). 풀리지 않은 파라미터는 자기 자신으로
-// 둔다 — 서명에 나오지 않아 구현 여부와 무관하다. 타입 인자를 정할 수 없으면 false다.
-func (u *typeUnifier) instance(t types.Type) (types.Type, bool) {
+// 둔다 — 서명에 나오지 않아 구현 여부와 무관하다. 확정은 타입 인자가 제약을 만족하는 인스턴스다. 정해진 타입 인자가
+// 제약을 어기면 그런 인스턴스는 있을 수 없어 불일치이고, 타입 파라미터가 남아 있거나 정할 수 없으면 후보다.
+func (u *typeUnifier) instance(t types.Type) (types.Type, implMatch) {
 	if !isGenericOrigin(t) {
-		return t, true
+		return t, implConfirmed
 	}
 	params := t.(*types.Named).TypeParams()
 	args := make([]types.Type, params.Len())
+	open := false
 	for i := range args {
 		args[i] = u.resolve(params.At(i))
+		open = open || mentionsTypeParam(args[i])
 		if _, bare := args[i].(*types.TypeParam); !bare && u.mentionsBound(args[i]) {
-			return nil, false
+			return nil, implCandidate
 		}
 	}
-	inst, err := types.Instantiate(nil, t, args, false)
-	return inst, err == nil
+	inst, err := types.Instantiate(nil, t, args, true)
+	switch {
+	case err == nil:
+		return inst, implConfirmed
+	case open:
+		return nil, implCandidate
+	}
+	return nil, implNone
 }
 
 // mentionsBound는 타입 인자 안쪽에 이미 다른 타입으로 푼 파라미터가 남았는지 본다 — go/types는 타입 안쪽의

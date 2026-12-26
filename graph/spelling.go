@@ -23,3 +23,12 @@ func AbbreviatedSpelling(spelling string) bool {
 	digest := spelling[i+len(SpellingDigestMarker):]
 	return len(digest) == spellingDigestHexLen && strings.Trim(digest, "0123456789abcdef") == ""
 }
+
+// EmbeddedFieldMark는 struct 표기 안에서 임베드 필드의 이름 앞에 붙는 표지다. Go 식별자에 올 수 없는 괄호라 필드
+// 이름과 섞이지 않는다. 문서 표시 APIShapes와 함께 생겼다 — 없는 옛 문서의 표기에는 임베드 여부가 없다.
+const EmbeddedFieldMark = "(embedded) "
+
+// WithoutEmbeddedMarks는 표기에서 임베드 표지를 뗀다 — 표지를 적지 않던 옛 문서의 표기와 견줄 때 쓴다.
+func WithoutEmbeddedMarks(spelling string) string {
+	return strings.ReplaceAll(spelling, EmbeddedFieldMark, "")
+}

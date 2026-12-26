@@ -138,8 +138,8 @@ type Vertex struct {
 	// 모듈 안 타입만 가리켜 `func F(int)`가 `func F(string)`이 된 변경이 보이지 않는다. 메서드는 선언(제네릭
 	// 원형)의 서명이다. 부재의 뜻은 문서의 APIShapes가 가른다.
 	Signature string `json:"signature,omitempty"`
-	// TypeRefs는 field 정점의 선언 타입이 직접 이름 부른 모듈 타입 정점 ID다(정렬). 별칭은 별칭에서 멈추고 이름
-	// 없는 struct·함수 타입 안의 이름은 담으며 태그 문자열은 담지 않는다. Fields의 표기는 별칭을 풀고 태그를
+	// TypeRefs는 field 정점의 선언 타입이 직접 이름 부른 모듈 심볼(타입, 배열 길이 식의 상수 등) 정점 ID다(정렬). 별칭은 별칭에서 멈추고 이름
+	// 없는 struct·함수 타입 안의 이름과 배열 길이 식이 쓰는 심볼은 담으며 태그 문자열은 담지 않는다. Fields의 표기는 별칭을 풀고 태그를
 	// 담아서 문자열로 찾으면 실제 참조를 잃거나 지어낸다. 부재의 뜻은 문서의 FieldTypeRefs가 가른다.
 	TypeRefs []string `json:"typeRefs,omitempty"`
 	// TagKeys는 field 정점의 struct tag 키를 정렬해 담는다(`json:"a" yaml:"b"`면 json·yaml).
