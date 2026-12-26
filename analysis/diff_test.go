@@ -630,3 +630,41 @@ func TestDiffConstraintTypeSet(t *testing.T) {
 		t.Fatalf("an emptied type set renders as unconstrained, not as an empty set: %q", d.Breaking)
 	}
 }
+
+// TestDiffPromotedMembers는 비공개 이름의 임베드 필드가 사라질 때, 새 타입이 다시 내놓지 못하는 공개 멤버만 breaking으로
+// 보는지 본다.
+func TestDiffPromotedMembers(t *testing.T) {
+	doc := func(v graph.Vertex, methods ...graph.Vertex) *graph.Document {
+		v.ID, v.Kind, v.Name, v.Exported, v.Struct = "m.T", graph.KindType, "T", true, true
+		return &graph.Document{Level: graph.LevelSymbol, APIShapes: true, Vertices: append([]graph.Vertex{v}, methods...)}
+	}
+	do := func(pointer bool) graph.Vertex {
+		return graph.Vertex{ID: "m.(T).Do", Kind: graph.KindMethod, Name: "Do", Exported: true, Signature: "()", PointerReceiver: pointer}
+	}
+	old := func(promoted ...string) *graph.Document {
+		return doc(graph.Vertex{Fields: []string{"base:m.base"}, Embedded: []string{"base"}, Promoted: promoted})
+	}
+	for name, tc := range map[string]struct {
+		old, new *graph.Document
+		want     string
+	}{
+		"lost":                        {old("(*) Do()", "X:int"), doc(graph.Vertex{}), "(*) Do(), X:int"},
+		"nothing promoted":            {old(), doc(graph.Vertex{}), ""},
+		"declared field":              {old("X:int"), doc(graph.Vertex{Fields: []string{"X:int"}}), ""},
+		"field of another type":       {old("X:int"), doc(graph.Vertex{Fields: []string{"X:string"}}), "X:int"},
+		"declared method":             {old("Do()"), doc(graph.Vertex{}, do(false)), ""},
+		"value method for a pointer":  {old("(*) Do()"), doc(graph.Vertex{}, do(false)), ""},
+		"pointer method for a value":  {old("Do()"), doc(graph.Vertex{}, do(true)), "Do()"},
+		"promoted from another embed": {old("Do()"), doc(graph.Vertex{Fields: []string{"next:m.next"}, Embedded: []string{"next"}, Promoted: []string{"Do()"}}), ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := DiffDocuments(tc.old, tc.new).Breaking
+			if tc.want == "" && len(got) != 0 {
+				t.Fatalf("compatible change reported: %q", got)
+			}
+			if tc.want != "" && (len(got) != 1 || !strings.HasSuffix(got[0], "embedded field: "+tc.want)) {
+				t.Fatalf("want %q, got %q", tc.want, got)
+			}
+		})
+	}
+}

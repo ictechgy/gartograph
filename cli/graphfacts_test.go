@@ -181,9 +181,44 @@ func TestAssemblyTablesKeepGoFunctions(t *testing.T) {
 		if !slices.Equal(got, []string{fixMod + ".unused"}) {
 			t.Errorf("%s: got %q\n%s", algo, got, out)
 		}
-		if !strings.Contains(out, "1 Go assembly calls go through a register or memory") {
+		if !strings.Contains(out, "1 Go assembly calls or jumps have targets that could not be resolved") {
 			t.Errorf("%s: the indirect call must be counted:\n%s", algo, out)
 		}
+	}
+}
+
+// TestAssemblyCallSpacing은 심볼과 (SB) 사이에 공백이 있어도 호출을 읽고, 풀지 못한 대상을 세는지 본다.
+func TestAssemblyCallSpacing(t *testing.T) {
+	const head = "package main\n\nfunc entry()\n\nfunc helper() {}\n\nfunc main() { entry() }\n"
+	for name, tc := range map[string]struct {
+		body       string
+		dead       []string
+		unresolved string
+	}{
+		"space before the pseudo register": {body: "\tCALL ·helper (SB)\n"},
+		"tabs and offset":                  {body: "\tCALL\t·helper + 0 \t( SB )\n"},
+		"dotted package path":              {body: "\tCALL example·com∕fixture·helper(SB)\n"},
+		"label before the call":            {body: "again: CALL ·helper(SB)\n\tJMP again\n\tJMP 2(PC)\n\tJMP done\ndone:\n"},
+		"macro body":                       {body: "#define DO(x) \\\n\tCALL ·helper (SB)\n\tDO(1)\n"},
+		"register":                         {body: "\tCALL AX\n", dead: []string{fixMod + ".helper"}, unresolved: "1 Go"},
+		"memory and jump":                  {body: "\tCALL 8(AX)\n\tJMP (R0)\n\tJMP tbl<>(SB)(AX*8)\n", dead: []string{fixMod + ".helper"}, unresolved: "3 Go"},
+		"macro name":                       {body: "#define FN ·helper\n\tCALL FN(SB)\n", dead: []string{fixMod + ".helper"}, unresolved: "1 Go"},
+		"foreign header":                   {body: "#include \"names.h\"\n\tCALL FN(SB)\n", dead: []string{fixMod + ".helper"}, unresolved: "1 Go"},
+		"assembly symbol":                  {body: "\tCALL libc_f(SB)\n\tJMP local<>(SB)\n", dead: []string{fixMod + ".helper"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := testutil.WriteModule(t, map[string]string{"main.go": head, "asm.s": "TEXT ·entry(SB), $0-0\n" + tc.body + "\tRET\n"})
+			for _, algo := range []string{"cha", "rta"} {
+				got, out := deadIDs(t, "--dir", dir, "--algo", algo)
+				if !slices.Equal(got, tc.dead) {
+					t.Errorf("%s: want %q, got %q", algo, tc.dead, got)
+				}
+				const text = " assembly calls or jumps have targets"
+				if strings.Contains(out, text) != (tc.unresolved != "") || !strings.Contains(out, tc.unresolved) {
+					t.Errorf("%s: unresolved %q:\n%s", algo, tc.unresolved, out)
+				}
+			}
+		})
 	}
 }
 
@@ -409,6 +444,12 @@ func TestDiffStrictComparesDeclarationShapes(t *testing.T) {
 		"unembed":                     {base + "type U struct{ Base }", base + "type U struct{ Base Base }", "is no longer embedded"},
 		"unembed in a nested struct":  {base + "type T struct{ In struct{ Base } }", base + "type T struct{ In struct{ Base Base } }", "changed type"},
 		"unembed in a variable":       {base + "var V struct{ Base }", base + "var V struct{ Base Base }", "changed signature"},
+		"embedded error removed":      {"type T struct{ error }", "type T struct{}", "Error() string"},
+		"embedded error replaced":     {"type T struct{ error }", "type T struct{}\n\nfunc (T) Error() string { return \"\" }", ""},
+		"embedded error by pointer":   {"type T struct{ error }", "type T struct{}\n\nfunc (*T) Error() string { return \"\" }", "Error() string"},
+		"value to pointer receiver":   {"type T struct{}\n\nfunc (T) M() {}", "type T struct{}\n\nfunc (*T) M() {}", "now has a pointer receiver"},
+		"pointer to value receiver":   {"type T struct{}\n\nfunc (*T) M() {}", "type T struct{}\n\nfunc (T) M() {}", ""},
+		"unexported receiver change":  {"type T struct{}\n\nfunc (T) m() {}", "type T struct{}\n\nfunc (*T) m() {}", ""},
 		"embed":                       {base + "type U struct{ Base Base }", base + "type U struct{ Base }", ""},
 		"parameter type":              {"func F(int) {}", "func F(string) {}", "(int) -> (string)"},
 		"parameter name":              {"func F(a int) {}", "func F(b int) {}", ""},

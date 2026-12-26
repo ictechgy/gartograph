@@ -18,16 +18,44 @@ import (
 // maxAssemblyBytes는 어셈블리 파일 하나에서 읽는 상한이다.
 const maxAssemblyBytes = 16 << 20
 
-// asmSymbol은 `pkg∕path·name(SB)` 꼴의 심볼 참조다. 패키지 경로의 빗금은 U+2215, 이름 앞의 점은 U+00B7이다.
-// 이름 뒤의 `<>`(파일 안 심볼)과 `+8` 같은 상수 오프셋도 읽는다.
-var asmSymbol = regexp.MustCompile(`([\pL\pN_./∕\-~%]*)·([\pL_][\pL\pN_]*)(<>)?(?:[+-][\w()*+\-]+)?\(SB\)`)
+// asmSymbol은 `pkg∕path·name(SB)` 꼴의 심볼 참조다. 패키지 경로의 빗금은 U+2215, 이름 앞의 점은 U+00B7이고, 경로 안의
+// 점도 U+00B7로 적는다(`example·com∕m·f`). 이름 뒤의 `<>`(파일 안 심볼)·`<ABIInternal>`과 `+8` 같은 상수 오프셋도 읽는다.
+// 토큰 사이 공백은 asmStatements가 먼저 지운다.
+var asmSymbol = regexp.MustCompile(`((?:[\pL\pN_./∕\-~%]|·)*)·([\pL_][\pL\pN_]*)(<\w*>)?(?:[+-][\w()*+\-]+)?\(SB\)`)
 
 // asmComment는 어셈블리의 줄·블록 주석이다.
 var asmComment = regexp.MustCompile(`(?s)/\*.*?\*/|//[^\n]*`)
 
-// asmIndirect는 레지스터·메모리에 담긴 주소로 부르는 명령이다. 분기(JMP·B)의 피연산자는 라벨과 구분되지 않아, 괄호로
-// 감싼 레지스터만 본다. `(PC)`는 같은 함수 안의 상대 분기다.
-var asmIndirect = regexp.MustCompile(`^(?:[\pL_][\pL\pN_]*:\s*)?(?:(?:CALL|BL|BLR|JAL|JALR)\s|(?:JMP|B|BR)\s+[^,]*\([A-Z][A-Z0-9]*\)\s*$)`)
+// asmSpace는 구두점 둘레의 공백이다. 어셈블러는 토큰 사이 공백을 무시하므로 `·helper (SB)`도 `·helper(SB)`다.
+var asmSpace = regexp.MustCompile(`[ \t]*([()<>+\-*,])[ \t]*`)
+
+// asmLabel은 문장 앞의 라벨이다.
+var asmLabel = regexp.MustCompile(`^([\pL_][\pL\pN_]*)[ \t]*:[ \t]*`)
+
+// asmDefine은 매크로 정의의 머리다. 뒤에 남는 것이 본문의 첫 문장이다.
+var asmDefine = regexp.MustCompile(`^#[ \t]*define[ \t]+([\pL_][\pL\pN_]*)(?:\([^)]*\))?[ \t]*`)
+
+// asmInclude는 헤더를 읽는 줄이다. asmHeaders는 부를 이름을 매크로로 만들지 않는 Go 도구의 헤더다.
+var (
+	asmInclude = regexp.MustCompile(`^#[ \t]*include[ \t]*[<"]([^>"]+)[>"]`)
+	asmHeaders = map[string]bool{"textflag.h": true, "funcdata.h": true, "go_asm.h": true, "go_tls.h": true}
+)
+
+// foreignHeader는 읽지 않은 헤더가 있다는 매크로 집합의 표시다. 그 헤더의 매크로 이름은 모른다.
+const foreignHeader = "#include"
+
+// asmDirect는 호출 대상이 심볼 하나로 풀리는 피연산자다: Go 심볼, 또는 Go 이름이 아닌(가운뎃점 없는) 어셈블리 심볼.
+var asmDirect = regexp.MustCompile(`^(?:` + asmSymbol.String() + `|([\pL_][\pL\pN_]*)(?:<\w*>)?(?:[+-]\w+)?\(SB\))$`)
+
+// asmRelative는 같은 함수 안의 상대 분기(`2(PC)`)다.
+var asmRelative = regexp.MustCompile(`^[+-]?\d+\(PC\)$`)
+
+// asmCalls는 부르는 명령, asmJumps는 조건 없는 분기 명령이다(아키텍처마다 이름이 다르다). 조건 분기는 라벨로만 간다.
+var (
+	asmCalls = map[string]bool{"CALL": true, "BL": true, "BLR": true, "JAL": true, "JALR": true,
+		"Call": true, "CALLNORESUME": true, "CallIndirect": true}
+	asmJumps = map[string]bool{"JMP": true, "B": true, "BR": true, "JR": true}
+)
 
 // asmRef는 어셈블리가 참조한 심볼 하나다. from은 참조를 담은 TEXT 심볼 이름이다(없으면 빈 문자열).
 type asmRef struct {
@@ -35,49 +63,93 @@ type asmRef struct {
 	line            int
 }
 
-// assemblyRefs는 어셈블리 원문에서 정의가 아닌 심볼 참조와, 대상을 알 수 없는 간접 호출의 수를 읽는다. pkg가 비면
-// 자기 패키지다.
+// asmStatement는 라벨과 매크로 머리를 뗀 문장 하나다. operands의 구두점 둘레 공백은 지워져 있다.
+type asmStatement struct {
+	op, operands string
+	line         int
+}
+
+// assemblyRefs는 어셈블리 원문에서 정의가 아닌 심볼 참조와, 대상을 심볼 하나로 풀지 못한 호출·분기의 수를 읽는다. pkg가
+// 비면 자기 패키지다.
 func assemblyRefs(text string) ([]asmRef, int) {
-	// 주석은 줄 수를 유지한 채 지운다.
-	text = asmComment.ReplaceAllStringFunc(text, func(c string) string { return strings.Repeat("\n", strings.Count(c, "\n")) + " " })
+	statements, labels, macros := asmStatements(text)
 	var out []asmRef
-	from, indirect := "", 0
-	for i, line := range strings.Split(text, "\n") {
-		for _, statement := range strings.Split(line, ";") {
-			statement = strings.TrimSpace(statement)
-			op, operands, _ := strings.Cut(statement, " ")
-			if at := strings.IndexByte(op, '\t'); at >= 0 {
-				op, operands = statement[:at], statement[at+1:]
+	from, unresolved := "", 0
+	for _, s := range statements {
+		user, operands := from, s.operands
+		switch s.op {
+		case "TEXT", "GLOBL", "DATA":
+			// 첫 피연산자는 정의다 — 심볼 모양이 아닌 파일 안 이름(`table<>`)이어도 나머지는 참조로 읽는다. DATA의
+			// 나머지는 값으로 담긴 심볼 주소이고, 어느 함수의 것도 아니다.
+			var defined string
+			defined, operands, _ = strings.Cut(operands, ",")
+			user = ""
+			if s.op == "TEXT" {
+				from = ""
+				if m := asmSymbol.FindStringSubmatch(defined); m != nil && m[3] != "<>" {
+					from = m[2]
+				}
+				user = from
 			}
-			user := from
-			switch op {
-			case "TEXT", "GLOBL", "DATA":
-				// 첫 피연산자는 정의다 — 심볼 모양이 아닌 파일 안 이름(`table<>`)이어도 나머지는 참조로 읽는다. DATA의
-				// 나머지는 값으로 담긴 심볼 주소이고, 어느 함수의 것도 아니다.
-				var defined string
-				defined, operands, _ = strings.Cut(operands, ",")
-				user = ""
-				if op == "TEXT" {
-					from = ""
-					if m := asmSymbol.FindStringSubmatch(defined); m != nil && m[3] == "" {
-						from = m[2]
-					}
-					user = from
-				}
-			default:
-				operands = statement
-				if asmIndirect.MatchString(statement) && !strings.Contains(statement, "(SB)") && !strings.Contains(statement, "(PC)") {
-					indirect++
-				}
+		default:
+			if !asmResolved(s, labels, macros) {
+				unresolved++
 			}
-			for _, m := range asmSymbol.FindAllStringSubmatch(operands, -1) {
-				if m[3] == "" { // `name<>`은 이 파일 안의 어셈블리 심볼이다
-					out = append(out, asmRef{from: user, pkg: strings.ReplaceAll(m[1], "∕", "/"), name: m[2], line: i + 1})
-				}
+		}
+		for _, m := range asmSymbol.FindAllStringSubmatch(operands, -1) {
+			if m[3] != "<>" { // `name<>`은 이 파일 안의 어셈블리 심볼이다
+				pkg := strings.NewReplacer("∕", "/", "·", ".").Replace(m[1])
+				out = append(out, asmRef{from: user, pkg: pkg, name: m[2], line: s.line})
 			}
 		}
 	}
-	return out, indirect
+	return out, unresolved
+}
+
+// asmStatements는 원문을 문장으로 나누고, 파일에 있는 라벨과 매크로 이름을 모은다.
+func asmStatements(text string) (out []asmStatement, labels, macros map[string]bool) {
+	labels, macros = map[string]bool{}, map[string]bool{}
+	// 주석은 줄 수를 유지한 채 지운다.
+	text = asmComment.ReplaceAllStringFunc(text, func(c string) string { return strings.Repeat("\n", strings.Count(c, "\n")) + " " })
+	for i, line := range strings.Split(text, "\n") {
+		for _, statement := range strings.Split(line, ";") {
+			statement = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(statement), "\\"))
+			if m := asmDefine.FindStringSubmatch(statement); m != nil {
+				macros[m[1]] = true
+				statement = statement[len(m[0]):]
+			}
+			if m := asmInclude.FindStringSubmatch(statement); m != nil && !asmHeaders[m[1]] {
+				macros[foreignHeader] = true
+			}
+			for m := asmLabel.FindStringSubmatch(statement); m != nil; m = asmLabel.FindStringSubmatch(statement) {
+				labels[m[1]] = true
+				statement = statement[len(m[0]):]
+			}
+			op, operands := statement, ""
+			if at := strings.IndexAny(statement, " \t"); at >= 0 {
+				op, operands = statement[:at], asmSpace.ReplaceAllString(strings.TrimSpace(statement[at:]), "$1")
+			}
+			if op != "" {
+				out = append(out, asmStatement{op: op, operands: operands, line: i + 1})
+			}
+		}
+	}
+	return out, labels, macros
+}
+
+// asmResolved는 문장이 호출·분기가 아니거나, 그 대상을 심볼·라벨·상대 위치 하나로 풀었는지 본다. 레지스터·메모리에 담긴
+// 주소와 매크로가 만드는 이름은 풀지 못한다. `BL R1, f(SB)`처럼 연결 레지스터를 앞에 두는 아키텍처가 있어 마지막
+// 피연산자를 본다.
+func asmResolved(s asmStatement, labels, macros map[string]bool) bool {
+	if !asmCalls[s.op] && !asmJumps[s.op] {
+		return true
+	}
+	target := s.operands[strings.LastIndexByte(s.operands, ',')+1:]
+	if labels[target] || asmRelative.MatchString(target) {
+		return true
+	}
+	m := asmDirect.FindStringSubmatch(target)
+	return m != nil && (m[4] == "" || (!macros[m[4]] && !macros[foreignHeader]))
 }
 
 // assemblyEdges는 패키지의 어셈블리 파일이 참조하는 모듈 심볼을 루트와 후보 간선으로 옮긴다. 읽지 못한 파일은
@@ -93,8 +165,8 @@ func (h *harvester) assemblyEdges(p *packages.Package) {
 			h.asmUnread++
 			continue
 		}
-		refs, indirect := assemblyRefs(string(data))
-		h.asmIndirect += indirect
+		refs, unresolved := assemblyRefs(string(data))
+		h.asmUnresolved += unresolved
 		for _, ref := range refs {
 			h.assemblyEdge(p, file, ref)
 		}

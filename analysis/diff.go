@@ -120,7 +120,7 @@ func diffVertices(d *Diff, old, new *graph.Document) {
 	newV := indexVertices(new)
 	oldSig := signatureTargets(old)
 	newSig := signatureTargets(new)
-	embeds := fieldEmbeds{old: structEmbeds(old), new: structEmbeds(new), newV: newV, exact: old.APIShapes && new.APIShapes}
+	embeds := fieldEmbeds{old: structEmbeds(old), new: structEmbeds(new), newV: newV, members: memberVertices(new), exact: old.APIShapes && new.APIShapes}
 
 	for _, k := range sortedKeys(oldV) {
 		ov := oldV[k]
@@ -138,6 +138,7 @@ func diffVertices(d *Diff, old, new *graph.Document) {
 		recordFieldChanges(d, nv.ID, ov, nv, embeds)
 		if embeds.exact {
 			recordShapeChange(d, nv.ID, ov, nv, newV)
+			recordReceiverChange(d, nv.ID, ov, nv)
 		}
 		recordSignatureChange(d, nv.ID, ov, oldSig[k], newSig[k])
 	}
@@ -289,6 +290,10 @@ func recordFieldChanges(d *Diff, id string, ov, nv *graph.Vertex, embeds fieldEm
 				"exported field %s.%s was removed", id, name))
 		}
 	}
+	if lost := embeds.lostPromotions(ov, nv, removed); len(lost) > 0 {
+		d.Breaking = append(d.Breaking, fmt.Sprintf(
+			"exported type %s lost members promoted from an unexported embedded field: %s", id, strings.Join(lost, ", ")))
+	}
 	for _, name := range unembedded {
 		d.Breaking = append(d.Breaking, fmt.Sprintf(
 			"field %s.%s is no longer embedded — its promoted fields and methods are gone", id, name))
@@ -299,7 +304,7 @@ func recordFieldChanges(d *Diff, id string, ov, nv *graph.Vertex, embeds fieldEm
 			d.Breaking = append(d.Breaking, fmt.Sprintf(
 				"exported field %s.%s changed type: %s -> %s",
 				id, name, oldSet[name], newSet[name]))
-		case embeds.old.embedded(ov.ID, name, oldSet[name]) || embeds.new.embedded(nv.ID, name, newSet[name]):
+		case (embeds.exact && slices.Contains(ov.Embedded, name)) || embeds.old.embedded(ov.ID, name, oldSet[name]) || embeds.new.embedded(nv.ID, name, newSet[name]):
 			d.Breaking = append(d.Breaking, fmt.Sprintf(
 				"embedded field %s.%s changed type: %s -> %s — the promoted fields and methods may change",
 				id, name, oldSet[name], newSet[name]))
@@ -356,7 +361,8 @@ func isExportedName(name string) bool {
 type fieldEmbeds struct {
 	old, new embedIndex
 	newV     map[string]*graph.Vertex
-	exact    bool // 두 문서 모두 임베드 여부를 정점에 담았는지(APIShapes)
+	members  map[string][]*graph.Vertex // 새 문서의 타입 정규 ID → 선언한 메서드 정점
+	exact    bool                       // 두 문서 모두 임베드 여부를 정점에 담았는지(APIShapes)
 }
 
 // unembedded는 타입이 그대로인 필드가 임베드가 아니게 됐는지 본다. 옛 문서가 끼면 embeds 간선으로 가리는데, 간선은
@@ -367,6 +373,63 @@ func (e fieldEmbeds) unembedded(ov, nv *graph.Vertex, name, typ string) bool {
 	}
 	target, _ := namedFieldType(typ)
 	return e.old.embedded(ov.ID, name, typ) && !e.new.embedded(nv.ID, name, typ) && e.newV["sym\x00"+target] != nil
+}
+
+// memberVertices는 타입의 정규 ID → 그 타입에 선언한 메서드 정점이다.
+func memberVertices(d *graph.Document) map[string][]*graph.Vertex {
+	out := map[string][]*graph.Vertex{}
+	for i := range d.Vertices {
+		v := &d.Vertices[i]
+		if v.Kind != graph.KindMethod {
+			continue
+		}
+		if owner, ok := graph.MemberOwner(v.ID); ok {
+			owner = graph.CanonicalID(owner)
+			out[owner] = append(out[owner], v)
+		}
+	}
+	return out
+}
+
+// lostPromotions는 비공개 이름의 임베드 필드가 사라지면서 함께 사라진 공개 승격 멤버다. 새 타입이 같은 멤버를 직접
+// 선언하거나 다른 임베드에서 승격하면 소비자는 그대로 컴파일된다. 공개 이름의 필드가 사라진 것은 그 자체로 breaking이다.
+func (e fieldEmbeds) lostPromotions(ov, nv *graph.Vertex, removed []string) []string {
+	hidden := func(name string) bool { return !isExportedName(name) && slices.Contains(ov.Embedded, name) }
+	if !e.exact || !slices.ContainsFunc(removed, hidden) {
+		return nil
+	}
+	have := map[string]bool{}
+	for _, member := range slices.Concat(nv.Promoted, nv.Fields) {
+		have[member] = true
+	}
+	for _, m := range e.members[graph.CanonicalID(nv.ID)] {
+		mark := ""
+		if m.PointerReceiver {
+			mark = graph.PointerMethodMark
+		}
+		have[mark+m.Name+m.Signature] = true
+	}
+	var lost []string
+	for _, member := range ov.Promoted {
+		if !have[member] && !have[strings.TrimPrefix(member, graph.PointerMethodMark)] {
+			lost = append(lost, member)
+		}
+	}
+	return lost
+}
+
+// recordReceiverChange는 값 리시버가 포인터 리시버로 바뀐 메서드를 적는다. 값 T의 메서드 집합에서 빠져 T를 인터페이스에
+// 넣던 코드가 깨진다. 반대 방향은 메서드 집합이 넓어질 뿐이라 호환이다.
+func recordReceiverChange(d *Diff, id string, ov, nv *graph.Vertex) {
+	if ov.Kind != graph.KindMethod || nv.Kind != graph.KindMethod || ov.PointerReceiver == nv.PointerReceiver {
+		return
+	}
+	d.ChangedVertices = append(d.ChangedVertices, VertexChange{ID: id, Field: "pointerReceiver",
+		From: fmt.Sprint(ov.PointerReceiver), To: fmt.Sprint(nv.PointerReceiver)})
+	if ov.Exported && nv.PointerReceiver {
+		d.Breaking = append(d.Breaking, fmt.Sprintf(
+			"exported method %s now has a pointer receiver; it is no longer in the value type's method set", id))
+	}
 }
 
 // recordShapeChange는 선언의 정규 타입 표기(Signature)가 바뀐 것을 적는다 — signature 간선은 모듈 안 타입만

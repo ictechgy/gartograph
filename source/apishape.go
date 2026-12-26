@@ -53,6 +53,64 @@ func (s *typeSpeller) declSignature(obj types.Object) (string, bool) {
 	return "", false
 }
 
+// promotedMembers는 struct 타입이 임베드 필드에서 승격해 내보내는 공개 필드·메서드다(graph.Vertex.Promoted). 가려졌거나
+// 모호한 이름은 go/types의 선택 규칙대로 빠진다. 축약한 항목 수도 돌려준다.
+func (s *typeSpeller) promotedMembers(named *types.Named, st *types.Struct) ([]string, int) {
+	var out []string
+	abbreviated := 0
+	add := func(text string, abbr bool) {
+		out = append(out, text)
+		if abbr {
+			abbreviated++
+		}
+	}
+	value := types.NewMethodSet(named)
+	pointer := types.NewMethodSet(types.NewPointer(named))
+	for sel := range pointer.Methods() {
+		fn, ok := sel.Obj().(*types.Func)
+		if !ok || !fn.Exported() || len(sel.Index()) < 2 {
+			continue
+		}
+		text, abbr := s.methodEntry(fn)
+		if value.Lookup(fn.Pkg(), fn.Name()) == nil {
+			text = graph.PointerMethodMark + text
+		}
+		add(text, abbr)
+	}
+	for _, name := range embeddedFieldNames(st) {
+		obj, index, _ := types.LookupFieldOrMethod(named, true, nil, name)
+		if field, ok := obj.(*types.Var); ok && len(index) > 1 {
+			text, abbr := s.canonicalType(field.Type())
+			add(field.Name()+":"+text, abbr)
+		}
+	}
+	sort.Strings(out)
+	return out, abbreviated
+}
+
+// embeddedFieldNames는 임베드한 struct들(여러 단계 포함)이 선언한 공개 필드의 이름이다.
+func embeddedFieldNames(root *types.Struct) []string {
+	names := map[string]bool{}
+	seen := map[*types.Struct]bool{}
+	for queue := []*types.Struct{root}; len(queue) > 0; queue = queue[1:] {
+		st := queue[0]
+		if seen[st] {
+			continue
+		}
+		seen[st] = true
+		for i := range st.NumFields() {
+			field := st.Field(i)
+			if st != root && field.Exported() {
+				names[field.Name()] = true
+			}
+			if inner, ok := derefStruct(field.Type()); ok && field.Embedded() {
+				queue = append(queue, inner)
+			}
+		}
+	}
+	return sortedKeys(names)
+}
+
 // constraintList는 타입 파라미터 제약을 "[C0, C1]"로 적는다. 이름 없는 제약은 메서드 집합과 타입 집합으로 편다 —
 // go/types 표기를 그대로 쓰면 타입 파라미터 이름만 바꿔도 다른 서명이 된다.
 func (s *typeSpeller) constraintList(params *types.TypeParamList) (string, bool) {

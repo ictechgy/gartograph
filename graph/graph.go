@@ -133,6 +133,13 @@ type Vertex struct {
 	// Embedded는 Fields 중 임베드 필드의 이름이다(선언 순서). `struct{ Base }`와 `struct{ Base Base }`는
 	// Fields가 같지만 승격 필드·메서드가 다르다. 부재의 뜻은 문서의 APIShapes가 가른다.
 	Embedded []string `json:"embedded,omitempty"`
+	// Promoted는 struct 타입 정점이 임베드 필드에서 승격해 내보내는 공개 멤버다(정렬). 필드는 "Name:Type", 메서드는
+	// "Name(params) results"이고, 포인터 메서드 집합에만 있는 메서드는 앞에 PointerMethodMark가 붙는다. 임베드 필드의 이름이
+	// 비공개여도(`struct{ error }`) 사라지면 소비자의 컴파일이 깨진다. 부재의 뜻은 문서의 APIShapes가 가른다.
+	Promoted []string `json:"promoted,omitempty"`
+	// PointerReceiver는 method 정점의 리시버가 포인터라는 표시다 — ID는 (T).M으로 같아도 값 T의 메서드 집합에는 없다.
+	// 부재의 뜻은 문서의 APIShapes가 가른다.
+	PointerReceiver bool `json:"pointerReceiver,omitempty"`
 	// Signature는 선언의 정규 타입 표기다 — func·method는 "[제약](params) results"(파라미터 이름 없음), var·const는
 	// 타입, type은 타입 파라미터 제약과 struct·인터페이스가 아닌 밑 타입(별칭이면 실체 타입)이다. signature 간선은
 	// 모듈 안 타입만 가리켜 `func F(int)`가 `func F(string)`이 된 변경이 보이지 않는다. 메서드는 선언(제네릭
@@ -259,7 +266,7 @@ type Document struct {
 	// 없는 옛 문서에서는 그런 선택적 인터페이스 관용구로만 불리는 메서드가 거짓으로 dead일 수
 	// 있다 — dead가 재수확을 권하는 근거다.
 	ModuleLocalDispatch bool `json:"moduleLocalDispatch,omitempty"`
-	// APIShapes는 정점의 Struct·Embedded·Signature를 수확했다는 표시다 — 없는 옛 문서에서 그 필드의 부재는
+	// APIShapes는 정점의 Struct·Embedded·Promoted·PointerReceiver·Signature를 수확했다는 표시다 — 없는 옛 문서에서 그 필드의 부재는
 	// "몰랐다"이고, diff는 필드·간선 사실로 증명되는 차이만 판정한다.
 	APIShapes bool `json:"apiShapes,omitempty"`
 	// FieldTypeRefs는 field 정점의 TypeRefs를 수확했다는 표시다 — 없는 옛 문서에서는 members 순회가 필드 표기의

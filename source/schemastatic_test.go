@@ -204,7 +204,7 @@ import (
 
 func id(rows *sql.Rows, err error) string { return "" }
 
-func run(ctx context.Context, db *sql.DB, st *sql.Stmt) {
+func run(ctx context.Context, db *sql.DB, st *sql.Stmt, q string) {
 	st.Query("SELECT * FROM bind_only")
 	st.QueryContext(ctx, "SELECT * FROM bind_only")
 	st.QueryRow("SELECT * FROM bind_only")
@@ -214,10 +214,14 @@ func run(ctx context.Context, db *sql.DB, st *sql.Stmt) {
 	(*sql.Stmt).Query(st, "SELECT * FROM bind_only")
 	prepared, _ := db.Prepare("SELECT * FROM prepared")
 	prepared.Query(id(db.Query("SELECT * FROM nested")))
+	st.Query(db.QueryRow("SELECT * FROM nested_users").Err() == nil)
+	st.Query(db.QueryRow(q).Err() == nil)
+	st.Query([]any{"SELECT * FROM bind_only", id(db.Query("SELECT * FROM in_slice"))}...)
+	st.Query("SELECT * FROM bind_only " + id(nil, nil))
 	db.Query("SELECT * FROM texts WHERE body = ?", "SELECT * FROM bind_only")
 }
 `}, Options{})
-	assertRelations(t, doc, []string{"18 prepared", "19 nested", "20 texts"})
+	assertRelations(t, doc, []string{"18 prepared", "19 nested", "20 nested_users", "21 dynamic q", "22 in_slice", "24 texts"})
 }
 
 // gormFiles는 gorm 스텁을 붙인 모듈이다.

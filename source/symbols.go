@@ -42,8 +42,8 @@ type harvester struct {
 	// asmFiles는 이미 읽은 어셈블리 파일이고 asmUnread는 읽지 못한 수다(assemblyEdges).
 	asmFiles  map[string]bool
 	asmUnread int
-	// asmIndirect는 어셈블리에서 레지스터로 부르는 대상을 풀지 못한 호출 수다.
-	asmIndirect int
+	// asmUnresolved는 어셈블리에서 대상을 풀지 못한 호출·분기 수다.
+	asmUnresolved int
 	// moduleRefs는 정점이 없는 모듈 심볼 참조 수다 — type 레벨의 함수·메서드·변수·상수·필드, --pattern 밖이거나
 	// exclude에 걸린 모듈 패키지의 심볼. 모듈 밖 참조와 섞어 세면 "outside the module"이 거짓 문장이 된다.
 	moduleRefs int
@@ -174,9 +174,9 @@ func harvestSymbols(doc *graph.Document, internal []*packages.Package, level gra
 		doc.Limitation(fmt.Sprintf("%d Go assembly files could not be read; functions called only from them "+
 			"may appear unreachable", h.asmUnread))
 	}
-	if h.asmIndirect > 0 {
-		doc.Limitation(fmt.Sprintf("%d Go assembly calls go through a register or memory and were not resolved; "+
-			"functions called only that way may appear unreachable", h.asmIndirect))
+	if h.asmUnresolved > 0 {
+		doc.Limitation(fmt.Sprintf("%d Go assembly calls or jumps have targets that could not be resolved (registers, memory, macros); "+
+			"functions reached only that way may appear unreachable", h.asmUnresolved))
 	}
 	if h.linknameUnmodeled > 0 {
 		doc.Limitation(fmt.Sprintf(
@@ -272,7 +272,9 @@ func (s *typeSpeller) fillTypeShape(v *graph.Vertex, tn *types.TypeName) int {
 				v.Embedded = append(v.Embedded, f.Name())
 			}
 		}
-		return fields
+		var promoted int
+		v.Promoted, promoted = s.promotedMembers(named, u)
+		return fields + promoted
 	}
 	return 0
 }
@@ -530,6 +532,9 @@ func (h *harvester) methodVertex(f *types.Func, fset *token.FileSet) {
 		// 제네릭 인스턴스를 임베드하면 인스턴스 메서드가 온다 — 서명은 선언(원형)의 것이어야 임베드하는 쪽에
 		// 따라 달라지지 않는다.
 		h.sign(&v, f.Origin())
+		if recv := f.Signature().Recv(); recv != nil {
+			_, v.PointerReceiver = types.Unalias(recv.Type()).(*types.Pointer)
+		}
 		h.vertex(v)
 	}
 	h.edge(f.Pkg().Path(), id, graph.EdgeContains, nil)
