@@ -242,15 +242,16 @@ func load(opts Options) ([]*packages.Package, error) {
 var loaderDeadline = 15 * time.Minute
 
 // loadPackages는 packages.Load에 기한과 출력 상한을 건다. go list를 띄우는 모든 호출(load·patternRoots)이 이 함수를
-// 지난다. 기한은 출력 확인(checkLoaderOutput)과 적재를 합친 시간이다.
+// 지난다. 기한 하나를 출력 확인(checkLoaderOutput)과 적재의 모든 질의가 나눠 쓴다.
 func loadPackages(cfg *packages.Config, patterns []string) ([]*packages.Package, error) {
 	ctx, stop := context.WithTimeout(context.Background(), loaderDeadline)
 	defer stop()
-	if err := checkLoaderOutput(cfg, patterns, loaderDeadline); err != nil {
-		return nil, err
-	}
 	cfg.Context = ctx
-	pkgs, err := packages.Load(cfg, patterns...)
+	err := checkLoaderOutput(ctx, cfg, patterns)
+	var pkgs []*packages.Package
+	if err == nil {
+		pkgs, err = packages.Load(cfg, patterns...)
+	}
 	if ctx.Err() != nil && err != nil {
 		return nil, fmt.Errorf("go list did not finish within %s and was stopped: %w", loaderDeadline, ctx.Err())
 	}

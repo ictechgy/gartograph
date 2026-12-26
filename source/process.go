@@ -40,6 +40,12 @@ type Process struct {
 // Run은 자식을 실행해 표준 출력을 돌려준다. 기한을 넘으면 SIGTERM 뒤 강제 종료하고, 표준 출력이 상한을 넘으면
 // 곧바로 끝낸다. 0이 아닌 종료는 Stderr를 채운 *exec.ExitError다(exec.Cmd.Output과 같다).
 func (p Process) Run() ([]byte, error) {
+	out, _, err := p.run()
+	return out, err
+}
+
+// run은 Run에 읽은 표준 출력의 크기를 더한다 — 여러 자식이 상한 하나를 나눠 쓸 때 뺄 몫이다.
+func (p Process) run() ([]byte, int64, error) {
 	deadline, stopTimer := context.WithTimeout(context.Background(), p.Deadline)
 	defer stopTimer()
 	ctx, stop := context.WithCancelCause(deadline)
@@ -61,15 +67,15 @@ func (p Process) Run() ([]byte, error) {
 	name := p.Args[0]
 	switch {
 	case stdout.exceeded:
-		return nil, fmt.Errorf("%s: %w (limit %d bytes)", name, ErrProcessOutput, p.MaxStdout)
+		return nil, stdout.size, fmt.Errorf("%s: %w (limit %d bytes)", name, ErrProcessOutput, p.MaxStdout)
 	case errors.Is(deadline.Err(), context.DeadlineExceeded) && err != nil:
-		return nil, fmt.Errorf("%s did not finish within %s and was stopped: %w", name, p.Deadline, context.DeadlineExceeded)
+		return nil, stdout.size, fmt.Errorf("%s did not finish within %s and was stopped: %w", name, p.Deadline, context.DeadlineExceeded)
 	}
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
 		exit.Stderr = stderr.data.Bytes()
 	}
-	return stdout.data.Bytes(), err
+	return stdout.data.Bytes(), stdout.size, err
 }
 
 // cappedBuffer는 max 바이트까지만 간직하는 writer다. 넘은 몫은 버리되 쓰기는 성공으로 답한다 — 오류를 돌리면 자식이
