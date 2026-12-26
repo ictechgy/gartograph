@@ -605,7 +605,7 @@ func TestGitCallsCarryIsolation(t *testing.T) {
 		t.Fatalf("gitRevision = %q, %q", rev, note)
 	}
 	base := []string{"-C", dir, "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
-		"-c", "log.showSignature=false"}
+		"-c", "log.showSignature=false", "-c", "protocol.allow=never"}
 	query := append(slices.Clone(base), "config", "-z", "--includes", "--get-regexp", `^filter\..*\.(clean|smudge|process)$`)
 	isolated := append(slices.Clone(base), "-c", "filter.Z.clean=", "-c", "filter.Z.smudge=", "-c", "filter.Z.process=",
 		"-c", "filter.Z.required=false", "-c", "filter.a.b.clean=", "-c", "filter.a.b.smudge=",

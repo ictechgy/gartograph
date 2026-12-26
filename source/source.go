@@ -241,10 +241,14 @@ func load(opts Options) ([]*packages.Package, error) {
 // 드라이브나 응답 없는 프록시에서 영원히 기다리지 않게 하는 방어다. 테스트가 줄인다.
 var loaderDeadline = 15 * time.Minute
 
-// loadPackages는 packages.Load에 기한을 건다. go list를 띄우는 모든 호출(load·patternRoots)이 이 함수를 지난다.
+// loadPackages는 packages.Load에 기한과 출력 상한을 건다. go list를 띄우는 모든 호출(load·patternRoots)이 이 함수를
+// 지난다. 기한은 출력 확인(checkLoaderOutput)과 적재를 합친 시간이다.
 func loadPackages(cfg *packages.Config, patterns []string) ([]*packages.Package, error) {
 	ctx, stop := context.WithTimeout(context.Background(), loaderDeadline)
 	defer stop()
+	if err := checkLoaderOutput(cfg, patterns, loaderDeadline); err != nil {
+		return nil, err
+	}
 	cfg.Context = ctx
 	pkgs, err := packages.Load(cfg, patterns...)
 	if ctx.Err() != nil && err != nil {
@@ -275,15 +279,18 @@ const (
 // 사용자가 환경 변수로 준 값(auto 포함)은 그대로 둔다. `go env -w`로 저장한 값은 이 환경 변수에 덮인다 —
 // 그 값을 읽으려고 분석 대상 디렉터리에서 go env를 돌리면 그 실행이 툴체인 전환을 일으킬 수 있어 읽지 않는다.
 // 늘 os.Environ()에서 시작하고(Env가 nil일 때 go/packages가 쓰는 값과 같다), 같은 키는 뒤 값이 이긴다(os/exec).
+//
+// GOPACKAGESDRIVER는 늘 off다 — 물려받은 변수나 PATH의 gopackagesdriver가 go list를 대신하면 출력 상한과 툴체인 규칙을
+// 지나지 않는 임의 프로그램이 분석 대상을 읽는다.
 func loaderEnv(opts Options) []string {
-	env := os.Environ()
+	env := append(os.Environ(), "GOPACKAGESDRIVER=off")
 	if opts.Captured {
 		workspace := opts.CapturedWorkspace
 		if workspace == "" {
 			workspace = "off"
 		}
 		// 저장된 GOENV와 드라이버/플래그가 다른 소스 revision을 읽지 않게 한다.
-		env = append(env, "GOENV=off", "GOFLAGS=", "GO111MODULE=on", "GOPACKAGESDRIVER=off", "GOWORK="+workspace)
+		env = append(env, "GOENV=off", "GOFLAGS=", "GO111MODULE=on", "GOWORK="+workspace)
 	}
 	if opts.GOOS != "" {
 		env = append(env, "GOOS="+opts.GOOS)

@@ -545,10 +545,10 @@ func (e *gitIsolationError) Unwrap() error { return e.error }
 
 // gitBaseArgs는 모든 git 호출(드라이버 조회 포함)이 맨 앞에 두는 인자다 — 작업 트리 위치와, 분석
 // 대상 설정의 명령을 실행하거나 저장소를 고치지 않게 끄는 설정(fsmonitor 훅, untracked cache 기록,
-// log 계열의 gpg 서명 확인)이다.
+// log 계열의 gpg 서명 확인)이다. protocol.allow=never는 gitFetchBlockers와 같은 전송 금지를 설정 쪽에서도 건다.
 func gitBaseArgs(dir string) []string {
 	return []string{"-C", dir, "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
-		"-c", "log.showSignature=false"}
+		"-c", "log.showSignature=false", "-c", "protocol.allow=never"}
 }
 
 // gitProcess는 인자 그대로 git 프로세스를 만든다. 선택 잠금을 꺼 index를 고치지 않고(isthmus

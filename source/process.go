@@ -33,6 +33,8 @@ type Process struct {
 	Stdin     io.Reader // nil이면 빈 입력이다
 	Deadline  time.Duration
 	MaxStdout int64
+	// Discard는 표준 출력을 간직하지 않고 크기만 잰다 — Run은 빈 출력을 돌려준다.
+	Discard bool
 }
 
 // Run은 자식을 실행해 표준 출력을 돌려준다. 기한을 넘으면 SIGTERM 뒤 강제 종료하고, 표준 출력이 상한을 넘으면
@@ -52,7 +54,7 @@ func (p Process) Run() ([]byte, error) {
 		}
 		return nil
 	}
-	stdout := &cappedBuffer{max: p.MaxStdout, overflow: func() { stop(ErrProcessOutput) }}
+	stdout := &cappedBuffer{max: p.MaxStdout, discard: p.Discard, overflow: func() { stop(ErrProcessOutput) }}
 	stderr := &cappedBuffer{max: maxProcessStderr, overflow: func() {}}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	err := cmd.Run()
@@ -74,19 +76,21 @@ func (p Process) Run() ([]byte, error) {
 // SIGPIPE로 끝나 원래 오류 문구를 잃는다. 처음 넘을 때 overflow를 부른다.
 type cappedBuffer struct {
 	data     bytes.Buffer
+	size     int64
 	max      int64
+	discard  bool // 간직하지 않고 세기만 한다
 	exceeded bool
 	overflow func()
 }
 
 // Write는 io.Writer다.
 func (b *cappedBuffer) Write(p []byte) (int, error) {
-	room := b.max - int64(b.data.Len())
-	if int64(len(p)) <= room {
-		return b.data.Write(p)
+	kept := p[:min(int64(len(p)), b.max-b.size)]
+	b.size += int64(len(kept))
+	if !b.discard {
+		b.data.Write(kept) // bytes.Buffer의 Write는 오류를 내지 않는다(문서화된 계약)
 	}
-	b.data.Write(p[:room])
-	if !b.exceeded {
+	if len(kept) < len(p) && !b.exceeded {
 		b.exceeded = true
 		b.overflow()
 	}
