@@ -6,8 +6,11 @@
 package cli
 
 import (
+	"bytes"
 	"fmt"
+	"path/filepath"
 	"strings"
+	"unicode/utf16"
 
 	"github.com/ictechgy/gartograph/analysis"
 	"github.com/ictechgy/gartograph/graph"
@@ -147,7 +150,10 @@ func usesSourceRoot(results []sarifResult) bool {
 // 인코딩한 것이고 uriBaseId %SRCROOT%를 단다 — 업로드한 SARIF에 수확한 머신의 절대 경로가 남지
 // 않게 한다. root 밖 파일은 그 기준으로 적을 수 없어 물리 위치를 싣지 않고, 메시지에 붙일 꼬리
 // (locationOmittedNote)를 돌려준다. 위치가 없으면 아무것도 하지 않는다.
-func placeFile(loc *sarifLocation, root string, p *graph.Position) (note string) {
+//
+// SARIF의 열은 UTF-16 코드 단위다(columnKind 기본값). 수확한 열은 바이트라 소스 줄을 읽어 바꾸고, 줄을 읽을 수 없는
+// 저장 문서는 바이트 열을 그대로 싣는다(ASCII 줄에서는 같다).
+func placeFile(loc *sarifLocation, root string, p *graph.Position, lines sourceLines) (note string) {
 	if p == nil {
 		return ""
 	}
@@ -157,9 +163,35 @@ func placeFile(loc *sarifLocation, root string, p *graph.Position) (note string)
 	}
 	loc.PhysicalLocation = &sarifPhysical{
 		ArtifactLocation: sarifArtifact{URI: encodeURIPath(rel), URIBaseID: srcRootBaseID},
-		Region:           sarifRegion{StartLine: p.Line, StartColumn: p.Column},
+		Region:           sarifRegion{StartLine: p.Line, StartColumn: lines.utf16Column(root, rel, p)},
 	}
 	return ""
+}
+
+// maxSarifSource는 열을 바꾸려고 읽는 소스 파일 하나의 상한이다.
+const maxSarifSource = 16 << 20
+
+// sourceLines는 SARIF 로그 하나를 만드는 동안 읽은 소스 파일의 줄이다. 읽지 못한 파일은 nil로 남긴다.
+type sourceLines map[string][][]byte
+
+// utf16Column은 위치의 1 기반 바이트 열을 1 기반 UTF-16 코드 단위 열로 바꾼다.
+func (s sourceLines) utf16Column(root, rel string, p *graph.Position) int {
+	path := filepath.Join(root, filepath.FromSlash(rel))
+	lines, read := s[path]
+	if !read {
+		if data, err := graph.ReadRegularFile(path, maxSarifSource); err == nil {
+			lines = bytes.Split(data, []byte("\n"))
+		}
+		s[path] = lines
+	}
+	if p.Line < 1 || p.Line > len(lines) || p.Column < 1 || p.Column-1 > len(lines[p.Line-1]) {
+		return p.Column
+	}
+	column := 1
+	for _, r := range string(lines[p.Line-1][:p.Column-1]) {
+		column += utf16.RuneLen(r) // 깨진 바이트는 U+FFFD 하나로 읽힌다
+	}
+	return column
 }
 
 // encodeURIPath는 '/' 구분 상대 경로를 RFC 3986 경로로 퍼센트 인코딩한다. 세그먼트 구분자 '/'는
@@ -196,6 +228,7 @@ func isPlainSegmentByte(c byte) bool {
 // root는 물리 위치 URI의 기준(moduleRoot)이다.
 func rulesSARIF(root string, violations []analysis.Violation) ([]byte, error) {
 	results := make([]sarifResult, 0, len(violations))
+	lines := sourceLines{}
 	for _, v := range violations {
 		msg := ruleViolationMessage(v)
 		var props map[string]any
@@ -206,7 +239,7 @@ func rulesSARIF(root string, violations []analysis.Violation) ([]byte, error) {
 		}
 		loc := sarifLocation{LogicalLocations: ruleViolationLogicals(v)}
 		// v2 문서는 위반 지점을 안다 — 논리 위치와 함께 물리 위치를 준다.
-		msg += placeFile(&loc, root, v.Position)
+		msg += placeFile(&loc, root, v.Position, lines)
 		results = append(results, sarifResult{
 			RuleID:     "layer-" + v.Rule,
 			Level:      "error",
@@ -278,6 +311,7 @@ func ruleViolationLogicals(v analysis.Violation) []sarifLogical {
 // root는 물리 위치 URI의 기준(moduleRoot)이다.
 func cyclesSARIF(root string, cycles []analysis.Cycle) ([]byte, error) {
 	results := make([]sarifResult, 0, len(cycles))
+	lines := sourceLines{}
 	for _, c := range cycles {
 		loc := sarifLocation{}
 		for _, m := range c.Members {
@@ -285,7 +319,7 @@ func cyclesSARIF(root string, cycles []analysis.Cycle) ([]byte, error) {
 				sarifLogical{FullyQualifiedName: m, Kind: "module"})
 		}
 		msg := fmt.Sprintf("dependency cycle: %s", strings.Join(c.Members, " -> "))
-		msg += placeFile(&loc, root, c.Position)
+		msg += placeFile(&loc, root, c.Position, lines)
 		results = append(results, sarifResult{
 			RuleID:    "dependency-cycle",
 			Level:     "error",
@@ -304,6 +338,7 @@ func cyclesSARIF(root string, cycles []analysis.Cycle) ([]byte, error) {
 // 심각도에 싣지 않는다. root는 물리 위치 URI의 기준(moduleRoot)이다.
 func deadSARIF(root string, findings []analysis.Finding) ([]byte, error) {
 	results := make([]sarifResult, 0, len(findings))
+	lines := sourceLines{}
 	for _, f := range findings {
 		loc := sarifLocation{
 			LogicalLocations: []sarifLogical{
@@ -311,7 +346,7 @@ func deadSARIF(root string, findings []analysis.Finding) ([]byte, error) {
 			},
 		}
 		msg := fmt.Sprintf("unreachable %s %s: %s", f.Kind, f.ID, f.Reason)
-		msg += placeFile(&loc, root, f.Position)
+		msg += placeFile(&loc, root, f.Position, lines)
 		results = append(results, sarifResult{
 			RuleID:    "unreachable-symbol",
 			Level:     "warning",

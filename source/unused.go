@@ -142,10 +142,7 @@ func workspaceLimitation(opts Options, unused int) (string, error) {
 // activeGoWork는 이 적재에 쓰인 go.work 경로다(없으면 빈 문자열). go list와 같은 디렉터리·환경(loaderEnv — GOWORK=off,
 // 캡처의 go.work 포함)으로 `go env GOWORK`에 묻는다 — go 명령이 하는 go.work 탐색을 다시 구현하지 않는다.
 func activeGoWork(opts Options) (string, error) {
-	cmd := exec.Command("go", "env", "GOWORK")
-	cmd.Dir = opts.Dir
-	cmd.Env = loaderEnv(opts)
-	out, err := cmd.Output()
+	goWork, err := goEnv("GOWORK", opts.Dir, loaderEnv(opts))
 	if err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) {
@@ -154,7 +151,6 @@ func activeGoWork(opts Options) (string, error) {
 		return "", fmt.Errorf("checking for an active go.work with go env GOWORK: %w — check that the go command runs in %s",
 			err, opts.Dir)
 	}
-	goWork := strings.TrimSpace(string(out))
 	if goWork == "off" {
 		return "", nil
 	}

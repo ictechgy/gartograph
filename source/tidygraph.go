@@ -1,12 +1,10 @@
 package source
 
 import (
-	"bytes"
 	"fmt"
 	"go/build"
 	"go/version"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -246,16 +244,12 @@ func trimCacheRoot(prefix string) string {
 // 디렉터리에서 GOTOOLCHAIN=local(환경 변수가 없을 때)로 돌린다 — 분석 대상의 go.mod·go.work가 툴체인을 바꾸게 두지 않는다
 // (loaderEnv와 같은 이유). go를 찾지 못하면 GOMODCACHE 환경 변수, 그다음 GOPATH의 첫 항목/pkg/mod다.
 func goEnvModCache() string {
-	cmd := exec.Command("go", "env", "GOMODCACHE")
-	cmd.Dir = os.TempDir()
-	cmd.Env = os.Environ()
+	env := os.Environ()
 	if os.Getenv("GOTOOLCHAIN") == "" {
-		cmd.Env = append(cmd.Env, "GOTOOLCHAIN=local")
+		env = append(env, "GOTOOLCHAIN=local")
 	}
-	if out, err := cmd.Output(); err == nil {
-		if dir := string(bytes.TrimSpace(out)); dir != "" {
-			return dir
-		}
+	if dir, err := goEnv("GOMODCACHE", os.TempDir(), env); err == nil && dir != "" {
+		return dir
 	}
 	if dir := os.Getenv("GOMODCACHE"); dir != "" {
 		return dir

@@ -15,6 +15,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -443,7 +444,7 @@ func traversalRevision(in traversalRun, project string) (string, string) {
 }
 
 // gitRevision은 작업 트리가 깨끗하면 HEAD 커밋 id를 돌려준다. 커밋하지 않은 변경·추적 안 하는
-// 파일이 있으면 HEAD는 분석한 소스가 아니므로 빈 문자열이다. 모든 호출이 gitCommand의 격리를
+// 파일이 있으면 HEAD는 분석한 소스가 아니므로 빈 문자열이다. 모든 호출이 gitOutput의 격리를
 // 지난다 — 그래서 git-lfs처럼 filter로 정규화되던 파일은 stat 캐시가 낡으면 바뀐 것으로 보이고,
 // 그때는 깨끗하다고 주장하지 않는다(fail-safe, DECISIONS D1).
 // 서브모듈(index의 gitlink)이 있으면 status를 돌리지 않는다 — 서브모듈 작업 트리를 보려면 git이 그
@@ -475,7 +476,7 @@ func gitRevision(dir string) (string, string) {
 // 충돌 중인 gitlink는 stage마다 한 줄씩 나오므로 경로로 센다.
 func countGitlinks(index string) int {
 	paths := map[string]bool{}
-	for _, entry := range strings.Split(index, "\x00") {
+	for entry := range strings.SplitSeq(index, "\x00") {
 		if meta, path, ok := strings.Cut(entry, "\t"); ok && strings.HasPrefix(meta, "160000 ") {
 			paths[path] = true
 		}
@@ -510,7 +511,7 @@ var errFilterDriverName = errors.New("the git configuration defines a filter dri
 	"a control character, which git cannot be told to skip (git config --get-regexp '^filter\\.' lists the " +
 	"drivers; rename or remove that one)")
 
-// gitCommand는 분석 대상 작업 트리에서 실행할 git 명령 하나를 만든다. 분석 대상 .git(과 사용자 설정)이
+// gitOutput은 분석 대상 작업 트리에서 git 명령 하나를 실행해 표준 출력을 돌려준다. 분석 대상 .git(과 사용자 설정)이
 // 정한 명령을 이 읽기 전용 질의가 실행하지 않게 격리한다(DECISIONS D1).
 //   - 바로 앞에서 설정된 filter 드라이버를 다시 모아(filterDriverNames) 이름마다 clean·smudge·process를
 //     빈 명령으로, required를 false로 덮는다. 빈 명령은 git이 실행하지 않는다. --attr-source는
@@ -518,17 +519,29 @@ var errFilterDriverName = errors.New("the git configuration defines a filter dri
 //   - fsmonitor 훅·untracked cache·서명 확인 표시를 끈다(gitBaseArgs). 선택 잠금을 꺼 index를 고치지
 //     않고, 빠진 객체를 받으려는 fetch를 막는다(gitProcess).
 //
-// 드라이버를 모을 수 없거나 -c로 덮을 수 없는 이름이 있으면 명령을 만들지 않고 오류를 돌린다
-// (fail-closed). 모든 git 호출(runGit·changedFilesSince)이 이 함수를 지난다 — 호출마다 따로 쓰면
-// 한쪽만 설정의 명령을 실행하는 어긋남이 생긴다.
-func gitCommand(dir string, args ...string) (*exec.Cmd, error) {
+// 드라이버를 모을 수 없거나 -c로 덮을 수 없는 이름이 있으면 명령을 실행하지 않고 오류를 돌린다
+// (fail-closed, gitIsolationError). 모든 git 호출(runGit·changedFilesSince·captureRevision)이 이 함수를 지난다 —
+// 호출마다 따로 쓰면 한쪽만 설정의 명령을 실행하는 어긋남이 생긴다. stdin을 넘기면 설정이 그 입력을 읽어 가지
+// 못하게 먼저 확인한다(refuseStdinIncludes).
+func gitOutput(dir string, stdin io.Reader, args ...string) ([]byte, error) {
 	names, err := filterDriverNames(dir)
+	if err == nil && stdin != nil {
+		err = refuseStdinIncludes(dir)
+	}
 	if err != nil {
-		return nil, err
+		return nil, &gitIsolationError{err}
 	}
 	full := append(gitBaseArgs(dir), filterNeutralizingArgs(names)...)
-	return gitProcess(append(full, args...)), nil
+	process := gitProcess(append(full, args...))
+	process.Stdin = stdin
+	return process.Run()
 }
+
+// gitIsolationError는 분석 대상 설정의 명령을 끌 수 없어 git을 실행하지 않았다는 오류다.
+type gitIsolationError struct{ error }
+
+// Unwrap은 errors.Is·As가 원인을 찾게 한다.
+func (e *gitIsolationError) Unwrap() error { return e.error }
 
 // gitBaseArgs는 모든 git 호출(드라이버 조회 포함)이 맨 앞에 두는 인자다 — 작업 트리 위치와, 분석
 // 대상 설정의 명령을 실행하거나 저장소를 고치지 않게 끄는 설정(fsmonitor 훅, untracked cache 기록,
@@ -541,11 +554,115 @@ func gitBaseArgs(dir string) []string {
 // gitProcess는 인자 그대로 git 프로세스를 만든다. 선택 잠금을 꺼 index를 고치지 않고(isthmus
 // capture와 같은 설정), 프롬프트를 막고, 메시지를 C 로캘로 고정한다. 아무것도 받아 오지 않게도 한다
 // (gitFetchBlockers) — 분석용 질의는 로컬 객체만 읽으면 된다.
-func gitProcess(args []string) *exec.Cmd {
-	cmd := exec.Command("git", args...)
-	cmd.Env = append(append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C"),
-		gitFetchBlockers...)
-	return cmd
+//
+// 물려받은 GIT_* 변수는 모두 지운다. GIT_DIR·GIT_WORK_TREE·GIT_INDEX_FILE은 -C보다 우선해, git이 그 변수를 넘기는
+// 훅 안에서 실행하면 다른 저장소나 다른 index로 영향 범위를 계산하고 다른 커밋을 revision으로 적는다.
+// GIT_CONFIG_COUNT·GIT_CONFIG_PARAMETERS는 임의 설정을 끼워 넣는다. windows의 환경 변수 이름은 대소문자를 가리지
+// 않으므로 비교도 그렇게 한다. 기한과 출력 상한은 모든 호출에 건다.
+func gitProcess(args []string) source.Process {
+	env := slices.DeleteFunc(os.Environ(), func(kv string) bool {
+		return len(kv) >= 4 && strings.EqualFold(kv[:4], "GIT_")
+	})
+	env = append(append(env, "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C"), gitFetchBlockers...)
+	return source.Process{Args: append([]string{"git"}, args...), Env: env, Deadline: gitDeadline, MaxStdout: maxGitOutput}
+}
+
+// gitDeadline은 git 명령 하나의 기한이다. 큰 저장소의 차가운 캐시에서도 끝날 만큼 두되 영원히 기다리지 않는다.
+// 테스트가 줄인다.
+var gitDeadline = 5 * time.Minute
+
+// maxGitOutput은 git 명령 하나의 표준 출력 상한이다 — 소스 캡처 상한(changeCaptureBytes)의 두 배라 정상 캡처는
+// 캡처 상한이 먼저 판정한다.
+const maxGitOutput = 2 * changeCaptureBytes
+
+// maxGitConfigOutput은 설정 조회의 표준 출력 상한이다.
+const maxGitConfigOutput = 4 << 20
+
+// includePathPattern은 설정이 다른 설정 파일을 끌어오는 키다.
+const includePathPattern = `^include(if\..*)?\.path$`
+
+// refuseStdinIncludes는 설정의 include가 표준 입력이나 정규 파일이 아닌 것을 가리키면 거부한다. 표준 입력으로 객체
+// ID를 넘기는 cat-file --batch에서 `[include] path = /dev/stdin`은 그 입력을 설정으로 읽어 삼킨다 — 앞선 조회는 빈
+// 입력을 받아 이 차이를 보지 못한다. 조건이 맞지 않는 includeIf도 거부한다(fail-closed).
+func refuseStdinIncludes(dir string) error {
+	process := gitProcess(append(gitBaseArgs(dir), "config", "-z", "--includes", "--show-origin", "--get-regexp",
+		includePathPattern))
+	process.MaxStdout = maxGitConfigOutput
+	out, err := process.Run()
+	var ee *exec.ExitError
+	if errors.As(err, &ee) && ee.ExitCode() == 1 {
+		return nil // 일치 없음
+	}
+	if err != nil {
+		return fmt.Errorf("could not check the git configuration includes (git config: %s)", gitFailure(err))
+	}
+	// 레코드는 `origin\0키\n값\0`이다.
+	fields := strings.Split(strings.TrimSuffix(string(out), "\x00"), "\x00")
+	for i := 1; i < len(fields); i += 2 {
+		_, value, _ := strings.Cut(fields[i], "\n")
+		origin := strings.TrimPrefix(fields[i-1], "file:")
+		if !filepath.IsAbs(origin) {
+			origin = filepath.Join(dir, origin)
+		}
+		if !plainInclude(value, filepath.Dir(origin)) {
+			return errors.New("the git configuration includes a device, a pipe, or standard input (git config " +
+				"--show-origin --get-regexp '^include' lists the includes; remove that one)")
+		}
+	}
+	return nil
+}
+
+// maxLinkHops는 include 경로에서 따라가는 심볼릭 링크 수의 상한이다.
+const maxLinkHops = 40
+
+// plainInclude는 include 값이 정규 파일이거나 없는 파일(git은 건너뛴다)인지 본다. 상대 경로는 그 설정 파일이 있는
+// 디렉터리 기준이다. 링크를 한 단계씩 풀며 단계마다 장치 경로를 거른다 — /dev/stdin을 끝까지 풀면 지금 이
+// 프로세스의 입력이 무엇이냐에 따라 정규 파일로 보일 수 있다.
+func plainInclude(value, base string) bool {
+	path := value
+	if home, err := os.UserHomeDir(); err == nil && strings.HasPrefix(path, "~/") {
+		path = filepath.Join(home, path[2:])
+	}
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(base, path)
+	}
+	for range maxLinkHops {
+		path = filepath.Clean(path)
+		if path == os.DevNull {
+			return true // 설정을 비우는 관용구
+		}
+		if devicePath(path) {
+			return false
+		}
+		if dir, err := filepath.EvalSymlinks(filepath.Dir(path)); err == nil {
+			path = filepath.Join(dir, filepath.Base(path))
+			if devicePath(path) {
+				return false
+			}
+		}
+		info, err := os.Lstat(path)
+		if err != nil {
+			return errors.Is(err, fs.ErrNotExist)
+		}
+		if info.Mode()&fs.ModeSymlink == 0 {
+			return info.Mode().IsRegular()
+		}
+		target, err := os.Readlink(path)
+		if err != nil {
+			return false
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(path), target)
+		}
+		path = target
+	}
+	return false
+}
+
+// devicePath는 장치·프로세스 파일 시스템의 경로인지 본다.
+func devicePath(path string) bool {
+	slash := filepath.ToSlash(path)
+	return strings.HasPrefix(slash, "/dev/") || strings.HasPrefix(slash, "/proc/")
 }
 
 // gitFetchBlockers는 git이 빠진 객체를 받으려고 fetch를 띄우지 못하게 하는 환경 변수다(DECISIONS D1).
@@ -566,8 +683,10 @@ var gitFetchBlockers = []string{"GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL="}
 // 실패, 형식이 다른 출력, -c로 덮을 수 없는 이름은 오류다(fail-closed) — 하나라도 덮지 못하면 그
 // 드라이버가 실행될 수 있다.
 func filterDriverNames(dir string) ([]string, error) {
-	out, err := gitProcess(append(gitBaseArgs(dir), "config", "-z", "--includes", "--get-regexp",
-		filterDriverKeyPattern)).Output()
+	process := gitProcess(append(gitBaseArgs(dir), "config", "-z", "--includes", "--get-regexp",
+		filterDriverKeyPattern))
+	process.MaxStdout = maxGitConfigOutput
+	out, err := process.Run()
 	var ee *exec.ExitError
 	if errors.As(err, &ee) && ee.ExitCode() == 1 && len(out) == 0 {
 		return nil, nil
@@ -591,7 +710,7 @@ func filterDriverNames(dir string) ([]string, error) {
 // git이 쓴다. 조회 정규식에 맞는 키만 올 수 있으므로 형식이 어긋나면 출력을 믿지 않고 오류다.
 func parseFilterDriverNames(out []byte) ([]string, error) {
 	var names []string
-	for _, record := range strings.Split(string(out), "\x00") {
+	for record := range strings.SplitSeq(string(out), "\x00") {
 		if record == "" {
 			continue
 		}
@@ -637,15 +756,11 @@ func gitFailure(err error) string {
 	return err.Error()
 }
 
-// runGit은 git 명령 하나를 실행해 표준 출력을 돌려준다. 격리하지 못해 실행하지 않았거나(gitCommand)
+// runGit은 git 명령 하나를 실행해 표준 출력을 돌려준다. 격리하지 못해 실행하지 않았거나(gitOutput)
 // git이 없거나 실패하면 오류다 — 부르는 쪽(gitRevision)이 revision을 생략하고, 격리하지 못한 경우만
 // 이유를 limitation으로 알린다.
 func runGit(dir string, args ...string) (string, error) {
-	cmd, err := gitCommand(dir, args...)
-	if err != nil {
-		return "", err
-	}
-	out, err := cmd.Output()
+	out, err := gitOutput(dir, nil, args...)
 	if err != nil {
 		return "", err
 	}

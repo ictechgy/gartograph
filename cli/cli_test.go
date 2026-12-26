@@ -602,7 +602,7 @@ func gitIn(t *testing.T, dir string) func(args ...string) string {
 // commitFixture는 dir을 git 저장소로 만들어 전부 커밋하고, 그 저장소에서 git을 부르는 함수를 돌려준다.
 // prepare는 첫 커밋 전에 돈다(커밋할 때 이미 있어야 하는 filter 설정용). 사용자·시스템 git 설정은 읽지
 // 않는다 — 개발자 머신의 전역 설정(git-lfs의 filter.lfs 같은)이 결과를 바꾸지 않게 하기 위해서다.
-// gartograph가 띄우는 git도 이 환경을 물려받는다. 셸 스크립트 fixture라 windows에서는 건너뛴다.
+// gartograph가 띄우는 git은 GIT_* 변수를 물려받지 않으므로 HOME도 빈 디렉터리로 바꾼다(isolateHome). 셸 스크립트 fixture라 windows에서는 건너뛴다.
 func commitFixture(t *testing.T, dir string, prepare func(git func(args ...string) string)) func(args ...string) string {
 	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
@@ -613,6 +613,7 @@ func commitFixture(t *testing.T, dir string, prepare func(git func(args ...strin
 	}
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	isolateHome(t)
 	git := gitIn(t, dir)
 	git("init", "-q")
 	if prepare != nil {
@@ -621,6 +622,23 @@ func commitFixture(t *testing.T, dir string, prepare func(git func(args ...strin
 	git("add", "-A")
 	git("commit", "-qm", "init")
 	return git
+}
+
+// isolateHome은 사용자 홈을 빈 디렉터리로 바꾸되 Go 캐시 위치는 지킨다 — 캐시까지 옮기면 fixture마다 표준 라이브러리를
+// 다시 빌드한다.
+func isolateHome(t *testing.T) {
+	t.Helper()
+	keys := []string{"GOCACHE", "GOMODCACHE", "GOPATH", "GOENV"}
+	out, err := exec.Command("go", append([]string{"env"}, keys...)...).Output()
+	if err != nil {
+		t.Fatalf("go env: %v", err)
+	}
+	for i, value := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
+		t.Setenv(keys[i], value)
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 }
 
 // writeTestFile은 path에 내용을 쓴다(상위 디렉터리를 만든다). mode가 0이면 0o644다.
@@ -909,7 +927,7 @@ func TestGitCallsDoNotFetchMissingObjects(t *testing.T) {
 func TestGitProcessBlocksFetching(t *testing.T) {
 	t.Setenv("GIT_NO_LAZY_FETCH", "0")
 	t.Setenv("GIT_ALLOW_PROTOCOL", "file:ssh:ext")
-	env := gitProcess([]string{"status"}).Environ()
+	env := gitProcess([]string{"status"}).Env
 	for _, want := range []string{"GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL="} {
 		key, _, _ := strings.Cut(want, "=")
 		var got []string

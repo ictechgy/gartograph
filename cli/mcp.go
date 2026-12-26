@@ -6,10 +6,13 @@ package cli
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"slices"
 
 	"github.com/ictechgy/gartograph/analysis"
 	"github.com/ictechgy/gartograph/config"
@@ -123,35 +126,72 @@ func harvestRules(cfgPath, graphPath string) (*config.File, error) {
 }
 
 // serve는 EOF까지 한 줄씩 JSON-RPC를 처리한다.
-// 한 메시지가 최대 스캔 크기(64KiB)를 넘을 수 있어 버퍼를 키운다.
+// 상한(maxRPCLine)을 넘은 줄은 끝까지 읽어 버리고 -32600으로 답한 뒤 계속한다 — 잘못된 요청 하나로 수확한
+// 스냅샷과 세션을 잃지 않는다. 응답을 쓸 수 없으면(클라이언트가 stdout을 닫음) 끝낸다.
 func (s *mcpServer) serve(in io.Reader, out, errOut io.Writer) int {
-	sc := bufio.NewScanner(in)
-	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+	r := bufio.NewReaderSize(in, 64*1024)
 	w := bufio.NewWriter(out)
-	for sc.Scan() {
-		line := sc.Bytes()
-		if len(line) == 0 {
-			continue
+	for {
+		line, tooLong, readErr := readRPCLine(r)
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			textLine(errOut, "mcp: reading stdin: %v", readErr)
+			return 2
 		}
-		resp := s.handle(line)
-		if resp == nil {
-			continue
+		var resp *rpcResponse
+		switch {
+		case tooLong:
+			resp = &rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: -32600,
+				Message: fmt.Sprintf("invalid request: a message line may be at most %d bytes", maxRPCLine)}}
+		case len(line) > 0:
+			resp = s.handle(line)
 		}
-		data, err := json.Marshal(resp)
-		if err != nil {
-			textLine(errOut, "mcp: encoding response: %v", err)
-			continue
+		if resp != nil {
+			if err := writeRPC(w, resp, errOut); err != nil {
+				textLine(errOut, "mcp: writing stdout: %v", err)
+				return 2
+			}
 		}
-		w.Write(data)
-		w.WriteByte('\n')
-		w.Flush()
+		if readErr != nil {
+			return 0
+		}
 	}
-	if err := sc.Err(); err != nil {
-		textLine(errOut, "mcp: reading stdin: %v", err)
-		return 2
-	}
-	return 0
 }
+
+// maxRPCLine은 JSON-RPC 메시지 한 줄의 상한(바이트)이다.
+const maxRPCLine = 8 << 20
+
+// readRPCLine은 개행 앞까지 한 줄을 읽는다(끝의 \r도 뗀다). 상한을 넘은 줄은 간직하지 않고 끝까지 읽어 버린다.
+// 마지막 줄은 개행 없이 io.EOF와 함께 올 수 있다.
+func readRPCLine(r *bufio.Reader) (line []byte, tooLong bool, err error) {
+	for {
+		chunk, err := r.ReadSlice('\n')
+		if !tooLong && len(line)+len(bytes.TrimRight(chunk, "\r\n")) > maxRPCLine {
+			line, tooLong = nil, true
+		}
+		if !tooLong {
+			line = append(line, chunk...)
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return bytes.TrimSuffix(bytes.TrimSuffix(line, []byte("\n")), []byte("\r")), tooLong, err
+		}
+	}
+}
+
+// writeRPC는 응답 한 줄을 쓰고 비운다. 인코딩 실패는 그 응답만 잃는다 — 기록하고 계속한다.
+func writeRPC(w *bufio.Writer, resp *rpcResponse, errOut io.Writer) error {
+	data, err := json.Marshal(resp)
+	if err != nil {
+		textLine(errOut, "mcp: encoding response: %v", err)
+		return nil
+	}
+	if _, err := w.Write(append(data, '\n')); err != nil {
+		return err
+	}
+	return w.Flush()
+}
+
+// mcpProtocols는 이 서버가 지키는 MCP 규격 버전이다(최신 먼저). tools만 쓰는 stdio 서버라 버전 사이에 다른 점이 없다.
+var mcpProtocols = []string{"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"}
 
 // handle은 메시지 하나를 디스패치한다. 알림은 nil을 돌려 응답을 생략한다.
 func (s *mcpServer) handle(line []byte) *rpcResponse {
@@ -173,7 +213,9 @@ func (s *mcpServer) handle(line []byte) *rpcResponse {
 			Protocol string `json:"protocolVersion"`
 		}
 		_ = json.Unmarshal(req.Params, &p)
-		if p.Protocol != "" {
+		// 모르는 버전을 따라 부르면 지키지 못할 규약을 약속한다 — 규격대로 지원하는 최신 버전으로 답한다.
+		s.protocol = mcpProtocols[0]
+		if slices.Contains(mcpProtocols, p.Protocol) {
 			s.protocol = p.Protocol
 		}
 		return reply(map[string]any{

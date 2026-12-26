@@ -151,7 +151,7 @@ func patternRoots(all []*packages.Package, root string, opts Options) ([]*packag
 	if opts.Tags != "" {
 		cfg.BuildFlags = []string{"-tags=" + opts.Tags}
 	}
-	named, err := packages.Load(cfg, opts.Patterns...)
+	named, err := loadPackages(cfg, opts.Patterns)
 	if err != nil {
 		return nil, loaderError("resolving --pattern", err, "check the pattern and go.mod")
 	}

@@ -801,17 +801,12 @@ func opensPlaceholder(text string, i int) bool {
 	return next > ' ' && next != '%'
 }
 
-// sqlRelations는 SQL 텍스트에서 관계 이름을 읽는다.
+// readRelations는 SQL 어휘 목록 하나에서 관계 이름을 읽는다.
 // 한정 이름(`schema.table`)은 그대로 두고, 이름 자체에 점이 있는 인용
 // 식별자("a.b")는 한 세그먼트로 읽는다 — escape는 사실 기록 시에 한다.
 // 관계를 증명하지 못한 피연산자는 원인별로 센다: functions는 테이블 값 함수, placeholders는 관계 자리의
 // 자리표시자다. 계열 공통 규칙(R1 함수 인자 안의 FROM, R2 같은 문장의 CTE 이름, R3 IS [NOT] DISTINCT
 // FROM)과 GRANT·REVOKE 문장의 FROM·JOIN, 관계 자리의 절 키워드는 관계로 내지 않는다.
-func sqlRelations(text string) (relations []string, functions, placeholders int) {
-	return readRelations(lexSQL(text))
-}
-
-// readRelations는 어휘 목록 하나의 관계 이름을 읽는다(sqlRelations의 판독부).
 func readRelations(tokens []sqlToken) (relations []string, functions, placeholders int) {
 	r := &relationReader{
 		tokens:   tokens,

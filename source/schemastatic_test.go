@@ -12,6 +12,17 @@ import (
 	"github.com/ictechgy/gartograph/internal/testutil"
 )
 
+// lexSQL은 첫 해석의 어휘만 본다.
+func lexSQL(text string) []sqlToken {
+	tokens, _, _ := lexSQLReadings(text)
+	return tokens
+}
+
+// sqlRelations는 첫 해석의 관계 이름과 미해석 수를 본다.
+func sqlRelations(text string) (relations []string, functions, placeholders int) {
+	return readRelations(lexSQL(text))
+}
+
 // TestSQLUpdateContext는 문장이 아닌 UPDATE 뒤의 단어를 테이블로 읽지 않고, 같은 이름의 진짜 테이블은 읽는지 본다.
 func TestSQLUpdateContext(t *testing.T) {
 	cases := map[string][]string{

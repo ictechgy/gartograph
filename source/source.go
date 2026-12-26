@@ -7,6 +7,7 @@ package source
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -18,6 +19,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ictechgy/gartograph/graph"
 	"golang.org/x/tools/go/packages"
@@ -228,12 +230,41 @@ func load(opts Options) ([]*packages.Package, error) {
 		cfg.BuildFlags = []string{"-tags=" + opts.Tags}
 	}
 	cfg.Env = loaderEnv(opts)
-	pkgs, err := packages.Load(cfg, patterns...)
+	pkgs, err := loadPackages(cfg, patterns)
 	if err != nil {
 		return nil, loaderError("loading packages", err, "check go.mod and build tags")
 	}
 	return pkgs, nil
 }
+
+// loaderDeadline은 go/packages가 띄우는 go list의 기한이다. 모듈을 내려받는 첫 실행도 끝낼 만큼 길게 둔다 — 멈춘
+// 드라이브나 응답 없는 프록시에서 영원히 기다리지 않게 하는 방어다. 테스트가 줄인다.
+var loaderDeadline = 15 * time.Minute
+
+// loadPackages는 packages.Load에 기한을 건다. go list를 띄우는 모든 호출(load·patternRoots)이 이 함수를 지난다.
+func loadPackages(cfg *packages.Config, patterns []string) ([]*packages.Package, error) {
+	ctx, stop := context.WithTimeout(context.Background(), loaderDeadline)
+	defer stop()
+	cfg.Context = ctx
+	pkgs, err := packages.Load(cfg, patterns...)
+	if ctx.Err() != nil && err != nil {
+		return nil, fmt.Errorf("go list did not finish within %s and was stopped: %w", loaderDeadline, ctx.Err())
+	}
+	return pkgs, err
+}
+
+// goEnv는 `go env <이름>`의 값이다. dir과 환경은 부르는 쪽이 정한다.
+func goEnv(name, dir string, env []string) (string, error) {
+	out, err := Process{Args: []string{"go", "env", name}, Dir: dir, Env: env,
+		Deadline: goEnvDeadline, MaxStdout: maxGoEnvOutput}.Run()
+	return strings.TrimSpace(string(out)), err
+}
+
+// goEnvDeadline·maxGoEnvOutput은 `go env` 한 번의 기한과 출력 상한이다 — 값 하나만 찍는 명령이다.
+const (
+	goEnvDeadline  = time.Minute
+	maxGoEnvOutput = 1 << 20
+)
 
 // loaderEnv는 go/packages가 띄우는 go 명령의 환경이다. go list를 띄우는 두 호출(load·patternRoots)이 함께 써서
 // 같은 플랫폼·툴체인 규칙으로 돈다 — dead --algo rta의 SSA도 load가 적재한 패키지로 만든다(LoadSession).
