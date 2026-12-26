@@ -19,6 +19,9 @@ type callTarget struct {
 	// recv는 묶인 리시버 식이다. 패키지 함수·함수 리터럴이면 nil이다.
 	recv ast.Expr
 	args []ast.Expr
+	// tuple은 다중 결과 호출 하나를 인자 전부로 넘겨(`f(pair())`) 인자를 식으로 나눌 수 없다는 표시다. args에는 그 호출
+	// 하나만 있다(메서드 식이면 비어 있다).
+	tuple bool
 }
 
 // resolved는 대상을 찾았는지다.
@@ -41,7 +44,7 @@ const maxFuncAliases = 8
 // resolveCall은 호출의 대상과 논리 인자를 푼다.
 func (idx *valueIndex) resolveCall(info *types.Info, call *ast.CallExpr) callTarget {
 	if fn := calleeFunc(info, call); fn != nil {
-		target := callTarget{fn: fn, sig: fn.Signature(), args: call.Args}
+		target := callTarget{fn: fn, sig: fn.Signature(), args: call.Args, tuple: passesTuple(info, call)}
 		if sel, ok := calledExpr(call).(*ast.SelectorExpr); ok && fn.Signature().Recv() != nil {
 			target.recv = sel.X
 			if isMethodExpression(info, call) {
@@ -57,15 +60,28 @@ func (idx *valueIndex) resolveCall(info *types.Info, call *ast.CallExpr) callTar
 	if !target.resolved() {
 		return target
 	}
-	target.args = call.Args
+	target.args, target.tuple = call.Args, passesTuple(info, call)
 	if target.recv == nil && target.fn != nil && target.fn.Signature().Recv() != nil && idx.isMethodExprValue(info, call.Fun) {
 		return target.shifted()
 	}
 	return target
 }
 
-// shifted는 메서드 식 호출의 첫 인자를 리시버로 옮긴다. 인자가 없으면(다중 결과를 그대로 넘긴 호출) 모르는 대상이다.
+// passesTuple은 호출이 다중 결과 호출 하나를 인자 전부로 넘기는지 본다.
+func passesTuple(info *types.Info, call *ast.CallExpr) bool {
+	if len(call.Args) != 1 {
+		return false
+	}
+	_, ok := info.TypeOf(call.Args[0]).(*types.Tuple)
+	return ok
+}
+
+// shifted는 메서드 식 호출의 첫 인자를 리시버로 옮긴다. 인자를 나눌 수 없으면 리시버도 나머지도 모른다.
 func (t callTarget) shifted() callTarget {
+	if t.tuple {
+		t.args = nil
+		return t
+	}
 	if len(t.args) == 0 {
 		return callTarget{}
 	}
@@ -335,13 +351,62 @@ func usesOf(info *types.Info, body ast.Node, obj types.Object) map[*ast.Ident]bo
 	return out
 }
 
-// rewritesServed는 `x.ServeHTTP(w, r)`를 부르는 함수가 받은 요청의 URL·동사를 바꿀 수 있는지 본다. 요청을 파라미터로
-// 받지 않는 함수(직접 만든 요청을 넘기는 어댑터)는 경로를 옮기는 마운트가 아니라 거짓이다.
-func rewritesServed(info *types.Info, sig *types.Signature, body *ast.BlockStmt) bool {
-	if sig == nil || body == nil || !isHandlerSignature(sig) || sig.Params().Len() != 2 {
+// servesRequests는 요청을 받는 핸들러 서명인지 본다. 요청을 파라미터로 받지 않는 함수(직접 만든 요청을 넘기는 어댑터)는
+// 경로를 옮기는 마운트가 아니다.
+func servesRequests(sig *types.Signature) bool {
+	return sig != nil && isHandlerSignature(sig) && sig.Params().Len() == 2
+}
+
+// servesUnchanged는 핸들러 본문의 `x.ServeHTTP(w, r)` 호출이 받은 요청을 URL·동사를 바꾸지 않고 넘기는지 본다.
+func servesUnchanged(info *types.Info, sig *types.Signature, body *ast.BlockStmt, call *ast.CallExpr) bool {
+	if !servesRequests(sig) || body == nil || len(call.Args) != 2 {
 		return false
 	}
-	request := sig.Params().At(1)
+	requests := requestAliases(info, body, sig.Params().At(1))
+	return isRequestExpr(info, call.Args[1], requests) && !rewritesRequests(info, body, requests)
+}
+
+// requestAliases는 받은 요청과 같은 URL을 가리키는 변수들이다: 요청 파라미터와, 그것이나 그 사본(WithContext·Clone)을
+// 담은 변수. WithContext는 얕은 복사라 사본의 `URL.Path`를 고치면 원래 요청도 바뀐다.
+func requestAliases(info *types.Info, body *ast.BlockStmt, request *types.Var) map[types.Object]bool {
+	out := map[types.Object]bool{request: true}
+	add := func(lhs, rhs ast.Expr) bool {
+		id, ok := unparen(lhs).(*ast.Ident)
+		if !ok || !isRequestExpr(info, rhs, out) {
+			return false
+		}
+		obj := info.Defs[id]
+		if obj == nil {
+			obj = info.Uses[id]
+		}
+		if obj == nil || out[obj] {
+			return false
+		}
+		out[obj] = true
+		return true
+	}
+	for changed := true; changed; {
+		changed = false
+		ast.Inspect(body, func(n ast.Node) bool {
+			switch s := n.(type) {
+			case *ast.AssignStmt:
+				for i := 0; len(s.Lhs) == len(s.Rhs) && i < len(s.Lhs); i++ {
+					changed = add(s.Lhs[i], s.Rhs[i]) || changed
+				}
+			case *ast.ValueSpec:
+				for i := 0; len(s.Names) == len(s.Values) && i < len(s.Names); i++ {
+					changed = add(s.Names[i], s.Values[i]) || changed
+				}
+			}
+			return true
+		})
+	}
+	return out
+}
+
+// rewritesRequests는 본문이 요청들의 URL·동사를 바꿀 수 있는지 본다. chi가 요청 문맥에 두는 RoutePath를 고치는 것도
+// 라우터가 볼 경로를 바꾸는 일이다.
+func rewritesRequests(info *types.Info, body *ast.BlockStmt, requests map[types.Object]bool) bool {
 	harmless := true
 	var path []ast.Node
 	ast.Inspect(body, func(n ast.Node) bool {
@@ -350,67 +415,112 @@ func rewritesServed(info *types.Info, sig *types.Signature, body *ast.BlockStmt)
 			return true
 		}
 		path = append(path, n)
-		if id, ok := n.(*ast.Ident); ok && info.Uses[id] == request && !harmlessRequestUse(info, path) {
-			harmless = false
+		switch node := n.(type) {
+		case *ast.Ident:
+			if requests[info.Uses[node]] && !harmlessRequestUse(info, path, requests) {
+				harmless = false
+			}
+		case *ast.AssignStmt:
+			for _, lhs := range node.Lhs {
+				if sel, ok := unparen(lhs).(*ast.SelectorExpr); ok && sel.Sel.Name == "RoutePath" {
+					harmless = false
+				}
+			}
 		}
 		return true
 	})
 	return !harmless
 }
 
-// servesOriginalRequest는 핸들러 리터럴이 next.ServeHTTP를 자기 요청 파라미터로만 부르고 그 요청의 URL·동사를
-// 바꿀 수 있는 일을 하지 않는지 본다. next를 부른 자리를 allowed에 더한다.
+// servesOriginalRequest는 핸들러 리터럴이 next.ServeHTTP를 받은 요청으로만 부르고 그 요청의 URL·동사를 바꿀 수 있는
+// 일을 하지 않는지 본다. next를 부른 자리를 allowed에 더한다.
 func servesOriginalRequest(info *types.Info, lit *ast.FuncLit, next *types.Var, allowed map[*ast.Ident]bool) bool {
 	sig, _ := info.TypeOf(lit).(*types.Signature)
-	if sig == nil || !isHandlerSignature(sig) || sig.Params().Len() != 2 {
+	if !servesRequests(sig) {
 		return false
 	}
-	request := sig.Params().At(1)
+	requests := requestAliases(info, lit.Body, sig.Params().At(1))
 	ast.Inspect(lit.Body, func(n ast.Node) bool {
 		if call, isCall := n.(*ast.CallExpr); isCall {
 			if sel, isSel := unparen(call.Fun).(*ast.SelectorExpr); isSel && sel.Sel.Name == "ServeHTTP" && len(call.Args) == 2 {
-				if id, isIdent := unparen(sel.X).(*ast.Ident); isIdent && info.Uses[id] == next && isRequestExpr(info, call.Args[1], request) {
+				if id, isIdent := unparen(sel.X).(*ast.Ident); isIdent && info.Uses[id] == next && isRequestExpr(info, call.Args[1], requests) {
 					allowed[id] = true
 				}
 			}
 		}
 		return true
 	})
-	return !rewritesServed(info, sig, lit.Body)
+	return !rewritesRequests(info, lit.Body, requests)
 }
 
-// isRequestExpr는 식이 요청 파라미터 자신이거나 URL을 그대로 둔 사본(WithContext·Clone)인지 본다.
-func isRequestExpr(info *types.Info, expr ast.Expr, request *types.Var) bool {
-	expr = unparen(expr)
-	if call, ok := expr.(*ast.CallExpr); ok {
-		sel, isSel := unparen(call.Fun).(*ast.SelectorExpr)
-		if !isSel || (sel.Sel.Name != "WithContext" && sel.Sel.Name != "Clone") {
-			return false
+// isRequestCopy는 셀렉터가 URL을 그대로 둔 요청 사본을 만드는 메서드(WithContext·Clone)인지 본다.
+func isRequestCopy(sel *ast.SelectorExpr) bool {
+	return sel.Sel.Name == "WithContext" || sel.Sel.Name == "Clone"
+}
+
+// isRequestExpr는 식이 요청 변수 자신이거나 URL을 그대로 둔 사본(WithContext·Clone)인지 본다.
+func isRequestExpr(info *types.Info, expr ast.Expr, requests map[types.Object]bool) bool {
+	for {
+		switch e := unparen(expr).(type) {
+		case *ast.Ident:
+			return requests[info.Uses[e]]
+		case *ast.CallExpr:
+			if sel, ok := unparen(e.Fun).(*ast.SelectorExpr); ok && isRequestCopy(sel) {
+				expr = sel.X
+				continue
+			}
 		}
-		expr = unparen(sel.X)
+		return false
 	}
-	id, ok := expr.(*ast.Ident)
-	return ok && info.Uses[id] == request
 }
 
 // harmlessRequestUse는 요청 식별자(조상 스택의 끝)의 쓰임이 URL·동사를 바꿀 수 없는지 본다: 필드·메서드 읽기,
-// ServeHTTP에 그대로 넘기기, `r = r.WithContext(…)`. 요청이나 `r.URL`을 다른 곳에 넘기면 바꿀 수 있다고 본다.
-func harmlessRequestUse(info *types.Info, path []ast.Node) bool {
-	id := path[len(path)-1].(*ast.Ident)
-	if len(path) < 2 {
+// ServeHTTP에 넘기기, 요청 변수끼리의 대입. 요청·사본이나 `r.URL`을 다른 곳에 넘기면 바꿀 수 있다고 본다.
+func harmlessRequestUse(info *types.Info, path []ast.Node, requests map[types.Object]bool) bool {
+	at := len(path) - 1
+	for at >= 2 {
+		sel, ok := path[at-1].(*ast.SelectorExpr)
+		if !ok {
+			break
+		}
+		if !isRequestCopy(sel) {
+			return harmlessRequestField(sel, path[:at-1])
+		}
+		if call, isCall := path[at-2].(*ast.CallExpr); !isCall || call.Fun != ast.Expr(sel) {
+			return false
+		}
+		at -= 2 // 사본이 놓인 자리를 본다
+	}
+	if at < 1 {
 		return false
 	}
-	switch parent := path[len(path)-2].(type) {
+	switch parent := path[at-1].(type) {
 	case *ast.CallExpr:
 		sel, ok := unparen(parent.Fun).(*ast.SelectorExpr)
-		return ok && sel.Sel.Name == "ServeHTTP" && len(parent.Args) == 2 && parent.Args[1] == ast.Expr(id)
+		return ok && sel.Sel.Name == "ServeHTTP" && len(parent.Args) == 2 && parent.Args[1] == path[at]
 	case *ast.AssignStmt:
-		return len(parent.Lhs) == 1 && len(parent.Rhs) == 1 && parent.Lhs[0] == ast.Expr(id) &&
-			isRequestExpr(info, parent.Rhs[0], info.Uses[id].(*types.Var))
-	case *ast.SelectorExpr:
-		return harmlessRequestField(parent, path[:len(path)-2])
+		for i := 0; len(parent.Lhs) == len(parent.Rhs) && i < len(parent.Lhs); i++ {
+			if parent.Lhs[i] == path[at] {
+				return isRequestExpr(info, parent.Rhs[i], requests)
+			}
+			if parent.Rhs[i] == path[at] {
+				return holdsRequest(info, parent.Lhs[i], requests)
+			}
+		}
+	case *ast.ValueSpec:
+		for i, value := range parent.Values {
+			if value == path[at] && len(parent.Names) == len(parent.Values) {
+				return holdsRequest(info, parent.Names[i], requests)
+			}
+		}
 	}
 	return false
+}
+
+// holdsRequest는 대입 대상이 추적하는 요청 변수(나 버리는 `_`)인지 본다.
+func holdsRequest(info *types.Info, lhs ast.Expr, requests map[types.Object]bool) bool {
+	id, ok := unparen(lhs).(*ast.Ident)
+	return ok && (id.Name == "_" || requests[info.Defs[id]] || requests[info.Uses[id]])
 }
 
 // harmlessRequestField는 `r.X` 선택이 요청의 라우팅을 바꾸지 않는 읽기인지 본다. ancestors는 선택식의 조상이다.

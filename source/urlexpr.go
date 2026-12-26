@@ -515,7 +515,7 @@ func (e *urlEval) expandCall(t evalTask, call *ast.CallExpr) {
 		return
 	}
 	target := e.idx.resolveCall(info, call)
-	if target.fn == nil || call.Ellipsis.IsValid() {
+	if target.fn == nil || target.tuple || call.Ellipsis.IsValid() {
 		e.leaf(t.node, valuePart())
 		return
 	}

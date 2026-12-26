@@ -19,6 +19,7 @@ import (
 	"go/token"
 	"go/types"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -211,8 +212,6 @@ type pendingCall struct {
 // 만든 모든 요청이 물려받는다.
 type restyConfig struct {
 	bases []restyBase
-	// baseAlways는 분기 밖에서 하는 base 설정이 있다는 표시다 — 없으면 base가 비어 있는 실행도 있다.
-	baseAlways bool
 	// keys는 SetPathParam(s)로 설정한 키, rawKeys는 SetRawPathParam(s)의 키다.
 	keys, rawKeys map[string]bool
 	// unknownKeys·unknownRawKeys는 키를 상수로 읽지 못한 설정이 있다는 표시다.
@@ -223,6 +222,8 @@ type restyConfig struct {
 type restyBase struct {
 	parts   []urlPart
 	trimmed bool
+	// passed는 이 클라이언트에 언제나 설정함이 증명됐을 때 거친 지점들이다. 비면 설정하지 않는 실행도 있다.
+	passed []flowPos
 }
 
 // newClientScan은 빈 수확 상태를 만든다.
@@ -299,7 +300,7 @@ func (s *clientScan) collectResty() {
 			continue
 		}
 		for _, n := range s.flow.eval(c.pkg.TypesInfo, c.pkg, c.recv).known() {
-			s.restyConfigOf(n).apply(s.idx, c)
+			s.restyConfigOf(n).apply(s.flow, c, n)
 		}
 	}
 	s.flow.linkNodes()
@@ -315,13 +316,13 @@ func (s *clientScan) restyConfigOf(n *routerNode) *restyConfig {
 	return cfg
 }
 
-// apply는 설정 호출 하나를 더한다.
-func (cfg *restyConfig) apply(idx *valueIndex, c restyCall) {
+// apply는 노드 n에 닿는 설정 호출 하나를 더한다.
+func (cfg *restyConfig) apply(f *routeFlow, c restyCall, n *routerNode) {
 	info := c.pkg.TypesInfo
 	switch c.kind {
 	case setBaseURL:
-		cfg.baseAlways = cfg.baseAlways || !c.conditional
-		cfg.bases = append(cfg.bases, restyBase{parts: idx.evalURLParts(c.pkg, c.args[0]), trimmed: c.trimmed})
+		cfg.bases = append(cfg.bases, restyBase{parts: f.idx.evalURLParts(c.pkg, c.args[0]), trimmed: c.trimmed,
+			passed: f.alwaysSets(c, n)})
 	case setPathParam, setRawPathParam:
 		key, ok := constantString(info, c.args[0])
 		raw := c.kind == setRawPathParam
@@ -423,7 +424,7 @@ func (s *clientScan) scanCall(p *packages.Package, owner string, call *ast.CallE
 	}
 	key := funcKey(target.fn)
 	if spec, ok := clientAPI[key]; ok {
-		s.libraryCall(p, owner, call, spec, target.args, target.recv)
+		s.libraryCall(p, owner, call, spec, target)
 		return
 	}
 	if what, ok := unmodelledRequests[key]; ok {
@@ -477,7 +478,7 @@ func rewritesRequest(info *types.Info, lhs ast.Expr) bool {
 	if s == nil || s.Kind() != types.FieldVal {
 		return false
 	}
-	switch typeKey(s.Recv()) {
+	switch typeKey(selectionFieldOwner(s)) {
 	case "net/http.Request", restyPath + ".Request":
 		return sel.Sel.Name == "URL" || sel.Sel.Name == "Method"
 	case "net/url.URL":
@@ -486,9 +487,15 @@ func rewritesRequest(info *types.Info, lhs ast.Expr) bool {
 	return false
 }
 
-// libraryCall은 net/http·resty 요청 하나의 사실을 만든다. args·recv는 메서드 식을 보정한 인자와 리시버다.
-func (s *clientScan) libraryCall(p *packages.Package, owner string, call *ast.CallExpr, spec callSpec,
-	args []ast.Expr, recv ast.Expr) {
+// libraryCall은 net/http·resty 요청 하나의 사실을 만든다. 다중 결과를 그대로 넘긴 호출은 URL도 동사(인자로 받으면)도
+// 모르는 요청으로 남긴다.
+func (s *clientScan) libraryCall(p *packages.Package, owner string, call *ast.CallExpr, spec callSpec, target callTarget) {
+	args, recv := target.args, target.recv
+	if target.tuple {
+		res := composeURL([]urlPart{valuePart()}, anchorRule{pathOnly: "base"})
+		s.add(pendingCall{fact: callFact(spec.method, res, locateIn(s.root, p.Fset, call.Pos())), owner: owner, res: res})
+		return
+	}
 	if spec.urlArg >= len(args) || spec.methodArg >= len(args) {
 		return
 	}
@@ -500,7 +507,7 @@ func (s *clientScan) libraryCall(p *packages.Package, owner string, call *ast.Ca
 		s.add(pendingCall{fact: callFact(method, res, loc), owner: owner, res: res, methodParam: methodParam})
 		return
 	}
-	for _, res := range s.restyResults(p, recv, path) {
+	for _, res := range s.restyResults(p, call, recv, path) {
 		s.add(pendingCall{fact: callFact(method, res, loc), owner: owner, res: res, methodParam: methodParam})
 	}
 }
@@ -529,7 +536,7 @@ func (s *clientScan) callMethod(p *packages.Package, args []ast.Expr, spec callS
 // 요청의 규칙으로 풀린다. 클라이언트를 추적하지 못했거나 base 설정이 없을 수 있으면 base를 모르는 값이다. 추적하지 못한
 // 클라이언트의 path param은 모르므로 `{name}`을 값으로 본다(원문으로 두면 치환된 요청이 거짓 route-call-without-decl
 // error가 된다 — 값이면 최악이 거짓 match다).
-func (s *clientScan) restyResults(p *packages.Package, recv ast.Expr, path []urlPart) []composedURL {
+func (s *clientScan) restyResults(p *packages.Package, call *ast.CallExpr, recv ast.Expr, path []urlPart) []composedURL {
 	var set nodeSet
 	if recv != nil {
 		set = s.flow.eval(p.TypesInfo, p, recv)
@@ -539,7 +546,7 @@ func (s *clientScan) restyResults(p *packages.Package, recv ast.Expr, path []url
 	for _, cfg := range s.restyConfigs(s.flow.parentIDs(set)) {
 		resolved := restyPlaceholders(path, cfg)
 		bases := cfg.bases
-		if !cfg.baseAlways {
+		if !s.hasBase(cfg, flowPos{s.flow.restyAt[call.Lparen], call.Lparen}) {
 			bases = append(append([]restyBase(nil), bases...), restyBase{parts: []urlPart{valuePart()}})
 		}
 		for _, b := range bases {
@@ -548,6 +555,11 @@ func (s *clientScan) restyResults(p *packages.Package, recv ast.Expr, path []url
 		}
 	}
 	return out
+}
+
+// hasBase는 요청을 보낼 때 base URL이 언제나 설정돼 있음이 증명되는지 본다.
+func (s *clientScan) hasBase(cfg *restyConfig, at flowPos) bool {
+	return slices.ContainsFunc(cfg.bases, func(b restyBase) bool { return len(b.passed) > 0 && s.flow.runsAfter(at, b.passed) })
 }
 
 // restyConfigs는 요청 노드마다 클라이언트까지의 사슬 설정을 합친 목록이다.
@@ -584,7 +596,6 @@ func (cfg *restyConfig) inherit(from *restyConfig) {
 		return
 	}
 	cfg.bases = append(cfg.bases, from.bases...)
-	cfg.baseAlways = cfg.baseAlways || from.baseAlways
 	cfg.unknownKeys = cfg.unknownKeys || from.unknownKeys
 	cfg.unknownRawKeys = cfg.unknownRawKeys || from.unknownRawKeys
 	for k := range from.keys {

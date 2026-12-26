@@ -21,6 +21,7 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"slices"
 	"sort"
 	"strings"
 
@@ -188,7 +189,24 @@ type routeFlow struct {
 	slashMiddleware map[routeFramework]bool
 	// restyCalls는 resty 클라이언트 설정(base URL·path param) 호출과 필드 대입이다(route-call 전용).
 	restyCalls []restyCall
-	ids        symbolIDs
+	// bodies는 모듈 함수와 함수 리터럴의 본문, sites는 그 함수를 부르는 자리다.
+	bodies map[any]funcBody
+	sites  map[any][]callSite
+	// usedAsValue는 부르지 않고 값으로 쓴 함수다 — 보이지 않는 호출이 더 있을 수 있다.
+	usedAsValue map[any]bool
+	// restyAt은 resty 생성·요청 호출(여는 괄호)을 담은 함수다.
+	restyAt map[token.Pos]any
+	// fresh는 부를 때마다 새 요청을 만드는지 확인한 함수다.
+	fresh map[any]bool
+	// returned는 라우터를 담은 struct를 돌려주는 자리다. 부르는 자리가 모듈에 없으면 누가 마운트하는지 모른다.
+	returned []returnedRouters
+	ids      symbolIDs
+}
+
+// returnedRouters는 함수 key가 돌려주는 struct의 라우터 필드 칸들이다.
+type returnedRouters struct {
+	key   any
+	cells []*flowCell
 }
 
 // restyCall은 resty 설정 하나다. 고정점 뒤에 recv를 평가해 어느 클라이언트의 설정인지 푼다.
@@ -197,7 +215,8 @@ type restyCall struct {
 	recv ast.Expr
 	args []ast.Expr
 	pkg  *packages.Package
-	// conditional은 분기 안에서만 하는 설정이라 하지 않는 실행도 있다는 표시다.
+	// at은 설정하는 자리, conditional은 분기 안에서만 하는 설정이라 하지 않는 실행도 있다는 표시다.
+	at          flowPos
 	conditional bool
 	// trimmed는 base URL 끝 `/`를 떼는 설정인지다(SetBaseURL 참, BaseURL 필드 직접 대입 거짓).
 	trimmed bool
@@ -218,6 +237,8 @@ func newRouteFlow(ids symbolIDs, idx *valueIndex) *routeFlow {
 		module: map[*types.Package]bool{}, nodeAt: map[token.Pos]*routerNode{},
 		ginRedirect: map[*routerNode][]ginAssign{}, slashMiddleware: map[routeFramework]bool{},
 		valueUses: map[token.Pos]bool{}, reading: -1, ids: ids,
+		bodies: map[any]funcBody{}, sites: map[any][]callSite{}, usedAsValue: map[any]bool{},
+		restyAt: map[token.Pos]any{}, fresh: map[any]bool{},
 	}
 	f.unknownValue = f.addNode(&routerNode{kind: nodeUnknownValue})
 	f.unknownCaller = f.addNode(&routerNode{kind: nodeUnknownCaller})
@@ -372,11 +393,12 @@ func (f *routeFlow) indexDecls(p *packages.Package) {
 				continue
 			}
 			f.decls[fn] = fd
+			f.bodies[fn] = funcBody{body: fd.Body, pkg: p}
 			if fd.Recv != nil {
 				f.methods[fn.Name()] = append(f.methods[fn.Name()], fn)
 			}
 			if fd.Recv != nil && fn.Name() == "ServeHTTP" {
-				f.handlers[fn] = servedFields(p.TypesInfo, fd.Body)
+				f.handlers[fn] = servedFields(p.TypesInfo, fn.Signature(), fd.Body)
 			}
 			if at := passedHandler(p.TypesInfo, fn.Signature(), fd.Body); at >= 0 {
 				f.passes[fn] = at
@@ -384,6 +406,7 @@ func (f *routeFlow) indexDecls(p *packages.Package) {
 		}
 		ast.Inspect(file, func(n ast.Node) bool {
 			if lit, ok := n.(*ast.FuncLit); ok {
+				f.bodies[lit] = funcBody{body: lit.Body, pkg: p}
 				sig, _ := p.TypesInfo.TypeOf(lit).(*types.Signature)
 				if at := passedHandler(p.TypesInfo, sig, lit.Body); at >= 0 {
 					f.passes[lit] = at
@@ -394,12 +417,17 @@ func (f *routeFlow) indexDecls(p *packages.Package) {
 	}
 }
 
-// servedFields는 ServeHTTP 본문이 요청을 넘기는 라우터 필드다(`s.mux.ServeHTTP(w, r)`).
-func servedFields(info *types.Info, body *ast.BlockStmt) []*types.Var {
+// servedFields는 ServeHTTP 본문이 받은 요청을 경로를 바꾸지 않고 넘기는 라우터 필드다(`s.mux.ServeHTTP(w, r)`). 경로
+// 보존이 증명되지 않은 필드는 뺀다 — 그 라우터는 serveCall이 빠져나간 것으로 적는다.
+func servedFields(info *types.Info, sig *types.Signature, body *ast.BlockStmt) []*types.Var {
 	var out []*types.Var
 	ast.Inspect(body, func(n ast.Node) bool {
-		sel, ok := n.(*ast.SelectorExpr)
-		if !ok || sel.Sel.Name != "ServeHTTP" {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := unparen(call.Fun).(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "ServeHTTP" || !servesUnchanged(info, sig, body, call) {
 			return true
 		}
 		if inner, ok := unparen(sel.X).(*ast.SelectorExpr); ok && isRouterType(info.TypeOf(inner)) {
@@ -544,6 +572,7 @@ func (w *flowWalker) visit(n ast.Node) bool {
 		w.unknownInto(node.Value)
 	case *ast.SendStmt:
 		w.escape(node.Value)
+		w.escapeContents(node.Value)
 	case *ast.ReturnStmt:
 		w.ret(node)
 	case *ast.CompositeLit:
@@ -590,11 +619,64 @@ func (w *flowWalker) unknownInto(lhs ast.Expr) {
 	}
 }
 
-// escape는 라우터 타입 식이 모델링하지 않은 자리로 나가는 곳을 적는다.
+// escape는 라우터 타입 식이나 라우터에 요청을 넘기는 모듈 핸들러가 모델링하지 않은 자리로 나가는 곳을 적는다.
 func (w *flowWalker) escape(expr ast.Expr) {
-	if expr != nil && isRouterType(w.info().TypeOf(expr)) {
+	if expr == nil {
+		return
+	}
+	t := w.info().TypeOf(expr)
+	if isRouterType(t) || len(w.f.handlers[originOf(serveHTTPFunc(t))]) > 0 {
 		w.f.escapes = append(w.f.escapes, flowSite{expr: expr, pkg: w.p})
 	}
+}
+
+// escapeContents는 풀지 못한 함수나 채널이 받은 값 안의 라우터 필드를 빠져나간 것으로 적는다 — 받는 쪽이 어느 접두사에
+// 마운트할지 모른다.
+func (w *flowWalker) escapeContents(expr ast.Expr) {
+	for _, cell := range w.f.routerFields(w.info().TypeOf(expr)) {
+		w.f.escapes = append(w.f.escapes, flowSite{cell: cell})
+	}
+}
+
+// routerFields는 타입 안에서 공개 필드를 따라 닿는 라우터 필드의 칸들이다. 비공개 필드는 모듈 안에서만 읽고, 그 읽기는
+// 필드 칸으로 이미 이어진다.
+func (f *routeFlow) routerFields(root types.Type) []*flowCell {
+	var out []*flowCell
+	seen := map[types.Type]bool{}
+	queue := []types.Type{root}
+	for len(queue) > 0 {
+		t := queue[0]
+		queue = queue[1:]
+		if t == nil || seen[t] || isRouterType(t) {
+			continue
+		}
+		seen[t] = true
+		switch u := t.Underlying().(type) {
+		case *types.Pointer:
+			queue = append(queue, u.Elem())
+		case *types.Slice:
+			queue = append(queue, u.Elem())
+		case *types.Array:
+			queue = append(queue, u.Elem())
+		case *types.Chan:
+			queue = append(queue, u.Elem())
+		case *types.Map:
+			queue = append(queue, u.Key(), u.Elem())
+		case *types.Struct:
+			for i := range u.NumFields() {
+				field := u.Field(i)
+				if !field.Exported() || !f.module[field.Pkg()] {
+					continue
+				}
+				if isRouterType(field.Type()) {
+					out = append(out, f.cell(field))
+				} else {
+					queue = append(queue, field.Type())
+				}
+			}
+		}
+	}
+	return out
 }
 
 // serve는 라우터가 서버의 최상위 핸들러가 되는 곳을 적는다 — 접두사가 더 붙지 않는다.
@@ -618,6 +700,7 @@ func (w *flowWalker) funcUse(expr ast.Expr) {
 			return
 		}
 	}
+	w.f.usedAsValue[target.key()] = true
 	params, results := target.sig.Params(), target.sig.Results()
 	for i := 0; i < params.Len(); i++ {
 		if isRouterType(params.At(i).Type()) {
@@ -696,8 +779,11 @@ func (w *flowWalker) ret(s *ast.ReturnStmt) {
 		for i, expr := range s.Results {
 			if isRouterType(results.At(i).Type()) {
 				w.exprInto(w.f.result(fn.key, fn.sig, i), expr)
-			} else {
-				w.escape(expr)
+				continue
+			}
+			w.escape(expr)
+			if cells := w.f.routerFields(w.info().TypeOf(expr)); len(cells) > 0 {
+				w.f.returned = append(w.f.returned, returnedRouters{key: fn.key, cells: cells})
 			}
 		}
 	case len(s.Results) == 0:
@@ -865,18 +951,20 @@ func (w *flowWalker) call(call *ast.CallExpr) {
 		return
 	}
 	target := w.f.idx.resolveCall(info, call)
+	w.noteCall(call, target)
 	key := funcKey(target.fn)
 	if spec, ok := routeAPI[key]; ok {
 		w.registration(call, target, spec)
 		return
 	}
 	if sel, ok := unparen(call.Fun).(*ast.SelectorExpr); ok && sel.Sel.Name == "ServeHTTP" {
-		w.serveCall(sel.X)
+		w.serveCall(call, sel.X)
 		return
 	}
 	if kind, ok := restySetters[key]; ok && len(target.args) > 0 {
 		w.f.restyCalls = append(w.f.restyCalls, restyCall{kind: kind, recv: target.recv, args: target.args,
-			pkg: w.p, trimmed: kind == setBaseURL, conditional: kind == setBaseURL && w.inBranch(w.setsBaseURL)})
+			pkg: w.p, trimmed: kind == setBaseURL, at: flowPos{w.enclosing(), call.Lparen},
+			conditional: kind == setBaseURL && (target.recv == nil || w.inBranch(w.setsBaseOf(target.recv)))})
 	}
 	if at, ok := handlerServers[key]; ok && at < len(target.args) {
 		w.serve(target.args[at])
@@ -890,21 +978,35 @@ func (w *flowWalker) call(call *ast.CallExpr) {
 		w.bindArguments(call, t)
 	}
 	if !known {
+		opens := w.unresolvedCallee(call, target)
 		for _, arg := range call.Args {
 			w.escape(arg)
+			if opens {
+				w.escapeContents(arg)
+			}
 		}
 	}
 }
 
-// serveCall은 라우터에 요청을 직접 넘기는 자리(`next.ServeHTTP(w, r)`)를 본다. 요청을 고칠 수 있는 핸들러 안이면 라우터가
-// 보는 경로가 요청 경로와 다를 수 있다. 증명하지 못한 미들웨어의 파라미터는 감싼 핸들러가 어디에 놓이는지 잇지 못한다.
-func (w *flowWalker) serveCall(router ast.Expr) {
+// unresolvedCallee는 모듈의 타입을 아는 함수가 불릴 수 있는데 어느 것인지 모르는 호출인지 본다: 함수 값과 모듈
+// 인터페이스의 메서드다. 모듈 밖 함수는 모듈 struct의 필드를 이름으로 읽지 못하고, 내장 함수는 값을 모듈 안에 둔다.
+func (w *flowWalker) unresolvedCallee(call *ast.CallExpr, target callTarget) bool {
+	if target.fn == nil {
+		return !w.info().Types[call.Fun].IsBuiltin()
+	}
+	return w.f.module[target.fn.Pkg()]
+}
+
+// serveCall은 라우터에 요청을 직접 넘기는 자리(`next.ServeHTTP(w, r)`)를 본다. 받은 요청을 그대로 넘긴다고 증명되지 않은
+// 핸들러 안이면 라우터가 보는 경로가 요청 경로와 다를 수 있다. 증명하지 못한 미들웨어의 파라미터는 감싼 핸들러가 어디에
+// 놓이는지 잇지 못한다.
+func (w *flowWalker) serveCall(call *ast.CallExpr, router ast.Expr) {
 	id, isIdent := unparen(router).(*ast.Ident)
 	for _, fn := range w.fn {
 		if _, passes := w.f.passes[fn.key]; passes || fn.sig == nil {
 			continue
 		}
-		if rewritesServed(w.info(), fn.sig, fn.body) {
+		if servesRequests(fn.sig) && !w.servesField(fn, router) {
 			w.escape(router)
 			return
 		}
@@ -915,6 +1017,17 @@ func (w *flowWalker) serveCall(router ast.Expr) {
 			}
 		}
 	}
+}
+
+// servesField는 라우터가 모듈 핸들러의 ServeHTTP가 요청을 그대로 넘기는 필드(servedFields)인지 본다. 그 핸들러가 놓인
+// 자리는 eval이 필드의 라우터로 잇는다. 그 밖의 핸들러 함수가 부르는 라우터는 어디에 마운트되는지 잇지 못한다.
+func (w *flowWalker) servesField(fn flowFunc, router ast.Expr) bool {
+	method, ok := fn.key.(*types.Func)
+	if !ok {
+		return false
+	}
+	field, ok := w.targetObject(router).(*types.Var)
+	return ok && slices.Contains(w.f.handlers[method], field)
 }
 
 // passedArg는 핸들러를 경로 변경 없이 그대로 넘기는 호출(증명한 모듈 미들웨어, 알려진 라이브러리 래퍼)의 안쪽
@@ -966,18 +1079,27 @@ func (f *routeFlow) callees(info *types.Info, call *ast.CallExpr) ([]callTarget,
 }
 
 // inBranch는 지금 자리가 감싸는 함수 안의 분기(if·switch·select·반복)에 있어 실행되지 않을 수 있는지 본다. if의 모든
-// 가지가 covers를 만족하면 어느 가지로 가든 실행되므로 분기로 보지 않는다.
-func (w *flowWalker) inBranch(covers func(ast.Node) bool) bool {
+// 가지가 covers를 만족하면 어느 가지로 가든 실행되므로 분기로 보지 않는다(covers가 nil이면 그런 가지는 없다).
+func (w *flowWalker) inBranch(covers func(*ast.BlockStmt) bool) bool {
 	for i := len(w.path) - 2; i >= 0; i-- {
 		switch node := w.path[i].(type) {
 		case *ast.FuncLit:
 			return false
+		case *ast.DeferStmt, *ast.GoStmt:
+			return true
+		case *ast.BinaryExpr:
+			if (node.Op == token.LAND || node.Op == token.LOR) && w.path[i+1] == ast.Node(node.Y) {
+				return true
+			}
 		case *ast.IfStmt:
+			if child := w.path[i+1]; child == ast.Node(node.Cond) || child == ast.Node(node.Init) {
+				continue
+			}
 			// else if는 바깥 if가 전체 사슬을 판정한다.
 			if outer, ok := w.path[max(0, i-1)].(*ast.IfStmt); ok && outer.Else == ast.Stmt(node) {
 				continue
 			}
-			if !everyBranch(node, covers) {
+			if covers == nil || !everyBranch(node, covers) {
 				return true
 			}
 		case *ast.ForStmt, *ast.RangeStmt, *ast.CaseClause, *ast.CommClause:
@@ -988,7 +1110,7 @@ func (w *flowWalker) inBranch(covers func(ast.Node) bool) bool {
 }
 
 // everyBranch는 if 사슬이 else로 닫혀 있고 모든 가지가 covers를 만족하는지 본다.
-func everyBranch(stmt *ast.IfStmt, covers func(ast.Node) bool) bool {
+func everyBranch(stmt *ast.IfStmt, covers func(*ast.BlockStmt) bool) bool {
 	for {
 		if !covers(stmt.Body) {
 			return false
@@ -1002,23 +1124,6 @@ func everyBranch(stmt *ast.IfStmt, covers func(ast.Node) bool) bool {
 			return false
 		}
 	}
-}
-
-// setsBaseURL은 문장 안에 resty base URL 설정이 있는지 본다.
-func (w *flowWalker) setsBaseURL(node ast.Node) bool {
-	found := false
-	ast.Inspect(node, func(n ast.Node) bool {
-		switch e := n.(type) {
-		case *ast.CallExpr:
-			found = found || restySetters[funcKey(w.f.idx.resolveCall(w.info(), e).fn)] == setBaseURL
-		case *ast.AssignStmt:
-			for _, lhs := range e.Lhs {
-				found = found || w.isRestyBaseField(lhs)
-			}
-		}
-		return !found
-	})
-	return found
 }
 
 // registration은 라우터 호출을 기록하고, chi Route·Group 콜백의 첫 파라미터에 하위 노드를 흘린다.
@@ -1096,7 +1201,7 @@ func (w *flowWalker) observeRestyBase(lhs, rhs ast.Expr) {
 	}
 	recv := unparen(lhs).(*ast.SelectorExpr).X
 	w.f.restyCalls = append(w.f.restyCalls, restyCall{kind: setBaseURL, recv: recv, args: []ast.Expr{rhs}, pkg: w.p,
-		conditional: w.inBranch(w.setsBaseURL)})
+		at: flowPos{w.enclosing(), lhs.Pos()}, conditional: w.inBranch(w.setsBaseOf(recv))})
 }
 
 // isRestyBaseField는 식이 resty Client의 base URL 필드인지 본다.
@@ -1277,7 +1382,10 @@ func (f *routeFlow) evalCall(info *types.Info, p *packages.Package, call *ast.Ca
 		return nil
 	}
 	if typeKey(info.TypeOf(call)) == restyPath+".Request" {
-		// 요청을 만들어 주는 도우미도 부를 때마다 새 요청이다 — 호출 자리마다 노드를 두고 도우미의 설정을 물려받는다.
+		if !f.makesRequests(callees, known) {
+			return f.resultUnion(callees, known) // 담아 둔 요청을 돌려줄 수 있다 — 부른 자리마다의 설정이 한 요청에 쌓인다
+		}
+		// 부를 때마다 요청을 만들어 주는 도우미다 — 호출 자리마다 노드를 두고 도우미의 설정을 물려받는다.
 		return nodeSet{f.node(call.Lparen, fwResty, nodeDerived, deriveRestyHelper, p, call): true}
 	}
 	return f.resultUnion(callees, known)
@@ -1317,6 +1425,13 @@ func (f *routeFlow) resolveParents() {
 		f.receivers(r)
 		if handler := childHandlerArg(r); handler != nil {
 			f.eval(r.pkg.TypesInfo, r.pkg, handler)
+		}
+	}
+	for _, r := range f.returned {
+		if len(f.sites[r.key]) == 0 {
+			for _, cell := range r.cells {
+				f.escapes = append(f.escapes, flowSite{cell: cell})
+			}
 		}
 	}
 	for _, n := range f.siteNodes(f.serves) {

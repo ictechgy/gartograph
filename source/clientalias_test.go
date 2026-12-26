@@ -303,3 +303,109 @@ func FW(w W) { http.Get(w.Base + "/w") }
 		"GET /z base baseRef=example.com/fixture/c.(Z).Base usr=c.FZ",
 		"GET /w base baseRef=example.com/fixture/c.(A).Base usr=c.FW"})
 }
+
+// TestURLAliasForms는 역참조·승격 필드·append를 거친 쓰기를 원래 포인터에 잇고, 값 복사와 쿼리 쓰기는 잇지 않는지 본다.
+func TestURLAliasForms(t *testing.T) {
+	header := "package c\n\nimport (\n\t\"net/http\"\n\t\"net/url\"\n)\n\ntype holder struct{ *url.URL }\n\nvar _ holder\n\n"
+	const parse = `u, _ := url.Parse("https://old.example/old"); `
+	const get = `; http.Get(u.String()) }`
+	const request = `req, _ := http.NewRequest("GET", "https://h.example/v1", nil); http.DefaultClient.Do(req); `
+	dynamic, static := []string{"GET <dynamic> base"}, []string{"GET /old root host=old.example"}
+	sent := []string{"GET /v1 root host=h.example"}
+	runCallCases(t, header, []callCase{
+		{name: "dereferenced alias", body: `func F() { ` + parse + `v := u; (*v).Path = "/new"` + get, want: dynamic},
+		{name: "promoted field", body: `func F() { ` + parse + `h := holder{u}; h.Path = "/new"` + get, want: dynamic},
+		{name: "named embedded field", body: `func F() { ` + parse + `h := holder{URL: u}; h.URL.Host = "x"` + get, want: dynamic},
+		{name: "append", body: `func F() { ` + parse + `xs := append([]*url.URL{}, u); xs[0].Host = "new.example"` + get, want: dynamic},
+		{name: "append spread", body: `func F() { ` + parse + `ys := []*url.URL{u}; xs := append([]*url.URL{}, ys...); xs[0].Host = "new.example"` + get, want: dynamic},
+		{name: "pointer to pointer", body: `func F() { ` + parse + `p := &u; (*p).Path = "/new"` + get, want: dynamic},
+		{name: "value copy", body: `func F() { ` + parse + `c := *u; c.Path = "/new"; _ = c` + get, want: static},
+		{name: "query of a dereferenced alias", body: `func F() { ` + parse + `v := u; (*v).RawQuery = "a=b"` + get, want: static},
+		{name: "request alias", body: `func F() { ` + request + `v := req.URL; (*v).Path = "/new" }`, want: sent, rewrites: "1"},
+		{name: "request holder", body: `func F() { ` + request + `h := holder{req.URL}; h.Path = "/new" }`, want: sent, rewrites: "1"},
+		{name: "request query", body: `func F() { ` + request + `v := req.URL; (*v).RawQuery = "a=b"; h := holder{req.URL}; h.RawQuery = "" }`, want: sent},
+		{name: "request value copy", body: `func F() { ` + request + `c := *req.URL; c.Path = "/new"; _ = c }`, want: sent},
+	})
+}
+
+// TestTupleArguments는 여러 값을 돌려주는 호출이 인자 목록 전체인 유효한 코드에서 패닉하지 않고 dynamic으로 남는지 본다.
+func TestTupleArguments(t *testing.T) {
+	header := `package c
+
+import (
+	"io"
+	"net/http"
+	"net/url"
+)
+
+func pair() (*url.URL, *url.URL) {
+	return &url.URL{Scheme: "https", Host: "site.example"}, &url.URL{Path: "/users"}
+}
+func join() (string, string)                     { return "https://h.example", "a" }
+func request() (string, string, io.Reader)       { return "GET", "https://h.example/a", nil }
+func clientAndURL() (*http.Client, string)       { return http.DefaultClient, "https://h.example/a" }
+
+var _, _, _ = pair, join, request
+var _ = clientAndURL
+
+`
+	dynamic := []string{"GET <dynamic> base"}
+	runCallCases(t, header, []callCase{
+		{name: "method expression", body: `func F() { http.Get((*url.URL).ResolveReference(pair()).String()) }`, want: dynamic},
+		{name: "join path", body: `func F() { s, _ := url.JoinPath(join()); http.Get(s) }`, want: dynamic},
+		{name: "client method expression", body: `func F() { (*http.Client).Get(clientAndURL()) }`, want: dynamic},
+		{name: "new request", body: `func F() { req, _ := http.NewRequest(request()); http.DefaultClient.Do(req) }`, want: []string{"? <dynamic> base"}},
+	})
+}
+
+// TestRestySharedRequests는 저장해 둔 요청을 돌려주는 도우미가 설정을 공유하고, 매번 새로 만드는 도우미만 떼어지는지 본다.
+func TestRestySharedRequests(t *testing.T) {
+	header := `package c
+
+import "github.com/go-resty/resty/v2"
+
+type API struct {
+	c   *resty.Client
+	req *resty.Request
+}
+
+`
+	const stored = `func F() {
+	a := API{req: resty.New().SetBaseURL("https://one.example").R()}
+	a.Current().SetRawPathParam("id", "a/b")
+	a.Current().Get("/stored/{id}")
+}
+`
+	const fresh = `func F() {
+	a := API{c: resty.New().SetBaseURL("https://one.example")}
+	a.Current().SetRawPathParam("id", "a/b")
+	a.Current().Get("/fresh/{id}")
+}
+`
+	shared := []string{"GET <dynamic> root prefix=/stored/ host=one.example"}
+	isolated := []string{"GET /fresh/%7Bid%7D root host=one.example"}
+	runCallCases(t, header, []callCase{
+		{name: "stored", body: "func (a API) Current() *resty.Request { return a.req }\n" + stored, want: shared},
+		{name: "stored through a local", body: "func (a API) Current() *resty.Request { r := a.req; return r }\n" + stored, want: shared},
+		{name: "lazily stored", body: "func (a *API) Current() *resty.Request { if a.req == nil { a.req = a.c.R() }; return a.req }\n" + stored, want: append([]string{"GET <dynamic> base prefix=/stored/"}, shared...)},
+		{name: "fresh", body: "func (a API) Current() *resty.Request { return a.c.R().SetHeader(\"a\", \"b\") }\n" + fresh, want: isolated},
+		{name: "fresh local", body: "func (a API) Current() *resty.Request { r := a.c.R(); r.SetHeader(\"a\", \"b\"); return r }\n" + fresh, want: isolated},
+	}, "resty")
+}
+
+// TestConditionalBaseReceivers는 다른 클라이언트의 설정이나 조건부 도우미가 base 미설정 분기를 지우지 않는지 본다.
+func TestConditionalBaseReceivers(t *testing.T) {
+	header := "package c\n\nimport \"github.com/go-resty/resty/v2\"\n\nfunc set(c *resty.Client) { c.SetBaseURL(\"https://x.example/one\") }\n\nvar _ = set\n\n"
+	const two = "a, b := resty.New(), resty.New(); "
+	one, bare := "GET /one/get root host=x.example", "GET /get base"
+	runCallCases(t, header, []callCase{
+		{name: "other receiver", body: `func F(on bool) { ` + two + `if on { a.SetBaseURL("https://x.example/one") } else { b.SetBaseURL("https://y.example/two") }; a.R().Get("/get") }`,
+			want: []string{one, bare}},
+		{name: "conditional helper", body: `func F(on bool) { a := resty.New(); if on { set(a) }; a.R().Get("/get") }`, want: []string{one, bare}},
+		{name: "helper on the other client", body: `func F() { ` + two + `set(b); a.R().Get("/get") }`, want: []string{bare}},
+		{name: "unconditional helper", body: `func F() { a := resty.New(); set(a); a.R().Get("/get") }`, want: []string{one}},
+		// 한 갈래만 도우미를 거치면 모든 갈래의 설정을 증명하지 않는다 — 남는 `/get base`는 보수적 후보다.
+		{name: "every branch, one through a helper", body: `func F(on bool) { a := resty.New(); if on { set(a) } else { a.SetBaseURL("https://y.example/two") }; a.R().Get("/get") }`,
+			want: []string{bare, one, "GET /two/get root host=y.example"}},
+	}, "resty")
+}

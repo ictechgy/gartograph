@@ -126,8 +126,9 @@ func (idx *valueIndex) observeReference(g *refGraph, info *types.Info, n ast.Nod
 		idx.observeInPlaceWrite(g, info, node.X)
 	case *ast.UnaryExpr:
 		if node.Op == token.AND {
-			// `&u.Path`는 그 주소로 경로를 고칠 수 있다.
+			// `&u.Path`는 그 주소로 경로를, `&u`는 u가 가리키는 값을 고칠 수 있다.
 			idx.observeInPlaceWrite(g, info, node.X)
+			g.mutate(idx.refOf(info, node.X))
 		}
 	case *ast.SendStmt:
 		g.mutate(idx.refOf(info, node.Value))
@@ -158,9 +159,18 @@ var urlRoutingFields = map[string]bool{"Scheme": true, "Host": true, "Path": tru
 func (idx *valueIndex) observeInPlaceWrite(g *refGraph, info *types.Info, lhs ast.Expr) {
 	switch e := unparen(lhs).(type) {
 	case *ast.SelectorExpr:
-		if urlRoutingFields[e.Sel.Name] && typeKey(info.TypeOf(e.X)) == "net/url.URL" && !isRequestURL(info, e.X) {
-			g.mutate(idx.refOf(info, e.X))
+		if !isURLRoutingField(info, e) || isRequestURL(info, e.X) {
+			return
 		}
+		if embedded := embeddedOwner(info.Selections[e]); embedded != nil {
+			// `h.Path`가 임베드한 *url.URL의 필드면 h.URL.Path를 쓴 것이다.
+			if isReferenceType(embedded.Type()) {
+				g.mutate(embedded.Origin())
+			}
+			idx.markUnknown(info, e.X)
+			return
+		}
+		g.mutate(idx.pointerRef(info, e.X))
 	case *ast.StarExpr:
 		g.mutate(idx.refOf(info, e.X))
 	case *ast.IndexExpr:
@@ -171,6 +181,51 @@ func (idx *valueIndex) observeInPlaceWrite(g *refGraph, info *types.Info, lhs as
 				idx.markUnknown(info, e.X)
 			}
 		}
+	}
+}
+
+// isURLRoutingField는 선택식이 url.URL의 라우팅 필드인지 본다. 임베드로 승격한 필드와 url.URL을 밑 타입으로 한 타입의
+// 필드도 같은 필드 객체다.
+func isURLRoutingField(info *types.Info, sel *ast.SelectorExpr) bool {
+	s := info.Selections[sel]
+	return s != nil && s.Kind() == types.FieldVal && urlRoutingFields[sel.Sel.Name] &&
+		s.Obj().Pkg() != nil && s.Obj().Pkg().Path() == "net/url"
+}
+
+// embeddedOwner는 승격한 필드 선택(`h.Path`)이 거친 마지막 임베드 필드다. 승격이 아니면 nil이다.
+func embeddedOwner(s *types.Selection) *types.Var {
+	path := s.Index()
+	var owner *types.Var
+	t := s.Recv()
+	for _, i := range path[:len(path)-1] {
+		st, ok := derefStruct(t)
+		if !ok {
+			return nil
+		}
+		owner = st.Field(i)
+		t = owner.Type()
+	}
+	return owner
+}
+
+// pointerRef는 필드 쓰기의 바탕 식(`v`, `(*v)`, `(*T)(v)`)이 가리키는 참조 값의 이름이다. 역참조를 벗기는 것은 쓰기
+// 자리에서만 옳다 — 값으로 읽은 `*v`는 사본이다.
+func (idx *valueIndex) pointerRef(info *types.Info, expr ast.Expr) any {
+	for {
+		switch e := expr.(type) {
+		case *ast.ParenExpr:
+			expr = e.X
+			continue
+		case *ast.StarExpr:
+			expr = e.X
+			continue
+		case *ast.CallExpr:
+			if len(e.Args) == 1 && info.Types[e.Fun].IsType() {
+				expr = e.Args[0]
+				continue
+			}
+		}
+		return idx.refOf(info, expr)
 	}
 }
 
@@ -242,8 +297,14 @@ func (idx *valueIndex) callReferences(g *refGraph, info *types.Info, call *ast.C
 	}
 	if id, ok := unparen(call.Fun).(*ast.Ident); ok && len(call.Args) > 0 {
 		if _, builtin := info.Uses[id].(*types.Builtin); builtin {
-			if id.Name == "copy" || id.Name == "clear" {
+			switch {
+			case id.Name == "copy" || id.Name == "clear":
 				g.mutate(idx.refOf(info, call.Args[0]))
+			case id.Name == "append" && !call.Ellipsis.IsValid():
+				// 슬라이스 원소로 들어간 참조 값은 추적하지 못한다. `append(a, b...)`는 원소를 복사한다.
+				for _, arg := range call.Args[1:] {
+					g.mutate(idx.refOf(info, arg))
+				}
 			}
 			return
 		}
@@ -254,6 +315,10 @@ func (idx *valueIndex) callReferences(g *refGraph, info *types.Info, call *ast.C
 		g.mutate(idx.refOf(info, target.recv))
 	}
 	tracked := target.lit != nil || (target.fn != nil && idx.bodies[target.fn])
+	if target.tuple {
+		idx.tupleReferences(g, info, call, target, tracked)
+		return
+	}
 	for i, arg := range target.args {
 		src := idx.refOf(info, arg)
 		if src == nil {
@@ -278,9 +343,32 @@ func (idx *valueIndex) callReferences(g *refGraph, info *types.Info, call *ast.C
 	}
 }
 
+// tupleReferences는 `f(pair())`로 넘어간 결과를 파라미터에 잇는다. 잇지 못하는 결과는 추적하지 못하는 곳으로 간 것이다.
+func (idx *valueIndex) tupleReferences(g *refGraph, info *types.Info, call *ast.CallExpr, target callTarget, tracked bool) {
+	inner, ok := unparen(call.Args[0]).(*ast.CallExpr)
+	if !ok {
+		return
+	}
+	source := idx.resolveCall(info, inner)
+	if source.fn == nil || !idx.bodies[source.fn] || (!tracked && readsOnly(target.fn)) {
+		return
+	}
+	shift := 0
+	if isMethodExpression(info, call) {
+		shift = 1
+	}
+	for i := range source.sig.Results().Len() {
+		var dst any
+		if param := fixedParam(target.sig, i-shift); tracked && param != nil && isReferenceType(param.Type()) {
+			dst = param
+		}
+		idx.passReference(g, dst, resultRef{fn: source.fn, index: i})
+	}
+}
+
 // fixedParam은 가변 파라미터가 아닌 i번째 파라미터다(없으면 nil).
 func fixedParam(sig *types.Signature, i int) *types.Var {
-	if sig == nil || i >= sig.Params().Len() || (sig.Variadic() && i == sig.Params().Len()-1) {
+	if sig == nil || i < 0 || i >= sig.Params().Len() || (sig.Variadic() && i == sig.Params().Len()-1) {
 		return nil
 	}
 	return sig.Params().At(i)
@@ -332,49 +420,68 @@ func (idx *valueIndex) returnReferences(g *refGraph, info *types.Info, fn *types
 
 // refOf는 참조 타입 식의 이름이다(참조 타입이 아니거나 새 값이면 nil).
 func (idx *valueIndex) refOf(info *types.Info, expr ast.Expr) any {
-	if expr == nil {
+	for expr != nil {
+		switch e := unparen(expr).(type) {
+		case *ast.SliceExpr:
+			expr = e.X
+			continue
+		case *ast.Ident:
+			obj := info.Defs[e]
+			if obj == nil {
+				obj = info.Uses[e]
+			}
+			if v, ok := obj.(*types.Var); ok && isReferenceType(v.Type()) {
+				return v.Origin()
+			}
+		case *ast.SelectorExpr:
+			if isRequestURL(info, e) {
+				return e
+			}
+			v, ok := info.Uses[e.Sel].(*types.Var)
+			if ok && isReferenceType(v.Type()) {
+				return v.Origin()
+			}
+		case *ast.CallExpr:
+			if !isReferenceType(info.TypeOf(e)) {
+				return nil
+			}
+			if len(e.Args) > 0 && (info.Types[e.Fun].IsType() || isAppend(info, e)) {
+				// 참조 타입 사이의 변환은 같은 값이고, append의 결과는 첫 인자의 배열을 함께 쓸 수 있다.
+				expr = e.Args[0]
+				continue
+			}
+			if target := idx.resolveCall(info, e); target.fn != nil && idx.bodies[target.fn] {
+				return resultRef{fn: target.fn}
+			}
+		}
 		return nil
-	}
-	expr = unparen(expr)
-	if slice, ok := expr.(*ast.SliceExpr); ok {
-		expr = unparen(slice.X)
-	}
-	switch e := expr.(type) {
-	case *ast.Ident:
-		obj := info.Defs[e]
-		if obj == nil {
-			obj = info.Uses[e]
-		}
-		if v, ok := obj.(*types.Var); ok && isReferenceType(v.Type()) {
-			return v.Origin()
-		}
-	case *ast.SelectorExpr:
-		if isRequestURL(info, e) {
-			return e
-		}
-		v, ok := info.Uses[e.Sel].(*types.Var)
-		if ok && isReferenceType(v.Type()) {
-			return v.Origin()
-		}
-	case *ast.CallExpr:
-		if !isReferenceType(info.TypeOf(e)) {
-			return nil
-		}
-		if target := idx.resolveCall(info, e); target.fn != nil && idx.bodies[target.fn] {
-			return resultRef{fn: target.fn}
-		}
 	}
 	return nil
 }
 
+// isAppend는 호출이 내장 append인지 본다.
+func isAppend(info *types.Info, call *ast.CallExpr) bool {
+	id, ok := unparen(call.Fun).(*ast.Ident)
+	return ok && id.Name == "append" && info.Types[call.Fun].IsBuiltin()
+}
+
 // isRequestURL은 식이 net/http 요청의 URL 필드인지 본다. 필드 객체 하나가 모든 요청의 URL이라 읽은 자리로 구분한다.
+// `(*req.URL)`과 요청을 임베드한 struct의 승격 필드도 같은 필드다.
 func isRequestURL(info *types.Info, expr ast.Expr) bool {
-	sel, ok := unparen(expr).(*ast.SelectorExpr)
+	expr = unparen(expr)
+	for {
+		star, ok := expr.(*ast.StarExpr)
+		if !ok {
+			break
+		}
+		expr = unparen(star.X)
+	}
+	sel, ok := expr.(*ast.SelectorExpr)
 	if !ok || sel.Sel.Name != "URL" {
 		return false
 	}
 	s := info.Selections[sel]
-	return s != nil && s.Kind() == types.FieldVal && typeKey(s.Recv()) == "net/http.Request"
+	return s != nil && s.Kind() == types.FieldVal && typeKey(selectionFieldOwner(s)) == "net/http.Request"
 }
 
 // isReferenceType은 다른 이름으로 내용을 고칠 수 있는 URL 재료 타입(*url.URL, []byte, []rune)인지 본다.
