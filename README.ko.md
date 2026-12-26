@@ -596,7 +596,8 @@ gartograph가 실행하는 외부 프로그램은 둘입니다. `go` 명령은 �
   대상, 없는 이름)만 `limitations`에 셉니다.
 - 수확한 패키지의 Go 어셈블리 파일(`.s`)이 이름 부른 모듈 함수·변수도 살아 있다고 봅니다 — Go 코드에는 그
   사용이 보이지 않습니다. 읽지 못한 어셈블리 파일과, 대상이 심볼 하나가 아닌 호출·분기(레지스터,
-  메모리 `CALL (R0)`, 매크로 이름)는 `limitations`에 셉니다.
+  메모리 `CALL (R0)`, 매크로 이름)는 `limitations`에 셉니다. 파일이 정의한 매크로는 쓰는 자리에서 펴서 읽고,
+  include한 헤더의 매크로나 펴지 못한 매크로도 같이 셉니다.
 - `limitations`는 매 실행에서 실제로 세어 만듭니다(생략한 외부 참조 수,
   `reflect` 사용, 해석하지 못한 `//go:linkname`) — 없으면 키가 빠집니다. 생략한 참조는 출발 정점·간선
   종류·지점마다 한 번 셉니다: 호출은 `call`과 `references` 두 사실이고, `var a, b = …`는 초기화식 전체를
@@ -710,7 +711,7 @@ struct tag가 붙은 field 정점은 `tagKeys`를 답니다 — `reflect.StructT
 짧지만(실측한 x/tools·pgx·Kubernetes 모듈·이 저장소의 가장 긴 표기도 400바이트 미만), 앞
 선언을 두 번씩 쓰는 선언은 깊이마다 표기를 두 배로 키웁니다
 (`type A1 = struct{ a, b A0 }`, `type A2 = struct{ a, b A1 }`, …). 상한을 넘으면
-`fields`·`methods`·`typeSet`·`satisfies`·`signature` 항목은 그 표기를 처음 256바이트, `…sha256:`, 구조의
+`fields`·`methods`·`typeSet`·`promoted`·`methodSet`·`satisfies`·`signature` 항목은 그 표기를 처음 256바이트, `…sha256:`, 구조의
 SHA-256(hex)으로 적습니다 — 같은 타입은 같은 항목, 다른 타입은 다른 항목이라 `diff`는
 지금처럼 비교합니다. 필드 이름(`name:`)과 메서드 이름은 앞에 남습니다. 유니언 원소와 이름 없는
 인터페이스 이름은 항·메서드 하나하나가 상한 아래여도 이은 전체가 상한을 넘으면 통째로
@@ -737,10 +738,12 @@ SHA-256(hex)으로 적습니다 — 같은 타입은 같은 항목, 다른 타�
 문서 표시 셋은 "수확했는데 없다"와 "기록하지 않은 옛 문서다"를 가릅니다.
 
 - `apiShapes: true`: type 정점이 `struct`(빈 struct는 `fields`로 알 수 없습니다)와 `embedded`(`fields` 중 임베드
-  필드), `promoted`(임베드 필드에서 승격한 공개 필드·메서드, `*T`에만 있는 메서드에는 `(*) `)를, 메서드가
+  필드), `promoted`(임베드 필드에서 승격한 공개 필드·메서드, `*T`에만 있는 메서드에는 `(*) `)를, 인터페이스가 아닌
+  type 정점이 `methodSet`(선언했든 승격했든 가리지 않은 공개 메서드 집합, 같은 표기)을, 메서드가
   `pointerReceiver`를, 선언이 `signature`(파라미터 이름을 뺀 정규 타입)를 답니다. `diff`는 이것으로 `func F(int)` →
-  `func F(string)`, 임베드 해제(`struct{ Base }` → `struct{ Base Base }`), 비공개 임베드 필드와 함께 사라진 공개
-  멤버(`struct{ error }` → `struct{}`), 값 리시버가 포인터 리시버로 바뀐 메서드, 빈 struct의 변경을 breaking으로 봅니다.
+  `func F(string)`, 임베드 해제(`struct{ Base }` → `struct{ Base Base }`), 타입이 잃은 공개 메서드와 승격
+  필드(`struct{ error }` → `struct{}`, 임베드한 메서드를 `*T`의 선언이 가린 경우. 같은 메서드를 직접 선언으로 바꾸면 타입
+  레벨에서도 호환입니다), 값 리시버가 포인터 리시버로 바뀐 메서드, 빈 struct의 변경을 breaking으로 봅니다.
   타입 표기 안에서 이름 없는 struct의 임베드 필드에는 `(embedded) `를 붙입니다.
   두 문서 중 하나에만 표시가 있으면 비교하지 못한 것을 안내로 적습니다.
 - `fieldTypeRefs: true`: field 정점이 선언에서 이름 부른 모듈 타입을 `typeRefs`로 답니다(배열 길이

@@ -120,14 +120,14 @@ func diffVertices(d *Diff, old, new *graph.Document) {
 	newV := indexVertices(new)
 	oldSig := signatureTargets(old)
 	newSig := signatureTargets(new)
-	embeds := fieldEmbeds{old: structEmbeds(old), new: structEmbeds(new), newV: newV, members: memberVertices(new), exact: old.APIShapes && new.APIShapes}
+	embeds := fieldEmbeds{old: structEmbeds(old), new: structEmbeds(new), newV: newV, declared: declaredMethods(old), exact: old.APIShapes && new.APIShapes}
 
 	for _, k := range sortedKeys(oldV) {
 		ov := oldV[k]
 		nv, ok := newV[k]
 		if !ok {
 			d.RemovedVertices = append(d.RemovedVertices, ov.ID)
-			if ov.Exported && !stillInMethodSet(ov, old, newV) {
+			if ov.Exported && !stillInMethodSet(ov, old, newV, embeds.exact) {
 				d.Breaking = append(d.Breaking,
 					fmt.Sprintf("exported vertex removed: %s", ov.ID))
 			}
@@ -139,6 +139,7 @@ func diffVertices(d *Diff, old, new *graph.Document) {
 		if embeds.exact {
 			recordShapeChange(d, nv.ID, ov, nv, newV)
 			recordReceiverChange(d, nv.ID, ov, nv)
+			embeds.recordLostMembers(d, nv.ID, ov, nv)
 		}
 		recordSignatureChange(d, nv.ID, ov, oldSig[k], newSig[k])
 	}
@@ -153,9 +154,10 @@ func diffVertices(d *Diff, old, new *graph.Document) {
 
 // stillInMethodSet은 사라진 인터페이스 메서드 정점이 여전히 그 인터페이스의 메서드
 // 집합에 있는지 본다 — 선언 메서드를 임베드한 인터페이스로 옮기는 리팩터는 메서드 집합이
-// 그대로라 호환이다. 두 문서 모두 메서드 집합 사실이 있을 때만 판단한다.
-func stillInMethodSet(ov *graph.Vertex, old *graph.Document, newV map[string]*graph.Vertex) bool {
-	if ov.Kind != graph.KindMethod || !old.InterfaceMethodSets {
+// 그대로라 호환이다. 구체 타입의 선언 메서드를 같은 서명의 승격 메서드로 바꾼 것도 같다. 두 문서 모두 메서드 집합 사실이
+// 있을 때만 판단한다(구체 타입은 exact).
+func stillInMethodSet(ov *graph.Vertex, old *graph.Document, newV map[string]*graph.Vertex, exact bool) bool {
+	if ov.Kind != graph.KindMethod {
 		return false
 	}
 	owner, ok := graph.MemberOwner(ov.ID)
@@ -163,7 +165,17 @@ func stillInMethodSet(ov *graph.Vertex, old *graph.Document, newV map[string]*gr
 		return false
 	}
 	nv := newV["sym\x00"+owner]
-	return nv != nil && nv.Interface && methodEntriesByName(nv.Methods)[ov.Name] != ""
+	if nv == nil {
+		return false
+	}
+	if nv.Interface {
+		return old.InterfaceMethodSets && methodEntriesByName(nv.Methods)[ov.Name] != ""
+	}
+	entry := ov.Name + ov.Signature
+	if ov.PointerReceiver {
+		entry = graph.PointerMethodMark + entry
+	}
+	return exact && providesMethod(nv, entry)
 }
 
 // recordVertexChanges는 kind·exported·generated 플래그의 뒤바뀜을 적는다.
@@ -290,10 +302,6 @@ func recordFieldChanges(d *Diff, id string, ov, nv *graph.Vertex, embeds fieldEm
 				"exported field %s.%s was removed", id, name))
 		}
 	}
-	if lost := embeds.lostPromotions(ov, nv, removed); len(lost) > 0 {
-		d.Breaking = append(d.Breaking, fmt.Sprintf(
-			"exported type %s lost members promoted from an unexported embedded field: %s", id, strings.Join(lost, ", ")))
-	}
 	for _, name := range unembedded {
 		d.Breaking = append(d.Breaking, fmt.Sprintf(
 			"field %s.%s is no longer embedded — its promoted fields and methods are gone", id, name))
@@ -361,7 +369,7 @@ func isExportedName(name string) bool {
 type fieldEmbeds struct {
 	old, new embedIndex
 	newV     map[string]*graph.Vertex
-	members  map[string][]*graph.Vertex // 새 문서의 타입 정규 ID → 선언한 메서드 정점
+	declared map[string]map[string]bool // 옛 문서의 타입 정규 ID → 선언한 메서드 이름
 	exact    bool                       // 두 문서 모두 임베드 여부를 정점에 담았는지(APIShapes)
 }
 
@@ -375,9 +383,9 @@ func (e fieldEmbeds) unembedded(ov, nv *graph.Vertex, name, typ string) bool {
 	return e.old.embedded(ov.ID, name, typ) && !e.new.embedded(nv.ID, name, typ) && e.newV["sym\x00"+target] != nil
 }
 
-// memberVertices는 타입의 정규 ID → 그 타입에 선언한 메서드 정점이다.
-func memberVertices(d *graph.Document) map[string][]*graph.Vertex {
-	out := map[string][]*graph.Vertex{}
+// declaredMethods는 타입의 정규 ID → 그 타입에 선언한 메서드 정점의 이름이다. 타입 레벨 문서에는 메서드 정점이 없다.
+func declaredMethods(d *graph.Document) map[string]map[string]bool {
+	out := map[string]map[string]bool{}
 	for i := range d.Vertices {
 		v := &d.Vertices[i]
 		if v.Kind != graph.KindMethod {
@@ -385,37 +393,72 @@ func memberVertices(d *graph.Document) map[string][]*graph.Vertex {
 		}
 		if owner, ok := graph.MemberOwner(v.ID); ok {
 			owner = graph.CanonicalID(owner)
-			out[owner] = append(out[owner], v)
+			if out[owner] == nil {
+				out[owner] = map[string]bool{}
+			}
+			out[owner][v.Name] = true
 		}
 	}
 	return out
 }
 
-// lostPromotions는 비공개 이름의 임베드 필드가 사라지면서 함께 사라진 공개 승격 멤버다. 새 타입이 같은 멤버를 직접
-// 선언하거나 다른 임베드에서 승격하면 소비자는 그대로 컴파일된다. 공개 이름의 필드가 사라진 것은 그 자체로 breaking이다.
-func (e fieldEmbeds) lostPromotions(ov, nv *graph.Vertex, removed []string) []string {
-	hidden := func(name string) bool { return !isExportedName(name) && slices.Contains(ov.Embedded, name) }
-	if !e.exact || !slices.ContainsFunc(removed, hidden) {
-		return nil
-	}
-	have := map[string]bool{}
-	for _, member := range slices.Concat(nv.Promoted, nv.Fields) {
-		have[member] = true
-	}
-	for _, m := range e.members[graph.CanonicalID(nv.ID)] {
-		mark := ""
-		if m.PointerReceiver {
-			mark = graph.PointerMethodMark
-		}
-		have[mark+m.Name+m.Signature] = true
+// recordLostMembers는 공개 타입의 메서드 집합과 승격 필드에서 사라진 공개 멤버를 적는다. 메서드를 선언했는지 임베드로
+// 승격했는지는 소비자에게 같으므로 집합끼리 견준다 — 임베드를 직접 선언으로 바꾸면 호환이고, 값 메서드를 *T의 선언으로
+// 가리면 임베드가 그대로여도 T가 인터페이스를 잃는다. 메서드 정점이 있는 이름(심볼 레벨에서 직접 선언했던 메서드)은 제거·
+// 서명·리시버 규칙이, 임베드 필드의 변경은 필드 규칙이 이미 적으므로 거듭 적지 않는다.
+func (e fieldEmbeds) recordLostMembers(d *Diff, id string, ov, nv *graph.Vertex) {
+	if ov.Kind != graph.KindType || nv.Kind != graph.KindType || !ov.Exported || !nv.Exported || ov.Interface || nv.Interface ||
+		(ov.Struct && !nv.Struct) || embedReported(ov, nv) {
+		return
 	}
 	var lost []string
+	for _, entry := range ov.MethodSet {
+		if name := methodEntryName(strings.TrimPrefix(entry, graph.PointerMethodMark)); !e.declared[graph.CanonicalID(ov.ID)][name] && !providesMethod(nv, entry) {
+			if slices.Contains(nv.MethodSet, graph.PointerMethodMark+entry) {
+				entry += " (now only on the pointer type)"
+			}
+			lost = append(lost, entry)
+		}
+	}
+	have := map[string]bool{}
+	for _, field := range slices.Concat(nv.Promoted, nv.Fields) {
+		have[field] = true
+	}
 	for _, member := range ov.Promoted {
-		if !have[member] && !have[strings.TrimPrefix(member, graph.PointerMethodMark)] {
+		if at := strings.IndexAny(member, ":("); at >= 0 && member[at] == ':' && !have[member] {
 			lost = append(lost, member)
 		}
 	}
-	return lost
+	if len(lost) > 0 {
+		d.Breaking = append(d.Breaking, fmt.Sprintf(
+			"exported type %s lost members of its method set or promoted fields: %s", id, strings.Join(lost, ", ")))
+	}
+}
+
+// providesMethod는 타입이 메서드 항목을 여전히 내놓는지 본다. *T에만 있던 메서드는 T의 것이 되어도 그대로 부를 수 있다.
+func providesMethod(v *graph.Vertex, entry string) bool {
+	return slices.Contains(v.MethodSet, entry) || slices.Contains(v.MethodSet, strings.TrimPrefix(entry, graph.PointerMethodMark))
+}
+
+// embedReported는 필드 규칙이 임베드 필드의 변경을 이미 breaking으로 적었는지 본다: 공개 이름의 임베드가 사라졌거나,
+// 임베드의 타입이 바뀌었거나, 이름과 타입은 그대로인데 임베드가 아니게 됐다.
+func embedReported(ov, nv *graph.Vertex) bool {
+	kept := map[string]string{}
+	for _, field := range nv.Fields {
+		name, typ, _ := strings.Cut(field, ":")
+		kept[name] = typ
+	}
+	for _, field := range ov.Fields {
+		name, typ, _ := strings.Cut(field, ":")
+		if !slices.Contains(ov.Embedded, name) {
+			continue
+		}
+		now, ok := kept[name]
+		if (!ok && isExportedName(name)) || (ok && (now != typ || !slices.Contains(nv.Embedded, name))) {
+			return true
+		}
+	}
+	return false
 }
 
 // recordReceiverChange는 값 리시버가 포인터 리시버로 바뀐 메서드를 적는다. 값 T의 메서드 집합에서 빠져 T를 인터페이스에

@@ -204,6 +204,16 @@ func TestAssemblyCallSpacing(t *testing.T) {
 		"memory and jump":                  {body: "\tCALL 8(AX)\n\tJMP (R0)\n\tJMP tbl<>(SB)(AX*8)\n", dead: []string{fixMod + ".helper"}, unresolved: "3 Go"},
 		"macro name":                       {body: "#define FN ·helper\n\tCALL FN(SB)\n", dead: []string{fixMod + ".helper"}, unresolved: "1 Go"},
 		"foreign header":                   {body: "#include \"names.h\"\n\tCALL FN(SB)\n", dead: []string{fixMod + ".helper"}, unresolved: "1 Go"},
+		"macro arguments":                  {body: "#define INVOKE(op,target) op target\n\tINVOKE(CALL,·helper(SB))\n"},
+		"macro arguments with spaces":      {body: "#define INVOKE(op, target) \\\n\tNOP; \\\n\top target\n\tINVOKE (CALL, ·helper(SB))\n"},
+		"macro register argument":          {body: "#define INVOKE(op,target) op target\n\tINVOKE(CALL,AX)\n", dead: []string{fixMod + ".helper"}, unresolved: "1 Go"},
+		"macro for the instruction":        {body: "#define DO CALL\n\tDO ·helper(SB)\n"},
+		"nested macros":                    {body: "#define ONE(op,target) op target\n#define TWO(target) ONE(CALL,target)\n\tTWO(·helper(SB))\n"},
+		"macros calling each other":        {body: "#define ONE(x) TWO(x)\n#define TWO(x) ONE(x)\n\tONE(·helper(SB))\n", unresolved: "1 Go"},
+		"wrong macro arity":                {body: "#define ONE(x, y) CALL x\n\tONE(·helper(SB))\n", unresolved: "1 Go"},
+		"macro from a header":              {body: "#include \"names.h\"\n\tINVOKE(CALL,·helper(SB))\n", unresolved: "1 Go"},
+		"known header macros":              {body: "#include \"names.h\"\n\tNO_LOCAL_POINTERS\n\tCALL ·helper(SB)\n"},
+		"call without a space":             {body: "\tCALL(AX)\n", dead: []string{fixMod + ".helper"}, unresolved: "1 Go"},
 		"assembly symbol":                  {body: "\tCALL libc_f(SB)\n\tJMP local<>(SB)\n", dead: []string{fixMod + ".helper"}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -431,6 +441,56 @@ func TestImpactFilesResolveRealPaths(t *testing.T) {
 	}
 }
 
+// diffSources는 두 원문을 level로 수확해 `diff --strict`로 견준 종료 코드와 결과다.
+func diffSources(t *testing.T, level, old, new string) (int, analysis.Diff) {
+	t.Helper()
+	saved := make([]string, 2)
+	for i, src := range []string{old, new} {
+		dir := testutil.WriteModule(t, map[string]string{"a.go": "package fixture\n\n" + src + "\n"})
+		saved[i] = filepath.Join(t.TempDir(), "g.json")
+		if code, _, errb := run(t, "graph", "--dir", dir, "--level", level, "--out", saved[i]); code != 0 {
+			t.Fatalf("graph: %s", errb)
+		}
+	}
+	code, out, errb := run(t, "diff", saved[0], saved[1], "--strict", "--format", "json")
+	var d analysis.Diff
+	if err := json.Unmarshal([]byte(out), &d); err != nil {
+		t.Fatalf("%v: %s%s", err, out, errb)
+	}
+	return code, d
+}
+
+// TestDiffStrictComparesMethodSetsAtTypeLevel은 메서드 정점이 없는 타입 레벨 문서에서도 메서드 집합의 변화를 같은 결론으로
+// 판정하는지 본다.
+func TestDiffStrictComparesMethodSetsAtTypeLevel(t *testing.T) {
+	const declared = "\n\nfunc (T) Error() string { return \"\" }"
+	const pointer = "\n\nfunc (*T) Error() string { return \"\" }"
+	for name, tc := range map[string]struct{ old, new, want string }{
+		"embed replaced by a declaration": {"type T struct{ error }", "type T struct{}" + declared, ""},
+		"declaration replaced by embed":   {"type T struct{ x int }" + declared, "type T struct{ error }", ""},
+		"embed shadowed by a pointer":     {"type T struct{ error }", "type T struct{ error }" + pointer, "Error() string (now only on the pointer type)"},
+		"embed removed":                   {"type T struct{ error }", "type T struct{}", "Error() string"},
+		"method removed":                  {"type T int" + declared, "type T int", "Error() string"},
+		"value to pointer receiver":       {"type T int" + declared, "type T int" + pointer, "now only on the pointer type"},
+		"pointer to value receiver":       {"type T int" + pointer, "type T int" + declared, ""},
+		"method type":                     {"type T int\n\nfunc (T) M(int) {}", "type T int\n\nfunc (T) M(int64) {}", "M(int)"},
+		"alias of a type losing a method": {"type T = u\n\ntype u int\n\nfunc (u) Error() string { return \"\" }", "type T = u\n\ntype u int", "Error() string"},
+		"promoted field removed":          {"type in struct{ A, B int }\n\ntype T struct{ in }", "type in struct{ A int }\n\ntype T struct{ in }", "B:int"},
+		"unexported method":               {"type T int\n\nfunc (T) m() {}", "type T int", ""},
+		"unexported type":                 {"type t struct{ error }", "type t struct{}", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			code, d := diffSources(t, "type", tc.old, tc.new)
+			if tc.want == "" && (code != 0 || len(d.Breaking) != 0) {
+				t.Fatalf("compatible change reported: %d %q", code, d.Breaking)
+			}
+			if tc.want != "" && (code != 1 || len(d.Breaking) != 1 || !strings.Contains(d.Breaking[0], tc.want)) {
+				t.Fatalf("want one breaking entry with %q: %d %q", tc.want, code, d.Breaking)
+			}
+		})
+	}
+}
+
 // TestDiffStrictComparesDeclarationShapes는 저장 문서(JSON 왕복)의 diff --strict가 선언 형태로 판정하는지 본다: 빈
 // struct는 여전히 struct이고, 임베드 해제·기본 타입 서명·제약·변수 타입 변경은 breaking이며, 파라미터나 타입
 // 파라미터 이름만 바꾼 것은 변경이 아니다.
@@ -447,6 +507,9 @@ func TestDiffStrictComparesDeclarationShapes(t *testing.T) {
 		"embedded error removed":      {"type T struct{ error }", "type T struct{}", "Error() string"},
 		"embedded error replaced":     {"type T struct{ error }", "type T struct{}\n\nfunc (T) Error() string { return \"\" }", ""},
 		"embedded error by pointer":   {"type T struct{ error }", "type T struct{}\n\nfunc (*T) Error() string { return \"\" }", "Error() string"},
+		"embedded error shadowed":     {"type T struct{ error }", "type T struct{ error }\n\nfunc (*T) Error() string { return \"\" }", "Error() string (now only on the pointer type)"},
+		"declared becomes embedded":   {"type T struct{ x int }\n\nfunc (T) Error() string { return \"\" }", "type T struct{ error }", ""},
+		"method removed":              {"type T struct{}\n\nfunc (T) M() {}", "type T struct{}", "M"},
 		"value to pointer receiver":   {"type T struct{}\n\nfunc (T) M() {}", "type T struct{}\n\nfunc (*T) M() {}", "now has a pointer receiver"},
 		"pointer to value receiver":   {"type T struct{}\n\nfunc (*T) M() {}", "type T struct{}\n\nfunc (T) M() {}", ""},
 		"unexported receiver change":  {"type T struct{}\n\nfunc (T) m() {}", "type T struct{}\n\nfunc (*T) m() {}", ""},
@@ -463,19 +526,7 @@ func TestDiffStrictComparesDeclarationShapes(t *testing.T) {
 		"unexported":                  {"func f(int) {}", "func f(string) {}", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
-			saved := make([]string, 2)
-			for i, src := range []string{tc.old, tc.new} {
-				dir := testutil.WriteModule(t, map[string]string{"a.go": "package fixture\n\n" + src + "\n"})
-				saved[i] = filepath.Join(t.TempDir(), "g.json")
-				if code, _, errb := run(t, "graph", "--dir", dir, "--level", "symbol", "--out", saved[i]); code != 0 {
-					t.Fatalf("graph: %s", errb)
-				}
-			}
-			code, out, errb := run(t, "diff", saved[0], saved[1], "--strict", "--format", "json")
-			var d analysis.Diff
-			if err := json.Unmarshal([]byte(out), &d); err != nil {
-				t.Fatalf("%v: %s%s", err, out, errb)
-			}
+			code, d := diffSources(t, "symbol", tc.old, tc.new)
 			if tc.want == "" {
 				if code != 0 || len(d.Breaking) != 0 {
 					t.Fatalf("compatible change reported: %d %q", code, d.Breaking)

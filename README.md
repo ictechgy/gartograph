@@ -746,7 +746,8 @@ timeout, `ulimit`, or a container.
   package names are kept alive too: no Go code shows that use. An assembly file
   that cannot be read is counted in `limitations`, and so are assembly calls and
   jumps whose target is not one symbol: a register, memory (`CALL (R0)`), or a
-  macro name.
+  macro name. A macro the file defines is expanded where it is used; one from an
+  included header, or one that cannot be expanded, is counted the same way.
 - `limitations` is counted per run (omitted external imports/references,
   `reflect` use, unresolved `//go:linkname`, packages without type info) — absent
   means nothing to report, not a boilerplate warning. Omitted references count
@@ -871,7 +872,7 @@ pgx, the Kubernetes modules we measured, and this repository is under 400
 bytes), but declarations that each use the previous one twice double a
 spelling at every level (`type A1 = struct{ a, b A0 }`,
 `type A2 = struct{ a, b A1 }`, …). Past the cap, a `fields`, `methods`,
-`typeSet`, `satisfies`, or `signature` entry spells it as its first 256 bytes, `…sha256:`,
+`typeSet`, `promoted`, `methodSet`, `satisfies`, or `signature` entry spells it as its first 256 bytes, `…sha256:`,
 and a hex SHA-256 of its structure: equal types still give equal entries and
 different types different ones, so `diff` compares them as before. Field names
 (`name:`) and method names stay in front. A union element and an anonymous
@@ -887,11 +888,15 @@ did not record it":
 - `apiShapes: true`: type vertices carry `struct` (an empty struct has no
   `fields` to show it), `embedded` (which `fields` are embedded), and
   `promoted` (the exported fields and methods its embedded fields promote;
-  `(*) ` marks a method only `*T` has), methods carry `pointerReceiver`, and
+  `(*) ` marks a method only `*T` has), every type other than an interface
+  carries `methodSet` (its exported methods, declared or promoted, in the same
+  form), methods carry `pointerReceiver`, and
   declarations carry `signature`, their canonical type without parameter names.
   `diff` uses them to report `func F(int)` → `func F(string)`, an unembedded
-  field (`struct{ Base }` → `struct{ Base Base }`), exported members lost with
-  an unexported embedded field (`struct{ error }` → `struct{}`), a value
+  field (`struct{ Base }` → `struct{ Base Base }`), exported methods and
+  promoted fields a type lost (`struct{ error }` → `struct{}`, or an embedded
+  method hidden by one declared on `*T`; an embedded method replaced by the same
+  declared one is compatible, at type level too), a value
   receiver that became a pointer receiver, and changes of an empty struct as
   breaking. Inside a type's text, an embedded field of an unnamed
   struct is marked `(embedded) `. When only one of the two documents has the marker, `diff`

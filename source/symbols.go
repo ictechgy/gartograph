@@ -184,7 +184,7 @@ func harvestSymbols(doc *graph.Document, internal []*packages.Package, level gra
 				"harvest at symbol level to see those bindings", h.linknameUnmodeled, level))
 	}
 	if h.abbreviated > 0 {
-		doc.Limitation(fmt.Sprintf("%d fields/methods/typeSet/satisfies/signature entries abbreviate a type spelling "+
+		doc.Limitation(fmt.Sprintf("%d fields/methods/typeSet/promoted/methodSet/satisfies/signature entries abbreviate a type spelling "+
 			"over %d bytes as its first %d bytes followed by %s and a structural hash",
 			h.abbreviated, maxSpellingBytes, abbreviationPrefixBytes, graph.SpellingDigestMarker))
 	}
@@ -252,6 +252,13 @@ func (h *harvester) addSymbolVertices(internal []*packages.Package, wantSymbols 
 // 모듈 안에 구현체가 없는 인터페이스도 표시해야 "메서드 추가 = 구현자
 // 파괴"를 소비자가 알 수 있다. 축약 표기가 든 항목 수를 돌려준다.
 func (s *typeSpeller) fillTypeShape(v *graph.Vertex, tn *types.TypeName) int {
+	var methods int
+	v.MethodSet, methods = s.methodSet(tn)
+	return methods + s.fillUnderlyingShape(v, tn)
+}
+
+// fillUnderlyingShape는 정의 타입의 밑 타입이 인터페이스나 struct일 때의 형태를 채운다.
+func (s *typeSpeller) fillUnderlyingShape(v *graph.Vertex, tn *types.TypeName) int {
 	named, ok := tn.Type().(*types.Named)
 	if !ok {
 		return 0

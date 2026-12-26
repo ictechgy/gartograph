@@ -64,24 +64,62 @@ func (s *typeSpeller) promotedMembers(named *types.Named, st *types.Struct) ([]s
 			abbreviated++
 		}
 	}
-	value := types.NewMethodSet(named)
-	pointer := types.NewMethodSet(types.NewPointer(named))
-	for sel := range pointer.Methods() {
-		fn, ok := sel.Obj().(*types.Func)
-		if !ok || !fn.Exported() || len(sel.Index()) < 2 {
-			continue
+	for _, m := range exportedMethods(named) {
+		if m.promoted {
+			add(s.setEntry(m))
 		}
-		text, abbr := s.methodEntry(fn)
-		if value.Lookup(fn.Pkg(), fn.Name()) == nil {
-			text = graph.PointerMethodMark + text
-		}
-		add(text, abbr)
 	}
 	for _, name := range embeddedFieldNames(st) {
 		obj, index, _ := types.LookupFieldOrMethod(named, true, nil, name)
 		if field, ok := obj.(*types.Var); ok && len(index) > 1 {
 			text, abbr := s.canonicalType(field.Type())
 			add(field.Name()+":"+text, abbr)
+		}
+	}
+	sort.Strings(out)
+	return out, abbreviated
+}
+
+// exportedMethod는 메서드 집합의 공개 메서드 하나다. pointer는 *T에만 있다는 표시다.
+type exportedMethod struct {
+	fn                *types.Func
+	promoted, pointer bool
+}
+
+// exportedMethods는 *T의 메서드 집합에 있는 공개 메서드들이다. 가려졌거나 모호한 이름은 go/types의 규칙대로 빠진다.
+func exportedMethods(t types.Type) []exportedMethod {
+	var out []exportedMethod
+	value := types.NewMethodSet(t)
+	for sel := range types.NewMethodSet(types.NewPointer(t)).Methods() {
+		if fn, ok := sel.Obj().(*types.Func); ok && fn.Exported() {
+			out = append(out, exportedMethod{fn: fn, promoted: len(sel.Index()) > 1, pointer: value.Lookup(fn.Pkg(), fn.Name()) == nil})
+		}
+	}
+	return out
+}
+
+// setEntry는 메서드 집합의 항목 표기다. *T에만 있는 메서드에는 표지를 붙인다.
+func (s *typeSpeller) setEntry(m exportedMethod) (string, bool) {
+	text, abbr := s.methodEntry(m.fn)
+	if m.pointer {
+		text = graph.PointerMethodMark + text
+	}
+	return text, abbr
+}
+
+// methodSet은 타입의 공개 메서드 집합이다(graph.Vertex.MethodSet). 별칭은 가리키는 타입의 집합이고, 인터페이스는
+// Methods가 따로 담는다. 축약한 항목 수도 돌려준다.
+func (s *typeSpeller) methodSet(tn *types.TypeName) ([]string, int) {
+	if types.IsInterface(tn.Type()) {
+		return nil, 0
+	}
+	var out []string
+	abbreviated := 0
+	for _, m := range exportedMethods(types.Unalias(tn.Type())) {
+		text, abbr := s.setEntry(m)
+		out = append(out, text)
+		if abbr {
+			abbreviated++
 		}
 	}
 	sort.Strings(out)

@@ -8,7 +8,7 @@
 
 - `schema --tags`·`--goos`·`--goarch`: 다른 수확 명령과 같은 빌드 범위를 받는다. 빌드 제약으로 빠진 파일은
   `unparsed-sources:`로 센다.
-- 그래프 문서: type 정점의 `struct`·`embedded`·`promoted`, method 정점의 `pointerReceiver`, 선언의 `signature`(파라미터 이름을 뺀 정규 타입), field 정점의
+- 그래프 문서: type 정점의 `struct`·`embedded`·`promoted`·`methodSet`, method 정점의 `pointerReceiver`, 선언의 `signature`(파라미터 이름을 뺀 정규 타입), field 정점의
   `typeRefs`와 문서 표시 `apiShapes`·`fieldTypeRefs`·`packageOwnership`. 표시가 없는 옛 문서에서 부재는 "몰랐다"다.
 - `bridges`·`schema --generated-at TS`: bridge-facts 문서의 `generatedAt`(계약상 추출 시각, 기본 지금)을 고정한다.
   `routes`·`reach`와 같은 문법(RFC 3339, 문서에는 UTC 밀리초 `2026-09-30T00:00:00.000Z`)이고, 틀린 값은 스캔과
@@ -40,9 +40,11 @@
   이름의 메서드가 초기화 루트를 만들지 않는다. 구현이 타입 인자에 달린 관계는 후보(`candidate`)로 싣고,
   제약을 어기는 타입 인자로는 구현을 만들지 않는다. 어셈블리 `DATA` 표에만 적힌 함수, `·helper (SB)`처럼 공백을
   둔 호출, 점이 든 패키지 경로(`example·com∕m·f`)도 살리고, 대상을 심볼 하나로 풀지 못한 어셈블리 호출·분기는 한계로
-  센다.
+  센다. 파일 안에 정의한 매크로(`INVOKE(CALL,·helper(SB))`)는 부르는 자리에서 펴서 읽고, 펴지 못한 매크로도 한계로 센다.
 - `diff`: 이름 없는 struct 안의 임베드 해제(`var V struct{ Base }` → `var V struct{ Base Base }`)를 놓치던 것. 정규
-  표기가 임베드 필드를 `(embedded) `로 표시한다.
+  표기가 임베드 필드를 `(embedded) `로 표시한다. 공개 메서드는 선언과 승격을 가리지 않고 타입의 메서드 집합으로 견준다 —
+  `struct{ error }`를 `Error()`의 직접 선언으로 바꾸면(반대도) 호환이고, 임베드가 그대로여도 `*T`의 선언이 승격 메서드를
+  가리면 breaking이다. 타입 레벨 문서도 같은 결론을 낸다.
 - `reach`·`impact --format language-traversal`: `members`가 필드 표기 문자열에서 타입을 짐작해 태그나 같은 철자의
   이름에 닿던 것. 이제 `typeRefs`(배열 길이 식의 심볼 포함)를 따라가고, 옛 문서면 `field-types-inferred:` 한계로 알린다.
 - `impact --files`: 심볼릭 링크를 거친 경로와 `--dir`을 맞추지 못하던 것, 경로로 만든 ID가 외부 패키지에 맞던 것.
@@ -304,7 +306,7 @@
 ### Changed
 
 - **Breaking**: `diff`가 더 많은 변경을 breaking으로 본다 — 모듈 밖 타입만 바뀐 서명(`func F(int)` →
-  `func F(string)`), 임베드 해제, 비공개 임베드 필드와 함께 사라진 공개 멤버(`struct{ error }` → `struct{}`), 값
+  `func F(string)`), 임베드 해제, 타입이 잃은 공개 메서드와 승격 필드(`struct{ error }` → `struct{}`), 값
   리시버가 포인터 리시버로 바뀐 메서드, 빈 struct의 변경. `diff --strict`가 전에 통과하던 변경에서 1로 끝날 수 있다.
   두 문서가 모두 `apiShapes`를 실어야 판정하고, 한쪽만 실으면 안내로 알린다.
   - 마이그레이션: 비교 기준 문서를 이 판으로 다시 수확한다.

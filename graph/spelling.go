@@ -28,7 +28,7 @@ func AbbreviatedSpelling(spelling string) bool {
 // 이름과 섞이지 않는다. 문서 표시 APIShapes와 함께 생겼다 — 없는 옛 문서의 표기에는 임베드 여부가 없다.
 const EmbeddedFieldMark = "(embedded) "
 
-// PointerMethodMark는 Vertex.Promoted에서 포인터 메서드 집합에만 있는 메서드 앞에 붙는 표지다.
+// PointerMethodMark는 Vertex.Promoted·MethodSet에서 포인터 메서드 집합에만 있는 메서드 앞에 붙는 표지다.
 const PointerMethodMark = "(*) "
 
 // WithoutEmbeddedMarks는 표기에서 임베드 표지를 뗀다 — 표지를 적지 않던 옛 문서의 표기와 견줄 때 쓴다.

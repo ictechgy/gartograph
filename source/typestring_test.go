@@ -368,7 +368,7 @@ func (Taker) Take(dep.A14) {}
 func abbreviatedEntries(doc *graph.Document) int {
 	n := 0
 	for _, v := range doc.Vertices {
-		for _, list := range [][]string{v.Fields, v.Methods, v.TypeSet, v.Satisfies, {v.Signature}} {
+		for _, list := range [][]string{v.Fields, v.Methods, v.TypeSet, v.Promoted, v.MethodSet, v.Satisfies, {v.Signature}} {
 			for _, entry := range list {
 				if strings.Contains(entry, graph.SpellingDigestMarker) {
 					n++
@@ -381,7 +381,7 @@ func abbreviatedEntries(doc *graph.Document) int {
 
 // abbreviationLimitation은 축약 항목 수 limitation 문구다.
 func abbreviationLimitation(n int) string {
-	return fmt.Sprintf("%d fields/methods/typeSet/satisfies/signature entries abbreviate a type spelling over 65536 bytes "+
+	return fmt.Sprintf("%d fields/methods/typeSet/promoted/methodSet/satisfies/signature entries abbreviate a type spelling over 65536 bytes "+
 		"as its first 256 bytes followed by …sha256: and a structural hash", n)
 }
 
@@ -422,8 +422,8 @@ func TestAbbreviatedFacts(t *testing.T) {
 			t.Fatalf("tests=%v: the anonymous interface name must abbreviate as one spelling, got %.400q",
 				tests, take.Satisfies)
 		}
-		if got := abbreviatedEntries(doc); got != 10 || !slices.Contains(doc.Limitations, abbreviationLimitation(got)) {
-			t.Fatalf("tests=%v: the limitation must count the %d abbreviated entries (want 10), got %q", tests, got, doc.Limitations)
+		if got := abbreviatedEntries(doc); got != 11 || !slices.Contains(doc.Limitations, abbreviationLimitation(got)) {
+			t.Fatalf("tests=%v: the limitation must count the %d abbreviated entries (want 11), got %q", tests, got, doc.Limitations)
 		}
 		again, err := Load(Options{Dir: dir, Level: graph.LevelSymbol, Tests: tests})
 		if err != nil {
