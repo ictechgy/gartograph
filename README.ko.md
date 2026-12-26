@@ -423,8 +423,10 @@ gartograph가 실행하는 외부 프로그램은 둘입니다. `go` 명령은 �
   `git ls-files`, `git status`, `git rev-parse`
 
 `PATH`에서 처음 찾은 `git`을 실행합니다. 5분을 넘긴 git 명령, 1분을 넘긴 `go env`, 15분을 넘긴 패키지
-로드는 멈추고(SIGTERM 뒤 강제 종료), `git`과 `go env`에서 읽는 출력에는 상한이 있습니다. 둘 다 오류이며
-일부만 읽은 답을 내지 않습니다. `go list`의 출력은 `go/packages`가 읽어 상한이 없습니다.
+로드는 멈추고(SIGTERM 뒤 강제 종료), `git`·`go env`·`go list`(128 MiB)의 출력에는 상한이 있습니다. 둘 다
+오류이며 일부만 읽은 답을 내지 않습니다. `go/packages`가 `go list`를 직접 읽고 상한을 받지 않으므로, 같은
+`go list`를 먼저 실행해 출력 크기만 잽니다. `GOPACKAGESDRIVER`는 늘 `off`입니다 — 환경 변수나 `PATH`의
+드라이버를 실행하지 않습니다.
 
 이 git 호출은 모두 분석 대상 저장소의 git 설정이 명령을 실행하지 못하게 합니다.
 
@@ -440,7 +442,8 @@ gartograph가 실행하는 외부 프로그램은 둘입니다. `go` 명령은 �
 - 서브모듈 안에서는 git을 띄우지 않습니다. `git diff`에는 `--ignore-submodules=dirty`를
   주고, index에 서브모듈이 있으면 `git status`를 아예 실행하지 않습니다(없으면
   `--ignore-submodules=all`).
-- git이 아무것도 받아 오지 못하게 합니다(`GIT_NO_LAZY_FETCH=1`, 빈 `GIT_ALLOW_PROTOCOL`).
+- git이 아무것도 받아 오지 못하게 합니다(`GIT_NO_LAZY_FETCH=1`, 빈 `GIT_ALLOW_PROTOCOL`,
+  `-c protocol.allow=never`).
   부분 clone에서 호출에 필요한 객체가 없으면 git은 그 객체를 받으려고 `git fetch`를 띄우고,
   그 fetch는 저장소 설정의 전송 명령(`remote.<이름>.uploadpack`, `core.sshCommand`, 자격 증명
   도우미)을 실행합니다. 빈 프로토콜 목록은 `GIT_NO_LAZY_FETCH`를 모르는 2.44 미만 git에서도
@@ -591,7 +594,8 @@ gartograph가 실행하는 외부 프로그램은 둘입니다. `go` 명령은 �
   밀어 넣는 함수 본문도 루트입니다. 모듈의 패키지 수준 심볼로 잇지 못한 지시문(메서드
   대상, 없는 이름)만 `limitations`에 셉니다.
 - 수확한 패키지의 Go 어셈블리 파일(`.s`)이 이름 부른 모듈 함수·변수도 살아 있다고 봅니다 — Go 코드에는 그
-  사용이 보이지 않습니다. 읽지 못한 어셈블리 파일은 `limitations`에 셉니다.
+  사용이 보이지 않습니다. 읽지 못한 어셈블리 파일과, 대상을 풀지 못하는 레지스터·메모리 호출(`CALL (R0)`)은
+  `limitations`에 셉니다.
 - `limitations`는 매 실행에서 실제로 세어 만듭니다(생략한 외부 참조 수,
   `reflect` 사용, 해석하지 못한 `//go:linkname`) — 없으면 키가 빠집니다. 생략한 참조는 출발 정점·간선
   종류·지점마다 한 번 셉니다: 호출은 `call`과 `references` 두 사실이고, `var a, b = …`는 초기화식 전체를
@@ -734,8 +738,10 @@ SHA-256(hex)으로 적습니다 — 같은 타입은 같은 항목, 다른 타�
 - `apiShapes: true`: type 정점이 `struct`(빈 struct는 `fields`로 알 수 없습니다)와 `embedded`(`fields` 중 임베드
   필드)를, 선언이 `signature`(파라미터 이름을 뺀 정규 타입)를 답니다. `diff`는 이것으로 `func F(int)` →
   `func F(string)`, 임베드 해제(`struct{ Base }` → `struct{ Base Base }`), 빈 struct의 변경을 breaking으로 봅니다.
+  타입 표기 안에서 이름 없는 struct의 임베드 필드에는 `(embedded) `를 붙입니다.
   두 문서 중 하나에만 표시가 있으면 비교하지 못한 것을 안내로 적습니다.
-- `fieldTypeRefs: true`: field 정점이 선언에서 이름 부른 모듈 타입을 `typeRefs`로 답니다. `--type-edges members`가
+- `fieldTypeRefs: true`: field 정점이 선언에서 이름 부른 모듈 타입을 `typeRefs`로 답니다(배열 길이
+  `[len(Row{})]byte`가 쓰는 심볼 포함). `--type-edges members`가
   이것을 따라가고, 옛 문서에서는 `fields`의 표기로 짐작하며 `field-types-inferred:` 한계로 알립니다.
 - `packageOwnership: true`: `external`이 빠짐없는 사실입니다. 그래서 규칙은 외부 중첩 모듈의 경로가 문서
   `module`로 시작해도 전체 import 경로로 맞춥니다.
@@ -952,8 +958,9 @@ base 결합은 isthmus `http-wrappers`의 결합 방식
 꼬리입니다. host가 동적인 문자열 URL(`"https://" + host + "/v1"`)은 그 값이 경로를 담을 수 있어 `base`이고,
 net/http의 경로만 있는 URL도 `base`지만 base 식을 잇지 않았으므로 unresolved base로 세지 않습니다. resty
 path param은 수신 클라이언트마다 따로 풉니다: 그 클라이언트나 그 요청의 `SetPathParam(s)`가 설정한
-`{name}`은 `{}`(resty가 값을 path escape해 한 세그먼트. `parseRequestURL`처럼 escape 키가 raw 키를 이김),
-raw param(`SetRawPathParam(s)`)은 `/`를 담을 수 있어 dynamic, path param이 하나도 없는 클라이언트는
+`{name}`은 `{}`(resty가 값을 path escape해 한 세그먼트),
+raw param(`SetRawPathParam(s)`)은 `/`를 담을 수 있어 dynamic(같은 키에 escape 설정이 함께 있어도 같습니다 —
+호출 순서를 보지 않으므로 덜 단정하는 쪽을 따릅니다), path param이 하나도 없는 클라이언트는
 `{name}`을 그대로 보내고(`%7Bname%7D`), 추적하지 못한 클라이언트는 `{}`로 둡니다(원문으로 두면 거짓
 `route-call-without-decl` error가 될 수 있음). 한 클라이언트의 base URL이 여럿이면 base마다 사실 하나입니다.
 동사는 API마다 고정이고, `NewRequest`·`Execute`는 계약 동사로 풀리는 문자열이어야 합니다(`""`은

@@ -516,9 +516,11 @@ GOMODCACHE` in the system temporary directory); and `git`, only for:
 
 It runs the first `git` on `PATH`. A git command that runs longer than 5
 minutes, a `go env` longer than 1 minute, or a package load longer than 15
-minutes is stopped (SIGTERM first, then killed), and the output gartograph reads
-from `git` and `go env` is capped; both are errors, never a partial answer. The
-output of `go list` is read by `go/packages` and has no cap.
+minutes is stopped (SIGTERM first, then killed), and the output of `git`,
+`go env` and `go list` (128 MiB) is capped; both are errors, never a partial
+answer. `go/packages` reads `go list` itself and offers no cap, so gartograph
+first runs the same `go list` only to measure its output. `GOPACKAGESDRIVER` is
+always `off`: a driver from the environment or `PATH` is not run.
 
 Every one of those git calls keeps the analyzed repository's git configuration
 from running commands:
@@ -536,8 +538,8 @@ from running commands:
 - It never starts git inside a submodule: `git diff` gets
   `--ignore-submodules=dirty`, and `git status` does not run at all when the
   index has a submodule (`--ignore-submodules=all` otherwise).
-- It lets git fetch nothing (`GIT_NO_LAZY_FETCH=1` and an empty
-  `GIT_ALLOW_PROTOCOL`). In a partial clone, git otherwise starts `git fetch`
+- It lets git fetch nothing (`GIT_NO_LAZY_FETCH=1`, an empty
+  `GIT_ALLOW_PROTOCOL`, and `-c protocol.allow=never`). In a partial clone, git otherwise starts `git fetch`
   for an object a call needs but the clone lacks, and that fetch runs the
   transport commands the repository configures (`remote.<name>.uploadpack`,
   `core.sshCommand`, credential helpers). The empty protocol list stops every
@@ -741,7 +743,8 @@ timeout, `ulimit`, or a container.
   unknown names) are counted in `limitations`.
 - Module functions and variables that a Go assembly file (`.s`) of a harvested
   package names are kept alive too: no Go code shows that use. An assembly file
-  that cannot be read is counted in `limitations`.
+  that cannot be read is counted in `limitations`, and so are assembly calls
+  through a register or memory (`CALL (R0)`), whose target is not resolved.
 - `limitations` is counted per run (omitted external imports/references,
   `reflect` use, unresolved `//go:linkname`, packages without type info) — absent
   means nothing to report, not a boilerplate warning. Omitted references count
@@ -884,10 +887,12 @@ did not record it":
   declarations carry `signature`, their canonical type without parameter names.
   `diff` uses them to report `func F(int)` → `func F(string)`, an unembedded
   field (`struct{ Base }` → `struct{ Base Base }`), and changes of an empty
-  struct as breaking. When only one of the two documents has the marker, `diff`
+  struct as breaking. Inside a type's text, an embedded field of an unnamed
+  struct is marked `(embedded) `. When only one of the two documents has the marker, `diff`
   says in a note what it could not compare.
 - `fieldTypeRefs: true`: field vertices carry `typeRefs`, the module types their
-  declaration names. `--type-edges members` follows these; for an older document
+  declaration names, including the symbols an array length uses
+  (`[len(Row{})]byte`). `--type-edges members` follows these; for an older document
   it infers them from the text of `fields` and says so in a
   `field-types-inferred:` limitation.
 - `packageOwnership: true`: `external` is complete, so rules match an external
@@ -1270,8 +1275,9 @@ vector); `path.Join` cleans its arguments the same way and a leading value is a
 not counted as an unresolved base (no base expression was joined). resty path
 params are resolved per receiving client: `{name}` becomes `{}` when a
 `SetPathParam(s)` on that client or its requests sets it (resty path-escapes the
-value, one segment; an escaped key wins over raw keys, as in `parseRequestURL`),
-a raw param (`SetRawPathParam(s)`) may contain `/` and makes the call dynamic, a
+value, one segment), a raw param (`SetRawPathParam(s)`) may contain `/` and makes
+the call dynamic, also when the same key has an escaped setting (the analysis
+ignores call order, so it takes the reading that claims less), a
 client with no path params sends `{name}` literally (`%7Bname%7D`), and an
 untraceable client leaves `{name}` as `{}` (a literal would risk a false
 `route-call-without-decl` error). Several base URLs for one client give one fact
