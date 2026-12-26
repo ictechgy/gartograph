@@ -425,7 +425,8 @@ gartograph가 실행하는 외부 프로그램은 둘입니다. `go` 명령은 �
 `PATH`에서 처음 찾은 `git`을 실행합니다. 5분을 넘긴 git 명령, 1분을 넘긴 `go env`, 15분을 넘긴 패키지
 로드는 멈추고(SIGTERM 뒤 강제 종료), `git`·`go env`·`go list`(128 MiB)의 출력에는 상한이 있습니다. 둘 다
 오류이며 일부만 읽은 답을 내지 않습니다. `go/packages`가 `go list`를 직접 읽고 상한을 받지 않으므로, 같은
-`go list`를 먼저 실행해 출력 크기만 잽니다. `GOPACKAGESDRIVER`는 늘 `off`입니다 — 환경 변수나 `PATH`의
+`go list` 질의들을 먼저 실행해 출력 크기만 잽니다. `go list` 상한과 패키지 로드 기한은 명령 하나가 아니라 적재
+전체에 걸립니다. `GOPACKAGESDRIVER`는 늘 `off`입니다 — 환경 변수나 `PATH`의
 드라이버를 실행하지 않습니다.
 
 이 git 호출은 모두 분석 대상 저장소의 git 설정이 명령을 실행하지 못하게 합니다.
@@ -594,8 +595,8 @@ gartograph가 실행하는 외부 프로그램은 둘입니다. `go` 명령은 �
   밀어 넣는 함수 본문도 루트입니다. 모듈의 패키지 수준 심볼로 잇지 못한 지시문(메서드
   대상, 없는 이름)만 `limitations`에 셉니다.
 - 수확한 패키지의 Go 어셈블리 파일(`.s`)이 이름 부른 모듈 함수·변수도 살아 있다고 봅니다 — Go 코드에는 그
-  사용이 보이지 않습니다. 읽지 못한 어셈블리 파일과, 대상을 풀지 못하는 레지스터·메모리 호출(`CALL (R0)`)은
-  `limitations`에 셉니다.
+  사용이 보이지 않습니다. 읽지 못한 어셈블리 파일과, 대상이 심볼 하나가 아닌 호출·분기(레지스터,
+  메모리 `CALL (R0)`, 매크로 이름)는 `limitations`에 셉니다.
 - `limitations`는 매 실행에서 실제로 세어 만듭니다(생략한 외부 참조 수,
   `reflect` 사용, 해석하지 못한 `//go:linkname`) — 없으면 키가 빠집니다. 생략한 참조는 출발 정점·간선
   종류·지점마다 한 번 셉니다: 호출은 `call`과 `references` 두 사실이고, `var a, b = …`는 초기화식 전체를
@@ -736,8 +737,10 @@ SHA-256(hex)으로 적습니다 — 같은 타입은 같은 항목, 다른 타�
 문서 표시 셋은 "수확했는데 없다"와 "기록하지 않은 옛 문서다"를 가릅니다.
 
 - `apiShapes: true`: type 정점이 `struct`(빈 struct는 `fields`로 알 수 없습니다)와 `embedded`(`fields` 중 임베드
-  필드)를, 선언이 `signature`(파라미터 이름을 뺀 정규 타입)를 답니다. `diff`는 이것으로 `func F(int)` →
-  `func F(string)`, 임베드 해제(`struct{ Base }` → `struct{ Base Base }`), 빈 struct의 변경을 breaking으로 봅니다.
+  필드), `promoted`(임베드 필드에서 승격한 공개 필드·메서드, `*T`에만 있는 메서드에는 `(*) `)를, 메서드가
+  `pointerReceiver`를, 선언이 `signature`(파라미터 이름을 뺀 정규 타입)를 답니다. `diff`는 이것으로 `func F(int)` →
+  `func F(string)`, 임베드 해제(`struct{ Base }` → `struct{ Base Base }`), 비공개 임베드 필드와 함께 사라진 공개
+  멤버(`struct{ error }` → `struct{}`), 값 리시버가 포인터 리시버로 바뀐 메서드, 빈 struct의 변경을 breaking으로 봅니다.
   타입 표기 안에서 이름 없는 struct의 임베드 필드에는 `(embedded) `를 붙입니다.
   두 문서 중 하나에만 표시가 있으면 비교하지 못한 것을 안내로 적습니다.
 - `fieldTypeRefs: true`: field 정점이 선언에서 이름 부른 모듈 타입을 `typeRefs`로 답니다(배열 길이

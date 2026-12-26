@@ -518,9 +518,10 @@ It runs the first `git` on `PATH`. A git command that runs longer than 5
 minutes, a `go env` longer than 1 minute, or a package load longer than 15
 minutes is stopped (SIGTERM first, then killed), and the output of `git`,
 `go env` and `go list` (128 MiB) is capped; both are errors, never a partial
-answer. `go/packages` reads `go list` itself and offers no cap, so gartograph
-first runs the same `go list` only to measure its output. `GOPACKAGESDRIVER` is
-always `off`: a driver from the environment or `PATH` is not run.
+answer. The `go list` cap and the package load limit each cover the whole load,
+not one command. `go/packages` reads `go list` itself and offers no cap, so
+gartograph first runs the same `go list` queries only to measure their output.
+`GOPACKAGESDRIVER` is always `off`: a driver from the environment or `PATH` is not run.
 
 Every one of those git calls keeps the analyzed repository's git configuration
 from running commands:
@@ -743,8 +744,9 @@ timeout, `ulimit`, or a container.
   unknown names) are counted in `limitations`.
 - Module functions and variables that a Go assembly file (`.s`) of a harvested
   package names are kept alive too: no Go code shows that use. An assembly file
-  that cannot be read is counted in `limitations`, and so are assembly calls
-  through a register or memory (`CALL (R0)`), whose target is not resolved.
+  that cannot be read is counted in `limitations`, and so are assembly calls and
+  jumps whose target is not one symbol: a register, memory (`CALL (R0)`), or a
+  macro name.
 - `limitations` is counted per run (omitted external imports/references,
   `reflect` use, unresolved `//go:linkname`, packages without type info) — absent
   means nothing to report, not a boilerplate warning. Omitted references count
@@ -883,11 +885,15 @@ Three document markers tell "harvested, and absent" from "an older document that
 did not record it":
 
 - `apiShapes: true`: type vertices carry `struct` (an empty struct has no
-  `fields` to show it) and `embedded` (which `fields` are embedded), and
+  `fields` to show it), `embedded` (which `fields` are embedded), and
+  `promoted` (the exported fields and methods its embedded fields promote;
+  `(*) ` marks a method only `*T` has), methods carry `pointerReceiver`, and
   declarations carry `signature`, their canonical type without parameter names.
   `diff` uses them to report `func F(int)` → `func F(string)`, an unembedded
-  field (`struct{ Base }` → `struct{ Base Base }`), and changes of an empty
-  struct as breaking. Inside a type's text, an embedded field of an unnamed
+  field (`struct{ Base }` → `struct{ Base Base }`), exported members lost with
+  an unexported embedded field (`struct{ error }` → `struct{}`), a value
+  receiver that became a pointer receiver, and changes of an empty struct as
+  breaking. Inside a type's text, an embedded field of an unnamed
   struct is marked `(embedded) `. When only one of the two documents has the marker, `diff`
   says in a note what it could not compare.
 - `fieldTypeRefs: true`: field vertices carry `typeRefs`, the module types their

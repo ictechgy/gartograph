@@ -8,7 +8,7 @@
 
 - `schema --tags`·`--goos`·`--goarch`: 다른 수확 명령과 같은 빌드 범위를 받는다. 빌드 제약으로 빠진 파일은
   `unparsed-sources:`로 센다.
-- 그래프 문서: type 정점의 `struct`·`embedded`, 선언의 `signature`(파라미터 이름을 뺀 정규 타입), field 정점의
+- 그래프 문서: type 정점의 `struct`·`embedded`·`promoted`, method 정점의 `pointerReceiver`, 선언의 `signature`(파라미터 이름을 뺀 정규 타입), field 정점의
   `typeRefs`와 문서 표시 `apiShapes`·`fieldTypeRefs`·`packageOwnership`. 표시가 없는 옛 문서에서 부재는 "몰랐다"다.
 - `bridges`·`schema --generated-at TS`: bridge-facts 문서의 `generatedAt`(계약상 추출 시각, 기본 지금)을 고정한다.
   `routes`·`reach`와 같은 문법(RFC 3339, 문서에는 UTC 밀리초 `2026-09-30T00:00:00.000Z`)이고, 틀린 값은 스캔과
@@ -23,10 +23,12 @@
 - `routes --role server`: 라우터 값이 함수 값·반환·필드·`StripPrefix`·미들웨어로 흘러가 접두사를 증명할 수 없는데도
   전체 경로를 확정하던 것. 이제 따라가거나, 따라가지 못하면 `pathAnchor: "base"`·dynamic으로 낮춘다. 요청 경로를
   고치는 구조체 미들웨어, 요청의 얕은 복사(`WithContext`)로 고친 URL, struct·슬라이스·맵·채널·반환값에 담겨 나간
-  라우터도 같다.
+  라우터도 같다. 인자 전부를 다중 결과 호출로 받은 등록(`m.HandleFunc(parts())`)은
+  `route-coverage:`로 센다.
 - `routes --role client`: 별칭이나 도우미 함수로 고친 `*url.URL`·바이트 슬라이스를 옛 경로로 확정하던 것, resty
   설정이 다른 요청으로 새던 것, 분기 안에서만 정한 base URL을 유일한 base로 보던 것, `String()`이 있는 상수와
-  문자 변환을 원시 값으로 찍던 것. 역참조(`(*v).Path`)·승격 필드·`append`를 거친 URL 쓰기를 따라가고, 저장해 둔 resty
+  문자 변환을 원시 값으로 찍던 것. 역참조(`(*v).Path`)·승격 필드·`append`를 거친 URL 쓰기와 잘라 낸 슬라이스의 `append`·`Read`로 덮어쓴
+  바이트를 따라가고, 저장해 둔 resty
   요청은 설정을 공유하며, 다른 클라이언트나 조건부 도우미의 base 설정은 미설정 갈래를 지우지 않는다. 래퍼 선언은 이름 대신 타입 객체로 맞춘다.
 - `schema`: `FOR UPDATE`·`ON DUPLICATE KEY UPDATE`·트리거·외래 키의 UPDATE 뒤 단어, 준비된 문장의 바인드 값을 테이블로
   내던 것. 겹친 인용 부호·달러 인용·역슬래시·배열 첨자를 어휘 단계에서 구분하고, 역슬래시 해석이 갈리면 공통
@@ -36,8 +38,9 @@
   struct·함수 안 타입·제네릭 인스턴스의 구현을 놓치던 것, 별칭 포인터로 승격한 필드와 어셈블리(`.s`)만 부르는
   함수를 unreachable로 내던 것, 타입 파라미터 제약의 의존이 빠지던 것. `--deps`가 외부 메서드를, `init`이라는
   이름의 메서드가 초기화 루트를 만들지 않는다. 구현이 타입 인자에 달린 관계는 후보(`candidate`)로 싣고,
-  제약을 어기는 타입 인자로는 구현을 만들지 않는다. 어셈블리 `DATA` 표에만 적힌 함수도 살리고, 레지스터·메모리를
-  거친 어셈블리 호출은 한계로 센다.
+  제약을 어기는 타입 인자로는 구현을 만들지 않는다. 어셈블리 `DATA` 표에만 적힌 함수, `·helper (SB)`처럼 공백을
+  둔 호출, 점이 든 패키지 경로(`example·com∕m·f`)도 살리고, 대상을 심볼 하나로 풀지 못한 어셈블리 호출·분기는 한계로
+  센다.
 - `diff`: 이름 없는 struct 안의 임베드 해제(`var V struct{ Base }` → `var V struct{ Base Base }`)를 놓치던 것. 정규
   표기가 임베드 필드를 `(embedded) `로 표시한다.
 - `reach`·`impact --format language-traversal`: `members`가 필드 표기 문자열에서 타입을 짐작해 태그나 같은 철자의
@@ -282,7 +285,8 @@
   - 영향: `GIT_CONFIG_COUNT`·`GIT_CONFIG_PARAMETERS`·`GIT_CONFIG_GLOBAL`로 준 설정도 쓰이지 않는다. 필요한
     `safe.directory`는 자신의 git 설정 파일에 둔다.
 - 자식 프로세스에 기한(git 5분, `go env` 1분, 패키지 로드 15분)을, git·`go env`·`go list`(128 MiB)의 출력에 상한을
-  건다. `go list`는 `go/packages`가 직접 읽으므로 같은 명령을 먼저 실행해 크기만 잰다(메타데이터를 한 번 더 읽는다).
+  건다. `go list`는 `go/packages`가 직접 읽으므로 같은 질의를 먼저 실행해 크기만 잰다(메타데이터를 한 번 더 읽는다).
+  상한과 기한은 `file=` 패턴의 추가 질의까지 적재 전체가 나눠 쓴다.
 - git 호출에 `-c protocol.allow=never`를 더한다.
 - `impact --base/--head`: git 설정의 `include`가 표준 입력·장치·파이프를 가리키면 거부한다.
 - `bridges`: 프로젝트 밖을 가리키는 `.go` 링크, 일반 파일이 아닌 것, 16 MiB를 넘는 파일을 읽지 않고
@@ -300,7 +304,8 @@
 ### Changed
 
 - **Breaking**: `diff`가 더 많은 변경을 breaking으로 본다 — 모듈 밖 타입만 바뀐 서명(`func F(int)` →
-  `func F(string)`), 임베드 해제, 빈 struct의 변경. `diff --strict`가 전에 통과하던 변경에서 1로 끝날 수 있다.
+  `func F(string)`), 임베드 해제, 비공개 임베드 필드와 함께 사라진 공개 멤버(`struct{ error }` → `struct{}`), 값
+  리시버가 포인터 리시버로 바뀐 메서드, 빈 struct의 변경. `diff --strict`가 전에 통과하던 변경에서 1로 끝날 수 있다.
   두 문서가 모두 `apiShapes`를 실어야 판정하고, 한쪽만 실으면 안내로 알린다.
   - 마이그레이션: 비교 기준 문서를 이 판으로 다시 수확한다.
 - **Breaking**: `GOPACKAGESDRIVER`를 따르지 않는다(늘 `off`). 드라이버는 출력 상한과 툴체인 규칙을 지나지 않는 임의
