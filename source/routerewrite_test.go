@@ -78,6 +78,8 @@ func TestFuncMiddlewareCopies(t *testing.T) {
 func TestRoutersEscapeInContainers(t *testing.T) {
 	const box = "\ntype Box struct{ M http.Handler }\n"
 	const mux = "\tm := http.NewServeMux()\n\tm.HandleFunc(\"GET /a\", h)\n"
+	const inner = "\ntype inner struct{ M http.Handler }\n\ntype Box struct{ inner }\n\n"
+	const build = "\nfunc build() (Box, error) {\n" + mux + "\treturn Box{M: m}, nil\n}\n"
 	base := []string{"GET /a base"}
 	runRouteCases(t, httpHeader, []routeCase{
 		{name: "struct", want: base, unresolved: true, body: box + "func F(send func(Box)) {\n" + mux + "\tsend(Box{M: m})\n}"},
@@ -95,7 +97,41 @@ func TestRoutersEscapeInContainers(t *testing.T) {
 		{name: "tuple argument", want: base, unresolved: true, body: "\nfunc F(send func(http.Handler, int)) { send(build()) }\n\nfunc build() (http.Handler, int) {\n" + mux + "\treturn m, 0\n}"},
 		{name: "tuple parameters", want: []string{"GET /a root"}, body: "\nfunc F() { serve(build()) }\n\nfunc serve(n int, m http.Handler) { http.ListenAndServe(\":80\", m) }\n\nfunc build() (int, http.Handler) {\n" + mux + "\treturn 0, m\n}"},
 		{name: "channel", want: base, unresolved: true, body: box + "func F(out chan Box) {\n" + mux + "\tout <- Box{M: m}\n}"},
+		{name: "promoted from an unexported struct", want: base, unresolved: true, body: inner + "func F() (b Box) {\n" + mux + "\tb.M = m\n\treturn\n}"},
+		{name: "promoted through a pointer", want: base, unresolved: true, body: "\ntype inner struct{ M http.Handler }\n\ntype Box struct{ *inner }\n\nfunc F(send func(Box)) {\n" + mux + "\tsend(Box{&inner{M: m}})\n}"},
+		{name: "unexported field", want: []string{"GET /a root"}, body: "\ntype inner struct{ M http.Handler }\n\ntype Box struct{ in inner }\n\nfunc F() (b Box) {\n" + mux + "\tb.in.M = m\n\treturn\n}"},
+		{name: "tuple into a module function", want: []string{"GET /a root"}, body: box + build + "\nfunc F() { serve(build()) }\n\nfunc serve(b Box, e error) { http.ListenAndServe(\":80\", b.M) }"},
+		{name: "tuple into a stored module function", want: []string{"GET /a root"}, body: box + build + "\nfunc F() { run := serve; run(build()) }\n\nfunc serve(b Box, e error) { http.ListenAndServe(\":80\", b.M) }"},
+		{name: "tuple into an interface", want: base, unresolved: true, body: box + build + "\nfunc F() { keep(build()) }\n\nfunc keep(v any, e error) {}"},
 		{name: "used in the module", want: []string{"GET /a root"}, body: box + "func F() {\n" + mux + "\tb := Box{M: m}\n\thttp.ListenAndServe(\":80\", b.M)\n}"},
+	})
+}
+
+// TestTupleReceivers는 메서드 식에 다중 결과를 넘길 때, 식을 변수에 담았다 불러도 첫 결과를 리시버로 읽는지 본다.
+func TestTupleReceivers(t *testing.T) {
+	const fixture = `
+type S struct{}
+
+func (S) mount(a, b *http.ServeMux) {
+	root := http.NewServeMux()
+	root.Handle("/one/", http.StripPrefix("/one", a))
+	root.Handle("/two/", http.StripPrefix("/two", b))
+	http.ListenAndServe(":80", root)
+}
+
+func parts() (S, *http.ServeMux, *http.ServeMux) {
+	a, b := http.NewServeMux(), http.NewServeMux()
+	a.HandleFunc("GET /a", h)
+	b.HandleFunc("GET /b", h)
+	return S{}, a, b
+}
+
+`
+	want := []string{"GET /one/a root", "GET /two/b root"}
+	runRouteCases(t, httpHeader, []routeCase{
+		{name: "direct", want: want, body: fixture + "func F() { S.mount(parts()) }"},
+		{name: "variable", want: want, body: fixture + "func F() { mount := S.mount; mount(parts()) }"},
+		{name: "variable of a variable", want: want, body: fixture + "func F() { mount := S.mount; again := mount; again(parts()) }"},
 	})
 }
 
@@ -146,6 +182,7 @@ func F() { e := echo.New(); e.GET(pair()) }
 		want         []string
 	}{
 		{name: "method expression", source: httpHeader + mux + "func F() { m := http.NewServeMux(); (*http.ServeMux).HandleFunc(parts(m)) }"},
+		{name: "stored method expression", source: httpHeader + mux + "func F() { m := http.NewServeMux(); handle := (*http.ServeMux).HandleFunc; handle(parts(m)) }"},
 		{name: "bound method", source: httpHeader + mux + "func F() { m := http.NewServeMux(); m.HandleFunc(pair()) }"},
 		{name: "package function", source: httpHeader + mux + "func F() { http.HandleFunc(pair()) }"},
 		{name: "mounted router", source: httpHeader + sub + "func F() { m := http.NewServeMux(); m.Handle(parts()) }", want: []string{"GET /api/inner base"}},

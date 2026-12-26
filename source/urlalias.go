@@ -136,6 +136,8 @@ func (idx *valueIndex) observeReference(g *refGraph, info *types.Info, n ast.Nod
 		idx.literalReferences(g, info, node)
 	case *ast.CallExpr:
 		idx.callReferences(g, info, node)
+	case *ast.SelectorExpr:
+		idx.boundReceiver(g, info, node)
 	case *ast.FuncDecl:
 		if fn, ok := info.Defs[node.Name].(*types.Func); ok && node.Body != nil {
 			idx.returnReferences(g, info, fn, node.Body)
@@ -290,7 +292,7 @@ func (idx *valueIndex) literalReferences(g *refGraph, info *types.Info, lit *ast
 	}
 }
 
-// callReferences는 호출 인자로 넘어간 참조 값과, 포인터 리시버 메서드가 암묵적으로 주소를 꺼낸 변수를 적는다.
+// callReferences는 호출 인자로 넘어간 참조 값을 적는다. 묶인 리시버는 boundReceiver가 본다.
 func (idx *valueIndex) callReferences(g *refGraph, info *types.Info, call *ast.CallExpr) {
 	if tv, ok := info.Types[call.Fun]; ok && tv.IsType() {
 		return
@@ -315,10 +317,9 @@ func (idx *valueIndex) callReferences(g *refGraph, info *types.Info, call *ast.C
 			return
 		}
 	}
-	idx.markImplicitAddress(info, call)
 	target := idx.resolveCall(info, call)
-	if target.fn != nil && funcKey(target.fn) == "net/url.URL.UnmarshalBinary" {
-		idx.unmarshalsURL(g, info, call, target.recv)
+	if target.receiverFirst() && isURLUnmarshal(target.fn) {
+		idx.unmarshalsURL(g, info, target.selection, target.recv)
 	}
 	tracked := target.lit != nil || (target.fn != nil && idx.bodies[target.fn])
 	if target.tuple {
@@ -331,7 +332,7 @@ func (idx *valueIndex) callReferences(g *refGraph, info *types.Info, call *ast.C
 			continue
 		}
 		if !tracked {
-			if !readsOnly(target.fn) || (writesText(target.fn) && !isURLPointer(info.TypeOf(arg))) {
+			if mutatesArgument(target.fn, i, info.TypeOf(arg)) {
 				g.mutate(src)
 			}
 			continue
@@ -349,22 +350,41 @@ func (idx *valueIndex) callReferences(g *refGraph, info *types.Info, call *ast.C
 	}
 }
 
-// unmarshalsURL은 받은 URL을 통째로 바꾸는 UnmarshalBinary의 수신자를 적는다. 필드 쓰기와 같이 `(*v)`와 임베드한
-// *url.URL을 거친 수신자도 같은 URL이고, url.URL 값 변수면 그 변수가 바뀐다.
-func (idx *valueIndex) unmarshalsURL(g *refGraph, info *types.Info, call *ast.CallExpr, recv ast.Expr) {
-	if recv == nil {
+// isURLUnmarshal은 받은 URL을 통째로 바꾸는 UnmarshalBinary인지 본다.
+func isURLUnmarshal(fn *types.Func) bool {
+	return fn != nil && funcKey(fn) == "net/url.URL.UnmarshalBinary"
+}
+
+// boundReceiver는 메서드 값이 묶은 리시버의 쓰기를 적는다. 바로 부르든(`h.UnmarshalBinary(data)`) 변수나 콜백으로
+// 넘겼다가 부르든 같은 리시버를 고치므로 부르는 자리가 아니라 묶는 자리에서 본다.
+func (idx *valueIndex) boundReceiver(g *refGraph, info *types.Info, sel *ast.SelectorExpr) {
+	s := info.Selections[sel]
+	if s == nil || s.Kind() != types.MethodVal {
 		return
 	}
-	if sel, ok := calledExpr(call).(*ast.SelectorExpr); ok {
-		if s := info.Selections[sel]; s != nil && s.Kind() == types.MethodVal {
-			if embedded := embeddedOwner(s); embedded != nil {
-				if isReferenceType(embedded.Type()) {
-					g.mutate(embedded.Origin())
-				}
-				idx.markUnknown(info, recv)
-				return
-			}
+	fn, ok := s.Obj().(*types.Func)
+	if !ok {
+		return
+	}
+	if isURLUnmarshal(fn) {
+		idx.unmarshalsURL(g, info, s, sel.X)
+	}
+	idx.markImplicitAddress(info, sel, s, fn)
+}
+
+// unmarshalsURL은 UnmarshalBinary의 수신자를 적는다. s는 메서드를 고른 선택이다. 필드 쓰기와 같이 `(*v)`와 임베드한
+// *url.URL을 거친 수신자도 같은 URL이고, url.URL 값 변수면 그 변수가 바뀐다. 리시버를 식으로 나눌 수 없으면(다중 결과)
+// recv가 nil이고, 그때도 거친 임베드 필드는 안다.
+func (idx *valueIndex) unmarshalsURL(g *refGraph, info *types.Info, s *types.Selection, recv ast.Expr) {
+	if embedded := embeddedOwner(s); embedded != nil {
+		if isReferenceType(embedded.Type()) {
+			g.mutate(embedded.Origin())
 		}
+		idx.markUnknown(info, recv)
+		return
+	}
+	if recv == nil {
+		return
 	}
 	if ref := idx.pointerRef(info, recv); ref != nil {
 		g.mutate(ref)
@@ -422,14 +442,17 @@ func (idx *valueIndex) tupleReferences(g *refGraph, info *types.Info, call *ast.
 		return
 	}
 	source := idx.resolveCall(info, inner)
-	if source.fn == nil || !idx.bodies[source.fn] || (!tracked && readsOnly(target.fn) && !writesText(target.fn)) {
+	if source.fn == nil || !idx.bodies[source.fn] {
 		return
 	}
 	shift := 0
-	if isMethodExpression(info, call) {
+	if target.receiverFirst() {
 		shift = 1
 	}
 	for i := range source.sig.Results().Len() {
+		if !tracked && !mutatesArgument(target.fn, i-shift, source.sig.Results().At(i).Type()) {
+			continue
+		}
 		var dst any
 		if param := fixedParam(target.sig, i-shift); tracked && param != nil && isReferenceType(param.Type()) {
 			dst = param
@@ -446,19 +469,10 @@ func fixedParam(sig *types.Signature, i int) *types.Var {
 	return sig.Params().At(i)
 }
 
-// markImplicitAddress는 주소를 꺼낼 수 있는 값에 포인터 리시버 메서드를 부른 자리(`p.Set(…)`)를 모르는 쓰기로 본다.
-// url.URL의 메서드는 값을 고치지 않는다(UnmarshalBinary는 callReferences가 본다).
-func (idx *valueIndex) markImplicitAddress(info *types.Info, call *ast.CallExpr) {
-	sel, ok := unparen(call.Fun).(*ast.SelectorExpr)
-	if !ok {
-		return
-	}
-	s := info.Selections[sel]
-	if s == nil || s.Kind() != types.MethodVal || typeKey(s.Recv()) == "net/url.URL" {
-		return
-	}
-	fn, ok := s.Obj().(*types.Func)
-	if !ok || fn.Signature().Recv() == nil {
+// markImplicitAddress는 주소를 꺼낼 수 있는 값에 포인터 리시버 메서드를 묶은 자리(`p.Set(…)`, `f := p.Set`)를 모르는
+// 쓰기로 본다. url.URL의 메서드는 값을 고치지 않는다(UnmarshalBinary는 unmarshalsURL이 본다).
+func (idx *valueIndex) markImplicitAddress(info *types.Info, sel *ast.SelectorExpr, s *types.Selection, fn *types.Func) {
+	if typeKey(s.Recv()) == "net/url.URL" || fn.Signature().Recv() == nil {
 		return
 	}
 	_, wantsPointer := types.Unalias(fn.Signature().Recv().Type()).(*types.Pointer)
@@ -522,7 +536,12 @@ func (idx *valueIndex) refOf(info *types.Info, expr ast.Expr) any {
 				expr = e.Args[0]
 				continue
 			}
-			if target := idx.resolveCall(info, e); target.fn != nil && idx.bodies[target.fn] {
+			target := idx.resolveCall(info, e)
+			if trimsBytes(target.fn) && len(target.args) > 0 {
+				expr = target.args[0]
+				continue
+			}
+			if target.fn != nil && idx.bodies[target.fn] {
 				return resultRef{fn: target.fn}
 			}
 		}
@@ -586,6 +605,21 @@ func isTextUnit(t types.Type) bool {
 var readOnlyPackages = map[string]bool{
 	"fmt": true, "log": true, "log/slog": true, "errors": true, "strings": true, "net/url": true,
 	"net/http": true, "net/http/httputil": true, "net/http/cookiejar": true, "encoding/json": true,
+	"bytes": true, "strconv": true,
+}
+
+// sharesBytes는 받은 바이트와 배열을 함께 쓰는 값을 돌려주면서 그 결과를 이름으로 잇지 못하는 bytes 함수다. 결과의 원소로
+// 원래 바이트를 고칠 수 있어 읽기 전용으로 보지 않는다. 한 조각을 돌려주는 Trim 계열은 trimsBytes가 잇는다.
+var sharesBytes = map[string]bool{
+	"NewBuffer": true, "Cut": true, "CutPrefix": true, "CutSuffix": true, "Split": true, "SplitN": true,
+	"SplitAfter": true, "SplitAfterN": true, "Fields": true, "FieldsFunc": true, "Lines": true, "SplitSeq": true,
+	"SplitAfterSeq": true, "FieldsSeq": true, "FieldsFuncSeq": true,
+}
+
+// trimsBytes는 첫 인자를 잘라 낸 슬라이스를 그대로 돌려주는 bytes.Trim 계열인지 본다.
+func trimsBytes(fn *types.Func) bool {
+	return fn != nil && fn.Pkg() != nil && fn.Pkg().Path() == "bytes" && fn.Signature().Recv() == nil &&
+		strings.HasPrefix(fn.Name(), "Trim")
 }
 
 // readsOnly는 모듈 밖 함수가 인자를 읽기만 하는지 본다. json.Unmarshal류는 `&u`로 받으므로 따로 모르는 쓰기가 된다.
@@ -593,11 +627,19 @@ func readsOnly(fn *types.Func) bool {
 	if fn == nil || fn.Pkg() == nil || !readOnlyPackages[fn.Pkg().Path()] {
 		return false
 	}
+	if fn.Pkg().Path() == "bytes" && fn.Signature().Recv() == nil && sharesBytes[fn.Name()] {
+		return false
+	}
 	return !strings.HasPrefix(fn.Name(), "Unmarshal")
 }
 
-// writesText는 읽기만 하는 패키지의 함수 가운데 받은 바이트 슬라이스에 써넣는 것인지 본다: Reader의 Read 계열과,
-// 파라미터 슬라이스 뒤에 붙이는 Append 계열(`fmt.Appendf(b[:0], …)`).
-func writesText(fn *types.Func) bool {
-	return fn != nil && (strings.HasPrefix(fn.Name(), "Read") || strings.HasPrefix(fn.Name(), "Append"))
+// mutatesArgument는 모듈 밖 함수가 타입이 t인 i번째 논리 인자(리시버면 -1)의 내용을 고칠 수 있는지 본다.
+func mutatesArgument(fn *types.Func, i int, t types.Type) bool {
+	return !readsOnly(fn) || (writesText(fn, i) && !isURLPointer(t))
+}
+
+// writesText는 읽기만 하는 패키지의 함수 가운데 i번째 인자로 받은 바이트 슬라이스에 써넣는 것인지 본다: Reader의 Read
+// 계열과, 첫 인자 뒤에 붙이는 Append 계열(`fmt.Appendf(b[:0], …)`)이다. Append의 나머지 인자는 읽기만 한다.
+func writesText(fn *types.Func, i int) bool {
+	return strings.HasPrefix(fn.Name(), "Read") || (i == 0 && strings.HasPrefix(fn.Name(), "Append"))
 }

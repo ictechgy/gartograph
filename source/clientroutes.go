@@ -438,16 +438,6 @@ func (s *clientScan) scanCall(p *packages.Package, owner string, call *ast.CallE
 	}
 }
 
-// isMethodExpression은 `T.M(recv, …)`처럼 리시버가 첫 인자인 호출인지 본다.
-func isMethodExpression(info *types.Info, call *ast.CallExpr) bool {
-	sel, ok := calledExpr(call).(*ast.SelectorExpr)
-	if !ok {
-		return false
-	}
-	s := info.Selections[sel]
-	return s != nil && s.Kind() == types.MethodExpr
-}
-
 // scanComposite는 생성자 래퍼 리터럴과 net/http Request 리터럴(모델링하지 않은 요청)을 찾는다.
 func (s *clientScan) scanComposite(p *packages.Package, owner string, lit *ast.CompositeLit) {
 	info := p.TypesInfo

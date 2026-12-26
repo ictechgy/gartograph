@@ -19,6 +19,9 @@ type callTarget struct {
 	// recv는 묶인 리시버 식이다. 패키지 함수·함수 리터럴이면 nil이다.
 	recv ast.Expr
 	args []ast.Expr
+	// selection은 함수를 고른 메서드 값·식의 선택이다(함수 이름이나 리터럴이면 nil). 함수 값 변수를 거쳐도 남아, 첫 인자가
+	// 리시버인지와 어떤 임베드 필드를 거쳤는지를 부르는 식의 모양과 상관없이 안다.
+	selection *types.Selection
 	// tuple은 다중 결과 호출 하나를 인자 전부로 넘겨(`f(pair())`) 인자를 식으로 나눌 수 없다는 표시다. args에는 그 호출
 	// 하나만 있다(메서드 식이면 비어 있다).
 	tuple bool
@@ -26,6 +29,11 @@ type callTarget struct {
 
 // resolved는 대상을 찾았는지다.
 func (t callTarget) resolved() bool { return t.fn != nil || t.lit != nil }
+
+// receiverFirst는 메서드 식이라 첫 인자(다중 결과면 첫 결과)가 리시버인지다.
+func (t callTarget) receiverFirst() bool {
+	return t.selection != nil && t.selection.Kind() == types.MethodExpr
+}
 
 // key는 결과 칸을 찾는 키다(함수 객체나 함수 리터럴).
 func (t callTarget) key() any {
@@ -46,8 +54,8 @@ func (idx *valueIndex) resolveCall(info *types.Info, call *ast.CallExpr) callTar
 	if fn := calleeFunc(info, call); fn != nil {
 		target := callTarget{fn: fn, sig: fn.Signature(), args: call.Args, tuple: passesTuple(info, call)}
 		if sel, ok := calledExpr(call).(*ast.SelectorExpr); ok && fn.Signature().Recv() != nil {
-			target.recv = sel.X
-			if isMethodExpression(info, call) {
+			target.recv, target.selection = sel.X, info.Selections[sel]
+			if target.receiverFirst() {
 				return target.shifted()
 			}
 		}
@@ -62,7 +70,7 @@ func (idx *valueIndex) resolveCall(info *types.Info, call *ast.CallExpr) callTar
 		return target
 	}
 	target.args, target.tuple = call.Args, passesTuple(info, call)
-	if target.recv == nil && target.fn != nil && target.fn.Signature().Recv() != nil && idx.isMethodExprValue(info, call.Fun) {
+	if target.receiverFirst() {
 		return target.shifted()
 	}
 	return target
@@ -80,7 +88,7 @@ func passesTuple(info *types.Info, call *ast.CallExpr) bool {
 // shifted는 메서드 식 호출의 첫 인자를 리시버로 옮긴다. 인자를 나눌 수 없으면 리시버도 나머지도 모른다.
 func (t callTarget) shifted() callTarget {
 	if t.tuple {
-		t.args = nil
+		t.recv, t.args = nil, nil
 		return t
 	}
 	if len(t.args) == 0 {
@@ -123,8 +131,9 @@ func (idx *valueIndex) funcValue(info *types.Info, expr ast.Expr) callTarget {
 		case *ast.Ident, *ast.SelectorExpr, *ast.IndexExpr, *ast.IndexListExpr:
 			if fn := referencedFunc(info, e); fn != nil {
 				target := callTarget{fn: fn, sig: fn.Signature()}
-				if sel, ok := stripInstance(e).(*ast.SelectorExpr); ok && info == home {
-					if s := info.Selections[sel]; s != nil && s.Kind() == types.MethodVal {
+				if sel, ok := stripInstance(e).(*ast.SelectorExpr); ok {
+					target.selection = info.Selections[sel]
+					if info == home && target.selection != nil && target.selection.Kind() == types.MethodVal {
 						target.recv = sel.X
 					}
 				}
@@ -151,23 +160,6 @@ func (idx *valueIndex) returnedLiteral(info *types.Info, expr ast.Expr) (assigne
 	}
 	value, ok := idx.curried[calleeFunc(info, call)]
 	return value, ok
-}
-
-// isMethodExprValue는 함수 값 변수가 결국 메서드 식(`g := (*chi.Mux).Get`)을 담는지 본다.
-func (idx *valueIndex) isMethodExprValue(info *types.Info, expr ast.Expr) bool {
-	for range maxFuncAliases {
-		if sel, ok := stripInstance(expr).(*ast.SelectorExpr); ok {
-			if s := info.Selections[sel]; s != nil && s.Kind() != types.FieldVal {
-				return s.Kind() == types.MethodExpr
-			}
-		}
-		next, ok := idx.funcVarValue(info, expr)
-		if !ok {
-			return false
-		}
-		expr, info = next.expr, next.pkg.TypesInfo
-	}
-	return false
 }
 
 // funcVarValue는 식이 "한 번만 대입된 함수 변수"이면 그 값이다. 필드·파라미터·모르는 쓰기가 있는 변수와

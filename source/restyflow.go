@@ -426,6 +426,8 @@ func (f *routeFlow) runsAfter(at flowPos, passed []flowPos) bool {
 		if lit, ok := now.fn.(*ast.FuncLit); ok && len(f.sites[lit]) == 0 {
 			queue = append(queue, f.litAt[lit]) // 콜백으로 넘긴 리터럴은 넘긴 자리에서 바로 불릴 수 있다
 		}
+		// 부르는 자리가 따로 있어도, 변수를 거쳐 콜백으로 넘긴 함수는 넘긴 자리에서도 불릴 수 있다.
+		queue = append(queue, f.valueAt[now.fn]...)
 	}
 	return true
 }
@@ -520,19 +522,14 @@ func (f *routeFlow) provesFresh(key any) bool {
 // localRequests는 함수 fn 자신의 지역 변수(나 이름 있는 결과)에 담은 값들이다. 바깥에서 온 변수이거나 요청이 이 호출 밖에
 // 남으면 거짓이다. 이름 있는 결과는 색인이 늘 모르는 쓰기로 두지만, 여기서는 쓰임을 모두 보므로 대입만 믿을 수 있다.
 func (f *routeFlow) localRequests(home funcBody, fn any, v *types.Var, seen map[any]bool) ([]requestValue, bool) {
-	isResult := false
-	for i := range f.resultsOf(home, fn).Len() {
-		isResult = isResult || f.resultsOf(home, fn).At(i) == v
-	}
-	declaredInside := home.body.Pos() <= v.Pos() && v.Pos() <= home.body.End()
-	if !isResult && (!declaredInside || v.IsField() || f.idx.params[v] || f.idx.unknown[v]) {
+	if !f.ownsVar(home, fn, v) {
 		return nil, false
 	}
 	if seen[v] {
 		return nil, true
 	}
 	seen[v] = true
-	if !f.keepsRequest(home.pkg.TypesInfo, home.body, v) {
+	if !f.keepsRequest(home, fn, v) {
 		return nil, false
 	}
 	var out []requestValue
@@ -545,6 +542,17 @@ func (f *routeFlow) localRequests(home funcBody, fn any, v *types.Var, seen map[
 		}
 	}
 	return out, true
+}
+
+// ownsVar는 변수가 함수 fn 자신의 지역 변수나 이름 있는 결과인지 본다.
+func (f *routeFlow) ownsVar(home funcBody, fn any, v *types.Var) bool {
+	for i := range f.resultsOf(home, fn).Len() {
+		if f.resultsOf(home, fn).At(i) == v {
+			return true
+		}
+	}
+	declaredInside := home.body.Pos() <= v.Pos() && v.Pos() <= home.body.End()
+	return declaredInside && !v.IsField() && !f.idx.params[v] && !f.idx.unknown[v]
 }
 
 // resultsOf는 함수(나 리터럴)의 결과 목록이다.
@@ -585,65 +593,104 @@ func (f *routeFlow) returnedRequests(key any) ([]requestValue, bool) {
 	return out, len(out) > 0
 }
 
-// keepsRequest는 지역 요청 변수가 이 호출 밖에 남지 않는지 본다: 메서드 호출, 자기 재대입, 비교, return에만 쓰인다.
-func (f *routeFlow) keepsRequest(info *types.Info, body *ast.BlockStmt, v *types.Var) bool {
+// keepsRequest는 지역 요청 변수가 이 호출 밖에 남지 않는지 본다: 메서드 호출, 비교, return, 같은 함수의 다른 지역 변수로
+// 옮기는 대입에만 쓰인다. 옮겨 담은 변수도 같은 요청이라 그 쓰임까지 본다.
+func (f *routeFlow) keepsRequest(home funcBody, fn any, v *types.Var) bool {
+	info := home.pkg.TypesInfo
+	holds := map[types.Object]bool{v: true}
 	kept := true
-	var path []ast.Node
-	ast.Inspect(body, func(n ast.Node) bool {
-		if n == nil {
-			path = path[:len(path)-1]
+	for queue := []*types.Var{v}; kept && len(queue) > 0; queue = queue[1:] {
+		var path []ast.Node
+		ast.Inspect(home.body, func(n ast.Node) bool {
+			if n == nil {
+				path = path[:len(path)-1]
+				return true
+			}
+			path = append(path, n)
+			id, ok := n.(*ast.Ident)
+			if !ok || info.Uses[id] != queue[0] {
+				return true
+			}
+			stays, moved := f.requestStays(info, path)
+			if moved != nil && !holds[moved] {
+				stays = f.ownsVar(home, fn, moved)
+				holds[moved] = true
+				queue = append(queue, moved)
+			}
+			kept = kept && stays
 			return true
-		}
-		path = append(path, n)
-		if id, ok := n.(*ast.Ident); ok && info.Uses[id] == v && !f.requestStays(info, path, v) {
-			kept = false
-		}
-		return true
-	})
+		})
+	}
 	return kept
 }
 
-// requestStays는 요청 변수를 쓴 자리(조상 스택의 끝)가 요청을 다른 곳에 담지 않는지 본다. 체인 설정의 결과는 같은
-// 요청이라 그 결과가 놓인 자리를 본다.
-func (f *routeFlow) requestStays(info *types.Info, path []ast.Node, v *types.Var) bool {
+// requestStays는 요청 변수를 쓴 자리(조상 스택의 끝)가 요청을 다른 곳에 담지 않는지 본다. 다른 변수에 옮겨 담는 대입이면 그
+// 변수도 돌려준다. 체인 설정의 결과는 같은 요청이라 그 결과가 놓인 자리를 본다.
+func (f *routeFlow) requestStays(info *types.Info, path []ast.Node) (bool, *types.Var) {
 	for _, n := range path {
 		if _, ok := n.(*ast.FuncLit); ok {
-			return false
+			return false, nil
 		}
 	}
 	at := len(path) - 1
-	for at >= 2 {
+	for at >= 1 {
+		if _, ok := path[at-1].(*ast.ParenExpr); ok {
+			at--
+			continue
+		}
 		sel, isSel := path[at-1].(*ast.SelectorExpr)
-		if !isSel {
+		if !isSel || at < 2 {
 			break
 		}
 		call, isCall := path[at-2].(*ast.CallExpr)
 		if !isCall || call.Fun != ast.Expr(sel) {
 			// 필드 읽기와 쓰기는 요청 자신을 옮기지 않는다. 메서드 값은 요청을 묶어 간다.
 			s := info.Selections[sel]
-			return s != nil && s.Kind() == types.FieldVal
+			return s != nil && s.Kind() == types.FieldVal, nil
 		}
 		if !isRestyChain(calleeFunc(info, call)) {
-			return true
+			return true, nil
 		}
 		at -= 2
 	}
 	if at < 1 {
-		return false
+		return false, nil
 	}
 	switch parent := path[at-1].(type) {
 	case *ast.ExprStmt, *ast.ReturnStmt, *ast.BinaryExpr:
-		return true
+		return true, nil
 	case *ast.AssignStmt:
 		for i, lhs := range parent.Lhs {
 			if lhs == path[at] {
-				return true
+				return true, nil
 			}
 			if i < len(parent.Rhs) && parent.Rhs[i] == path[at] {
-				id, ok := unparen(lhs).(*ast.Ident)
-				return ok && (id.Name == "_" || info.Uses[id] == v)
+				return movedInto(info, lhs)
+			}
+		}
+	case *ast.ValueSpec:
+		for i, value := range parent.Values {
+			if value == path[at] && i < len(parent.Names) {
+				return movedInto(info, parent.Names[i])
 			}
 		}
 	}
-	return false
+	return false, nil
+}
+
+// movedInto는 대입 대상이 변수나 버리는 `_`인지와, 변수면 그 변수다. 필드·원소·역참조에 담은 값은 어디에 남는지 모른다.
+func movedInto(info *types.Info, lhs ast.Expr) (bool, *types.Var) {
+	id, ok := unparen(lhs).(*ast.Ident)
+	if !ok {
+		return false, nil
+	}
+	if id.Name == "_" {
+		return true, nil
+	}
+	obj := info.Defs[id]
+	if obj == nil {
+		obj = info.Uses[id]
+	}
+	v, ok := obj.(*types.Var)
+	return ok, v
 }

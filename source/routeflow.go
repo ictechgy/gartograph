@@ -198,6 +198,8 @@ type routeFlow struct {
 	sites map[any][]callSite
 	// usedAsValue는 부르지 않고 값으로 쓴 함수다 — 보이지 않는 호출이 더 있을 수 있다.
 	usedAsValue map[any]bool
+	// valueAt은 그 함수를 값으로 넘기거나 담은 자리들이다 — 받은 쪽이 그 자리에서 바로 부를 수 있다.
+	valueAt map[any][]flowPos
 	// restyAt은 resty 생성·요청 호출(여는 괄호)을 담은 함수다.
 	restyAt map[token.Pos]any
 	// fresh는 부를 때마다 새 요청을 만드는지 확인한 함수다.
@@ -241,7 +243,7 @@ func newRouteFlow(ids symbolIDs, idx *valueIndex) *routeFlow {
 		module: map[*types.Package]bool{}, nodeAt: map[token.Pos]*routerNode{},
 		ginRedirect: map[*routerNode][]ginAssign{}, slashMiddleware: map[routeFramework]bool{},
 		valueUses: map[token.Pos]bool{}, tupleUses: map[token.Pos]bool{}, litAt: map[*ast.FuncLit]flowPos{}, reading: -1, ids: ids,
-		bodies: map[any]funcBody{}, sites: map[any][]callSite{}, usedAsValue: map[any]bool{},
+		bodies: map[any]funcBody{}, sites: map[any][]callSite{}, usedAsValue: map[any]bool{}, valueAt: map[any][]flowPos{},
 		restyAt: map[token.Pos]any{}, fresh: map[any]bool{},
 	}
 	f.unknownValue = f.addNode(&routerNode{kind: nodeUnknownValue})
@@ -644,7 +646,7 @@ func (w *flowWalker) escapeContents(expr ast.Expr) {
 }
 
 // routerFields는 타입 안에서 공개 필드를 따라 닿는 라우터 필드의 칸들이다. 비공개 필드는 모듈 안에서만 읽고, 그 읽기는
-// 필드 칸으로 이미 이어진다.
+// 필드 칸으로 이미 이어진다. 임베드한 struct는 이름이 비공개여도 그 공개 필드를 승격해 내보내므로 따라간다.
 func (f *routeFlow) routerFields(root types.Type) []*flowCell {
 	var out []*flowCell
 	seen := map[types.Type]bool{}
@@ -670,8 +672,13 @@ func (f *routeFlow) routerFields(root types.Type) []*flowCell {
 		case *types.Struct:
 			for i := range u.NumFields() {
 				field := u.Field(i)
-				if !field.Exported() || !f.module[field.Pkg()] {
+				if !f.module[field.Pkg()] {
 					continue
+				}
+				if !field.Exported() {
+					if _, promotes := derefStruct(field.Type()); !field.Embedded() || (!promotes && !isRouterType(field.Type())) {
+						continue
+					}
 				}
 				if isRouterType(field.Type()) {
 					out = append(out, f.cell(field))
@@ -706,6 +713,7 @@ func (w *flowWalker) funcUse(expr ast.Expr) {
 		}
 	}
 	w.f.usedAsValue[target.key()] = true
+	w.f.valueAt[target.key()] = append(w.f.valueAt[target.key()], flowPos{fn: w.enclosing(), pos: expr.Pos()})
 	params, results := target.sig.Params(), target.sig.Results()
 	for i := 0; i < params.Len(); i++ {
 		if isRouterType(params.At(i).Type()) {
@@ -1029,7 +1037,7 @@ func (w *flowWalker) call(call *ast.CallExpr) {
 	callees, known := w.f.callees(info, call)
 	for _, t := range callees {
 		if target.tuple {
-			w.bindTuple(call, t)
+			w.bindTuple(call, t, target.receiverFirst())
 		} else {
 			w.bindArguments(call, t)
 		}
@@ -1192,8 +1200,7 @@ func (w *flowWalker) registration(call *ast.CallExpr, target callTarget, spec re
 	if target.tuple {
 		// 어느 결과가 경로이고 어느 결과가 핸들러인지 식으로 나눌 수 없다. 함께 넘긴 하위 라우터의 접두사도 모른다.
 		w.f.tupleUses[call.Lparen] = true
-		receiver := isMethodExpression(w.info(), call)
-		w.escapeTuple(call.Args[0], func(i int) bool { return receiver && i == 0 })
+		w.escapeTuple(call.Args[0], func(i int) bool { return i == 0 && target.receiverFirst() })
 		return
 	}
 	if spec.kind != regDerive {
@@ -1214,28 +1221,35 @@ func (w *flowWalker) registration(call *ast.CallExpr, target callTarget, spec re
 	w.addFlow(callback.sig.Params().At(0), call)
 }
 
-// bindTuple은 `f(pair())`로 넘긴 결과를 파라미터(메서드 식이면 첫 결과는 리시버) 칸에 잇는다.
-func (w *flowWalker) bindTuple(call *ast.CallExpr, target callTarget) {
+// bindTuple은 `f(pair())`로 넘긴 결과를 파라미터(receiverFirst면 첫 결과는 리시버) 칸에 잇는다. 같은 타입의 파라미터로
+// 받은 컨테이너는 모듈 안에 머문다 — 그 안의 라우터는 필드 칸으로 이미 이어지므로 빠져나간 것으로 보지 않는다.
+func (w *flowWalker) bindTuple(call *ast.CallExpr, target callTarget, receiverFirst bool) {
 	tuple, ok := w.info().TypeOf(call.Args[0]).(*types.Tuple)
 	if !ok {
 		return
 	}
 	shift := 0
-	if isMethodExpression(w.info(), call) {
+	if receiverFirst {
 		shift = 1
 	}
 	cells := make([]*flowCell, tuple.Len())
+	kept := make([]bool, tuple.Len())
 	for i := range cells {
 		param := fixedParam(target.sig, i-shift)
 		if i < shift {
 			param = target.sig.Recv()
 		}
-		if param != nil && isRouterType(param.Type()) {
-			cells[i] = w.f.cell(param)
+		switch {
+		case param == nil:
+		case isRouterType(param.Type()):
+			cells[i], kept[i] = w.f.cell(param), true
+		case i < shift || types.Identical(param.Type(), tuple.At(i).Type()):
+			w.escapeHeld(tuple.At(i).Type())
+			kept[i] = true
 		}
 	}
 	w.tupleCells(cells, call.Args[0])
-	w.escapeTuple(call.Args[0], func(i int) bool { return i < len(cells) && cells[i] != nil })
+	w.escapeTuple(call.Args[0], func(i int) bool { return i < len(kept) && kept[i] })
 }
 
 // bindArguments는 모듈 함수 호출의 인자(와 리시버)를 파라미터 칸에 흘린다. 라우터를 라우터 타입이 아닌 파라미터(any,
