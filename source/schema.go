@@ -319,7 +319,8 @@ func (s *schemaScan) noteBinds(info *types.Info, call *ast.CallExpr) {
 }
 
 // markBinds는 바인드 값의 식에서 호출 밖에 있는 부분을 모두 적는다: 이항식의 피연산자와 슬라이스 리터럴의 원소도 값의
-// 일부다. 호출은 적지 않는다 — 그 인자는 다른 SQL일 수 있어 호출 자신의 규칙으로 읽는다.
+// 일부다. 값을 그대로 감싸는 호출(sql.Named, append)은 인자도 바인드다. 그 밖의 호출은 적지 않는다 — 그 인자는 다른 SQL일
+// 수 있어 호출 자신의 규칙으로 읽는다.
 func (s *schemaScan) markBinds(info *types.Info, args []ast.Expr) {
 	queue := slices.Clone(args)
 	for len(queue) > 0 {
@@ -331,6 +332,12 @@ func (s *schemaScan) markBinds(info *types.Info, args []ast.Expr) {
 			queue = append(queue, e.X, e.Y)
 		case *ast.UnaryExpr:
 			queue = append(queue, e.X)
+		case *ast.SliceExpr:
+			queue = append(queue, e.X)
+		case *ast.CallExpr:
+			if funcKey(calleeFunc(info, e)) == "database/sql..Named" || isAppend(info, e) {
+				queue = append(queue, e.Args...)
+			}
 		case *ast.CompositeLit:
 			for _, elt := range e.Elts {
 				if kv, ok := elt.(*ast.KeyValueExpr); ok {

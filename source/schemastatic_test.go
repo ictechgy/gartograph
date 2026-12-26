@@ -219,9 +219,14 @@ func run(ctx context.Context, db *sql.DB, st *sql.Stmt, q string) {
 	st.Query([]any{"SELECT * FROM bind_only", id(db.Query("SELECT * FROM in_slice"))}...)
 	st.Query("SELECT * FROM bind_only " + id(nil, nil))
 	db.Query("SELECT * FROM texts WHERE body = ?", "SELECT * FROM bind_only")
+	st.Query(sql.Named("body", "SELECT * FROM bind_named"))
+	st.Query([]any{"SELECT * FROM bind_slice"}[:]...)
+	st.Query(append([]any{"SELECT * FROM bind_slice"}, "SELECT * FROM bind_appended")...)
+	st.Query(sql.Named("body", db.QueryRow("SELECT * FROM in_named").Err() == nil))
+	db.Query("SELECT * FROM named", sql.Named("body", "SELECT * FROM bind_named"))
 }
 `}, Options{})
-	assertRelations(t, doc, []string{"18 prepared", "19 nested", "20 nested_users", "21 dynamic q", "22 in_slice", "24 texts"})
+	assertRelations(t, doc, []string{"18 prepared", "19 nested", "20 nested_users", "21 dynamic q", "22 in_slice", "24 texts", "28 in_named", "29 named"})
 }
 
 // gormFiles는 gorm 스텁을 붙인 모듈이다.
