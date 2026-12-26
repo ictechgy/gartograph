@@ -1,0 +1,446 @@
+// 호출 식 풀기 — 라우터·클라이언트 수확이 "무엇을 어떤 인자로 부르는가"를 한 규칙으로 읽는다.
+//
+// 표의 인자 번호는 묶인 메서드 호출(`c.Get(path, h)`) 기준이다. 메서드 식(`(*chi.Mux).Get(c, path, h)`)은
+// 첫 인자가 리시버라 한 칸 밀리고, 함수 값(`hf := mux.HandleFunc; hf(path, h)`)은 호출 식만 보면 피호출자가
+// 변수다. 두 모양을 여기서 (함수, 리시버, 논리 인자)로 되돌려 호출부마다 다른 보정을 두지 않게 한다.
+package source
+
+import (
+	"go/ast"
+	"go/token"
+	"go/types"
+)
+
+// callTarget은 호출이나 함수 값 하나가 가리키는 대상이다. fn과 lit 중 하나만 있거나(풀림) 둘 다 없다(모름).
+type callTarget struct {
+	fn  *types.Func
+	lit *ast.FuncLit
+	sig *types.Signature
+	// recv는 묶인 리시버 식이다. 패키지 함수·함수 리터럴이면 nil이다.
+	recv ast.Expr
+	args []ast.Expr
+}
+
+// resolved는 대상을 찾았는지다.
+func (t callTarget) resolved() bool { return t.fn != nil || t.lit != nil }
+
+// key는 결과 칸을 찾는 키다(함수 객체나 함수 리터럴).
+func (t callTarget) key() any {
+	if t.lit != nil {
+		return t.lit
+	}
+	if t.fn != nil {
+		return t.fn
+	}
+	return nil
+}
+
+// maxFuncAliases는 함수 값 변수를 따라가는 단계 상한이다(`a := b; b := a` 같은 순환을 끊는다).
+const maxFuncAliases = 8
+
+// resolveCall은 호출의 대상과 논리 인자를 푼다.
+func (idx *valueIndex) resolveCall(info *types.Info, call *ast.CallExpr) callTarget {
+	if fn := calleeFunc(info, call); fn != nil {
+		target := callTarget{fn: fn, sig: fn.Signature(), args: call.Args}
+		if sel, ok := calledExpr(call).(*ast.SelectorExpr); ok && fn.Signature().Recv() != nil {
+			target.recv = sel.X
+			if isMethodExpression(info, call) {
+				return target.shifted()
+			}
+		}
+		return target
+	}
+	if tv, ok := info.Types[call.Fun]; ok && (tv.IsType() || tv.IsBuiltin()) {
+		return callTarget{}
+	}
+	target := idx.funcValue(info, call.Fun)
+	if !target.resolved() {
+		return target
+	}
+	target.args = call.Args
+	if target.recv == nil && target.fn != nil && target.fn.Signature().Recv() != nil && idx.isMethodExprValue(info, call.Fun) {
+		return target.shifted()
+	}
+	return target
+}
+
+// shifted는 메서드 식 호출의 첫 인자를 리시버로 옮긴다. 인자가 없으면(다중 결과를 그대로 넘긴 호출) 모르는 대상이다.
+func (t callTarget) shifted() callTarget {
+	if len(t.args) == 0 {
+		return callTarget{}
+	}
+	t.recv, t.args = t.args[0], t.args[1:]
+	return t
+}
+
+// calledExpr는 괄호와 타입 인자를 벗긴 피호출 식이다.
+func calledExpr(call *ast.CallExpr) ast.Expr {
+	return stripInstance(call.Fun)
+}
+
+// stripInstance는 괄호와 제네릭 타입 인자(`f[int]`)를 벗긴다.
+func stripInstance(expr ast.Expr) ast.Expr {
+	for {
+		switch e := expr.(type) {
+		case *ast.ParenExpr:
+			expr = e.X
+		case *ast.IndexExpr:
+			expr = e.X
+		case *ast.IndexListExpr:
+			expr = e.X
+		default:
+			return expr
+		}
+	}
+}
+
+// funcValue는 함수 값 식(함수 이름, 메서드 값·식, 함수 리터럴, 그것을 한 번만 담은 변수)의 대상이다.
+// 다른 패키지 변수의 묶인 리시버는 그 패키지의 식이라 지금 타입 정보로 읽을 수 없어 비운다.
+func (idx *valueIndex) funcValue(info *types.Info, expr ast.Expr) callTarget {
+	home := info
+	for range maxFuncAliases {
+		switch e := unparen(expr).(type) {
+		case *ast.FuncLit:
+			sig, _ := info.TypeOf(e).(*types.Signature)
+			return callTarget{lit: e, sig: sig}
+		case *ast.Ident, *ast.SelectorExpr, *ast.IndexExpr, *ast.IndexListExpr:
+			if fn := referencedFunc(info, e); fn != nil {
+				target := callTarget{fn: fn, sig: fn.Signature()}
+				if sel, ok := stripInstance(e).(*ast.SelectorExpr); ok && info == home {
+					if s := info.Selections[sel]; s != nil && s.Kind() == types.MethodVal {
+						target.recv = sel.X
+					}
+				}
+				return target
+			}
+		}
+		next, ok := idx.funcVarValue(info, expr)
+		if !ok {
+			next, ok = idx.returnedLiteral(info, expr)
+		}
+		if !ok {
+			return callTarget{}
+		}
+		expr, info = next.expr, next.pkg.TypesInfo
+	}
+	return callTarget{}
+}
+
+// returnedLiteral은 함수 리터럴 하나만 돌려주는 모듈 함수 호출(`auth(cfg)(next)`의 `auth(cfg)`)의 그 리터럴이다.
+func (idx *valueIndex) returnedLiteral(info *types.Info, expr ast.Expr) (assignedValue, bool) {
+	call, ok := unparen(expr).(*ast.CallExpr)
+	if !ok {
+		return assignedValue{}, false
+	}
+	value, ok := idx.curried[calleeFunc(info, call)]
+	return value, ok
+}
+
+// isMethodExprValue는 함수 값 변수가 결국 메서드 식(`g := (*chi.Mux).Get`)을 담는지 본다.
+func (idx *valueIndex) isMethodExprValue(info *types.Info, expr ast.Expr) bool {
+	for range maxFuncAliases {
+		if sel, ok := stripInstance(expr).(*ast.SelectorExpr); ok {
+			if s := info.Selections[sel]; s != nil && s.Kind() != types.FieldVal {
+				return s.Kind() == types.MethodExpr
+			}
+		}
+		next, ok := idx.funcVarValue(info, expr)
+		if !ok {
+			return false
+		}
+		expr, info = next.expr, next.pkg.TypesInfo
+	}
+	return false
+}
+
+// funcVarValue는 식이 "한 번만 대입된 함수 변수"이면 그 값이다. 필드·파라미터·모르는 쓰기가 있는 변수와
+// 다른 모듈이 바꿀 수 있는 공개 패키지 변수는 값을 믿지 않는다(expandObject와 같은 규칙).
+func (idx *valueIndex) funcVarValue(info *types.Info, expr ast.Expr) (assignedValue, bool) {
+	var obj types.Object
+	switch e := unparen(expr).(type) {
+	case *ast.Ident:
+		obj = info.Uses[e]
+	case *ast.SelectorExpr:
+		if info.Selections[e] != nil {
+			return assignedValue{}, false
+		}
+		obj = info.Uses[e.Sel]
+	}
+	v, ok := obj.(*types.Var)
+	if !ok || v.IsField() || idx.params[v] || idx.unknown[v] || exportedPackageVar(v) {
+		return assignedValue{}, false
+	}
+	if _, isFunc := v.Type().Underlying().(*types.Signature); !isFunc {
+		return assignedValue{}, false
+	}
+	values := idx.assigns[v]
+	if len(values) != 1 || values[0].expr == nil || values[0].index >= 0 {
+		return assignedValue{}, false
+	}
+	return values[0], true
+}
+
+// funcUse는 함수(나 그것을 담은 변수)를 가리키는 식이 어떤 자리에 있는지다.
+type funcUse int
+
+const (
+	useCalled  funcUse = iota // 바로 부른다
+	useAliased                // 한 번만 대입된 변수에 담는다 — 그 변수의 쓰임이 대신 세어진다
+	useValue                  // 그 밖의 값 자리(인자·필드·슬라이스·반환) — 누가 어떻게 부르는지 모른다
+)
+
+// funcUseOf는 조상 스택(끝이 식 자신)으로 함수 식의 자리를 가른다.
+func (idx *valueIndex) funcUseOf(info *types.Info, path []ast.Node) funcUse {
+	expr, _ := path[len(path)-1].(ast.Expr)
+	for i := len(path) - 2; i >= 0; i-- {
+		switch parent := path[i].(type) {
+		case *ast.ParenExpr:
+			expr = parent
+		case *ast.IndexExpr:
+			if parent.X != expr {
+				return useValue
+			}
+			expr = parent
+		case *ast.IndexListExpr:
+			if parent.X != expr {
+				return useValue
+			}
+			expr = parent
+		case *ast.CallExpr:
+			if parent.Fun == expr {
+				return useCalled
+			}
+			return useValue
+		case *ast.AssignStmt:
+			if len(parent.Lhs) == len(parent.Rhs) {
+				for at, rhs := range parent.Rhs {
+					if rhs == expr && idx.singleFuncVar(info, parent.Lhs[at]) {
+						return useAliased
+					}
+				}
+			}
+			return useValue
+		case *ast.ValueSpec:
+			if len(parent.Names) == len(parent.Values) {
+				for at, value := range parent.Values {
+					if value == expr && idx.singleFuncVar(info, parent.Names[at]) {
+						return useAliased
+					}
+				}
+			}
+			return useValue
+		default:
+			return useValue
+		}
+	}
+	return useValue
+}
+
+// singleFuncVar는 대입 대상이 funcVarValue가 따라갈 수 있는 변수(나 버리는 `_`)인지 본다.
+func (idx *valueIndex) singleFuncVar(info *types.Info, lhs ast.Expr) bool {
+	id, ok := unparen(lhs).(*ast.Ident)
+	if !ok {
+		return false
+	}
+	if id.Name == "_" {
+		return true
+	}
+	obj := info.Defs[id]
+	if obj == nil {
+		obj = info.Uses[id]
+	}
+	v, ok := obj.(*types.Var)
+	return ok && !v.IsField() && !idx.params[v] && !idx.unknown[v] && !exportedPackageVar(v) && len(idx.assigns[v]) == 1
+}
+
+// passedHandler는 함수가 받은 핸들러를 경로를 바꾸지 않고 그대로 넘기는 미들웨어임이 증명되면 그 파라미터
+// 번호다(아니면 -1). 모든 return이 같은 파라미터이거나, 본문이 그 파라미터의 ServeHTTP만 원래 요청으로 부르는
+// `http.HandlerFunc(func(w, r) {…})`일 때다. 증명하지 못한 래퍼는 경로를 고쳐 쓸 수 있어 -1로 둔다.
+func passedHandler(info *types.Info, sig *types.Signature, body *ast.BlockStmt) int {
+	if sig == nil || body == nil || sig.Results().Len() != 1 {
+		return -1
+	}
+	returns := functionReturns(body)
+	if len(returns) == 0 {
+		return -1
+	}
+	for i := 0; i < sig.Params().Len(); i++ {
+		param := sig.Params().At(i)
+		if isRouterType(param.Type()) && passesParam(info, body, returns, param) {
+			return i
+		}
+	}
+	return -1
+}
+
+// functionReturns는 함수 본문의 return이다(안쪽 함수 리터럴의 것은 뺀다).
+func functionReturns(body *ast.BlockStmt) []*ast.ReturnStmt {
+	var out []*ast.ReturnStmt
+	ast.Inspect(body, func(n ast.Node) bool {
+		if _, ok := n.(*ast.FuncLit); ok {
+			return false
+		}
+		if ret, ok := n.(*ast.ReturnStmt); ok {
+			out = append(out, ret)
+		}
+		return true
+	})
+	return out
+}
+
+// passesParam은 모든 return이 param을 그대로 넘기고, param이 그 밖의 자리에 쓰이지 않는지 본다.
+func passesParam(info *types.Info, body *ast.BlockStmt, returns []*ast.ReturnStmt, param *types.Var) bool {
+	allowed := map[*ast.Ident]bool{}
+	for _, ret := range returns {
+		if len(ret.Results) != 1 {
+			return false
+		}
+		expr := unparen(ret.Results[0])
+		if call, ok := expr.(*ast.CallExpr); ok && len(call.Args) == 1 {
+			if tv, isConv := info.Types[call.Fun]; isConv && tv.IsType() {
+				expr = unparen(call.Args[0])
+			}
+		}
+		switch e := expr.(type) {
+		case *ast.Ident:
+			if info.Uses[e] != param {
+				return false
+			}
+			allowed[e] = true
+		case *ast.FuncLit:
+			if !servesOriginalRequest(info, e, param, allowed) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	for id := range usesOf(info, body, param) {
+		if !allowed[id] {
+			return false
+		}
+	}
+	return true
+}
+
+// usesOf는 본문에서 객체를 가리키는 식별자다.
+func usesOf(info *types.Info, body ast.Node, obj types.Object) map[*ast.Ident]bool {
+	out := map[*ast.Ident]bool{}
+	ast.Inspect(body, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok && info.Uses[id] == obj {
+			out[id] = true
+		}
+		return true
+	})
+	return out
+}
+
+// rewritesServed는 `x.ServeHTTP(w, r)`를 부르는 함수가 받은 요청의 URL·동사를 바꿀 수 있는지 본다. 요청을 파라미터로
+// 받지 않는 함수(직접 만든 요청을 넘기는 어댑터)는 경로를 옮기는 마운트가 아니라 거짓이다.
+func rewritesServed(info *types.Info, sig *types.Signature, body *ast.BlockStmt) bool {
+	if sig == nil || body == nil || !isHandlerSignature(sig) || sig.Params().Len() != 2 {
+		return false
+	}
+	request := sig.Params().At(1)
+	harmless := true
+	var path []ast.Node
+	ast.Inspect(body, func(n ast.Node) bool {
+		if n == nil {
+			path = path[:len(path)-1]
+			return true
+		}
+		path = append(path, n)
+		if id, ok := n.(*ast.Ident); ok && info.Uses[id] == request && !harmlessRequestUse(info, path) {
+			harmless = false
+		}
+		return true
+	})
+	return !harmless
+}
+
+// servesOriginalRequest는 핸들러 리터럴이 next.ServeHTTP를 자기 요청 파라미터로만 부르고 그 요청의 URL·동사를
+// 바꿀 수 있는 일을 하지 않는지 본다. next를 부른 자리를 allowed에 더한다.
+func servesOriginalRequest(info *types.Info, lit *ast.FuncLit, next *types.Var, allowed map[*ast.Ident]bool) bool {
+	sig, _ := info.TypeOf(lit).(*types.Signature)
+	if sig == nil || !isHandlerSignature(sig) || sig.Params().Len() != 2 {
+		return false
+	}
+	request := sig.Params().At(1)
+	ast.Inspect(lit.Body, func(n ast.Node) bool {
+		if call, isCall := n.(*ast.CallExpr); isCall {
+			if sel, isSel := unparen(call.Fun).(*ast.SelectorExpr); isSel && sel.Sel.Name == "ServeHTTP" && len(call.Args) == 2 {
+				if id, isIdent := unparen(sel.X).(*ast.Ident); isIdent && info.Uses[id] == next && isRequestExpr(info, call.Args[1], request) {
+					allowed[id] = true
+				}
+			}
+		}
+		return true
+	})
+	return !rewritesServed(info, sig, lit.Body)
+}
+
+// isRequestExpr는 식이 요청 파라미터 자신이거나 URL을 그대로 둔 사본(WithContext·Clone)인지 본다.
+func isRequestExpr(info *types.Info, expr ast.Expr, request *types.Var) bool {
+	expr = unparen(expr)
+	if call, ok := expr.(*ast.CallExpr); ok {
+		sel, isSel := unparen(call.Fun).(*ast.SelectorExpr)
+		if !isSel || (sel.Sel.Name != "WithContext" && sel.Sel.Name != "Clone") {
+			return false
+		}
+		expr = unparen(sel.X)
+	}
+	id, ok := expr.(*ast.Ident)
+	return ok && info.Uses[id] == request
+}
+
+// harmlessRequestUse는 요청 식별자(조상 스택의 끝)의 쓰임이 URL·동사를 바꿀 수 없는지 본다: 필드·메서드 읽기,
+// ServeHTTP에 그대로 넘기기, `r = r.WithContext(…)`. 요청이나 `r.URL`을 다른 곳에 넘기면 바꿀 수 있다고 본다.
+func harmlessRequestUse(info *types.Info, path []ast.Node) bool {
+	id := path[len(path)-1].(*ast.Ident)
+	if len(path) < 2 {
+		return false
+	}
+	switch parent := path[len(path)-2].(type) {
+	case *ast.CallExpr:
+		sel, ok := unparen(parent.Fun).(*ast.SelectorExpr)
+		return ok && sel.Sel.Name == "ServeHTTP" && len(parent.Args) == 2 && parent.Args[1] == ast.Expr(id)
+	case *ast.AssignStmt:
+		return len(parent.Lhs) == 1 && len(parent.Rhs) == 1 && parent.Lhs[0] == ast.Expr(id) &&
+			isRequestExpr(info, parent.Rhs[0], info.Uses[id].(*types.Var))
+	case *ast.SelectorExpr:
+		return harmlessRequestField(parent, path[:len(path)-2])
+	}
+	return false
+}
+
+// harmlessRequestField는 `r.X` 선택이 요청의 라우팅을 바꾸지 않는 읽기인지 본다. ancestors는 선택식의 조상이다.
+func harmlessRequestField(sel *ast.SelectorExpr, ancestors []ast.Node) bool {
+	if len(ancestors) == 0 {
+		return false
+	}
+	parent := ancestors[len(ancestors)-1]
+	field := ast.Expr(sel)
+	if sel.Sel.Name == "URL" {
+		// r.URL은 포인터라 그 필드나 메서드를 바로 읽을 때만 안전하다.
+		inner, ok := parent.(*ast.SelectorExpr)
+		if !ok || len(ancestors) < 2 {
+			return false
+		}
+		field, parent = inner, ancestors[len(ancestors)-2]
+	} else if sel.Sel.Name != "Method" {
+		return true
+	}
+	switch p := parent.(type) {
+	case *ast.AssignStmt:
+		for _, lhs := range p.Lhs {
+			if lhs == field {
+				return false
+			}
+		}
+	case *ast.UnaryExpr:
+		return p.Op != token.AND
+	case *ast.IncDecStmt:
+		return false
+	}
+	return true
+}

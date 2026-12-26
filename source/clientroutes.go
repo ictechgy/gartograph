@@ -180,12 +180,14 @@ type clientScan struct {
 	facts []pendingCall
 	seen  map[string]bool
 	// 계수(한계 문구의 근거).
-	latest       time.Time
-	loadErrors   int
-	unscanned    string
-	unsupported  map[string]int
-	unmodelled   map[string]int
-	rewrites     int
+	latest      time.Time
+	loadErrors  int
+	unscanned   string
+	unsupported map[string]int
+	unmodelled  map[string]int
+	rewrites    int
+	// valueUses는 요청 함수를 값으로 쓴 자리 수다.
+	valueUses    int
 	undeclared   map[string]bool
 	missingUsrs  int
 	unresolved   int
@@ -205,9 +207,12 @@ type pendingCall struct {
 	fromWrapper bool
 }
 
-// restyConfig는 resty 클라이언트 하나의 설정이다.
+// restyConfig는 resty 클라이언트나 요청 하나의 설정이다. 요청의 path param은 그 요청에만 있고, 클라이언트의 설정은 거기서
+// 만든 모든 요청이 물려받는다.
 type restyConfig struct {
 	bases []restyBase
+	// baseAlways는 분기 밖에서 하는 base 설정이 있다는 표시다 — 없으면 base가 비어 있는 실행도 있다.
+	baseAlways bool
 	// keys는 SetPathParam(s)로 설정한 키, rawKeys는 SetRawPathParam(s)의 키다.
 	keys, rawKeys map[string]bool
 	// unknownKeys·unknownRawKeys는 키를 상수로 읽지 못한 설정이 있다는 표시다.
@@ -263,9 +268,9 @@ func (s *clientScan) observePackage(p *packages.Package) {
 
 // harvest는 흐름 분석(resty 클라이언트)과 대입 색인 뒤 호출마다 사실을 만든다.
 func (s *clientScan) harvest(pkgs []*packages.Package) {
-	s.flow = newRouteFlow(s.ids)
-	s.flow.analyze(pkgs)
 	s.idx = newValueIndex(pkgs, s.ids)
+	s.flow = newRouteFlow(s.ids, s.idx)
+	s.flow.analyze(pkgs)
 	s.collectResty()
 	for _, w := range s.wrappers {
 		for id := range w.bodies {
@@ -293,10 +298,11 @@ func (s *clientScan) collectResty() {
 		if c.recv == nil {
 			continue
 		}
-		for _, n := range s.flow.eval(c.pkg.TypesInfo, c.pkg, c.recv).sorted() {
+		for _, n := range s.flow.eval(c.pkg.TypesInfo, c.pkg, c.recv).known() {
 			s.restyConfigOf(n).apply(s.idx, c)
 		}
 	}
+	s.flow.linkNodes()
 }
 
 // restyConfigOf는 노드의 설정이다(없으면 만든다).
@@ -314,6 +320,7 @@ func (cfg *restyConfig) apply(idx *valueIndex, c restyCall) {
 	info := c.pkg.TypesInfo
 	switch c.kind {
 	case setBaseURL:
+		cfg.baseAlways = cfg.baseAlways || !c.conditional
 		cfg.bases = append(cfg.bases, restyBase{parts: idx.evalURLParts(c.pkg, c.args[0]), trimmed: c.trimmed})
 	case setPathParam, setRawPathParam:
 		key, ok := constantString(info, c.args[0])
@@ -364,7 +371,13 @@ func (cfg *restyConfig) addMapKeys(info *types.Info, expr ast.Expr, raw bool) {
 
 // scanPart는 선언 귀속 단위 하나에서 요청 호출·래퍼 호출·요청 재작성을 찾는다.
 func (s *clientScan) scanPart(p *packages.Package, part declPart) {
+	var path []ast.Node
 	ast.Inspect(part.node, func(n ast.Node) bool {
+		if n == nil {
+			path = path[:len(path)-1]
+			return true
+		}
+		path = append(path, n)
 		switch node := n.(type) {
 		case *ast.CallExpr:
 			s.scanCall(p, part.owner, node)
@@ -376,29 +389,41 @@ func (s *clientScan) scanPart(p *packages.Package, part declPart) {
 					s.rewrites++
 				}
 			}
+		case *ast.SelectorExpr:
+			if s.idx.requestRewrites[node.Pos()] && isRequestURL(p.TypesInfo, node) {
+				s.rewrites++
+			}
+			s.noteValueUse(p.TypesInfo, path, node)
+		case *ast.Ident:
+			if sel, ok := path[max(0, len(path)-2)].(*ast.SelectorExpr); !ok || sel.Sel != node {
+				s.noteValueUse(p.TypesInfo, path, node)
+			}
 		}
 		return true
 	})
 }
 
-// scanCall은 호출 하나를 라이브러리 요청·래퍼 호출·모델링하지 않은 요청으로 분류한다.
-func (s *clientScan) scanCall(p *packages.Package, owner string, call *ast.CallExpr) {
-	info := p.TypesInfo
-	fn := calleeFunc(info, call)
-	if fn == nil {
+// noteValueUse는 요청 함수를 부르지 않고 값으로 쓴 자리(`Client{get: http.Get}`)를 센다 — 그 값의 호출은 사실이 되지
+// 않는다. 한 번만 대입된 변수에 담은 것은 그 변수의 호출을 따라간다.
+func (s *clientScan) noteValueUse(info *types.Info, path []ast.Node, expr ast.Expr) {
+	target := s.idx.funcValue(info, expr)
+	if target.fn == nil {
 		return
 	}
-	key := funcKey(fn)
-	// 메서드 식 호출(`(*http.Client).Get(c, u)`)은 리시버가 첫 인자다 — 인자 위치를 한 칸 민다.
-	args, recv := call.Args, receiverExpr(call)
-	if isMethodExpression(info, call) {
-		if len(args) == 0 {
-			return
-		}
-		recv, args = args[0], args[1:]
+	if _, ok := clientAPI[funcKey(target.fn)]; ok && s.idx.funcUseOf(info, path) == useValue {
+		s.valueUses++
 	}
+}
+
+// scanCall은 호출 하나를 라이브러리 요청·래퍼 호출·모델링하지 않은 요청으로 분류한다.
+func (s *clientScan) scanCall(p *packages.Package, owner string, call *ast.CallExpr) {
+	target := s.idx.resolveCall(p.TypesInfo, call)
+	if target.fn == nil {
+		return
+	}
+	key := funcKey(target.fn)
 	if spec, ok := clientAPI[key]; ok {
-		s.libraryCall(p, owner, call, spec, args, recv)
+		s.libraryCall(p, owner, call, spec, target.args, target.recv)
 		return
 	}
 	if what, ok := unmodelledRequests[key]; ok {
@@ -407,14 +432,14 @@ func (s *clientScan) scanCall(p *packages.Package, owner string, call *ast.CallE
 	}
 	for _, w := range s.wrappers {
 		if w.decl.Kind == "function" && w.keys[key] {
-			s.wrapperCall(p, owner, call.Pos(), w, callArgs(info, fn.Signature(), args))
+			s.wrapperCall(p, owner, call.Pos(), w, callArgs(p.TypesInfo, target.sig, target.args))
 		}
 	}
 }
 
 // isMethodExpression은 `T.M(recv, …)`처럼 리시버가 첫 인자인 호출인지 본다.
 func isMethodExpression(info *types.Info, call *ast.CallExpr) bool {
-	sel, ok := unparen(call.Fun).(*ast.SelectorExpr)
+	sel, ok := calledExpr(call).(*ast.SelectorExpr)
 	if !ok {
 		return false
 	}
@@ -435,14 +460,14 @@ func (s *clientScan) scanComposite(p *packages.Package, owner string, lit *ast.C
 		return
 	}
 	for _, w := range s.wrappers {
-		if w.decl.Kind == "constructor" && w.keys[key] {
+		if w.decl.Kind == "constructor" && w.constructs(info.TypeOf(lit)) {
 			s.wrapperCall(p, owner, lit.Pos(), w, literalArgs(info, st, lit))
 		}
 	}
 }
 
 // rewritesRequest는 대입 대상이 만든 요청의 URL·동사를 바꾸는지 본다: net/http Request의 URL·Method,
-// Request.URL의 경로·host 필드, resty Request의 URL·Method.
+// Request.URL의 경로·host 필드(query·fragment는 라우트를 바꾸지 않는다), resty Request의 URL·Method.
 func rewritesRequest(info *types.Info, lhs ast.Expr) bool {
 	sel, ok := unparen(lhs).(*ast.SelectorExpr)
 	if !ok {
@@ -456,13 +481,7 @@ func rewritesRequest(info *types.Info, lhs ast.Expr) bool {
 	case "net/http.Request", restyPath + ".Request":
 		return sel.Sel.Name == "URL" || sel.Sel.Name == "Method"
 	case "net/url.URL":
-		inner, ok := unparen(sel.X).(*ast.SelectorExpr)
-		if !ok {
-			return false
-		}
-		is := info.Selections[inner]
-		return is != nil && is.Kind() == types.FieldVal && inner.Sel.Name == "URL" &&
-			typeKey(is.Recv()) == "net/http.Request"
+		return urlRoutingFields[sel.Sel.Name] && isRequestURL(info, sel.X)
 	}
 	return false
 }
@@ -505,29 +524,23 @@ func (s *clientScan) callMethod(p *packages.Package, args []ast.Expr, spec callS
 	return "", isIdent && s.idx.params[p.TypesInfo.Uses[id]]
 }
 
-// restyResults는 resty 요청의 base 결합 결과다. 수신 클라이언트 노드마다 그 노드의 설정(base 후보·path
-// param)으로 따로 결합한다 — 노드 사이에 path param을 섞으면 raw 키를 가진 클라이언트의 요청이 escape
-// 키를 가진 다른 클라이언트 규칙으로 풀린다. 노드를 추적하지 못했거나 base 설정이 없으면 base를 모르는
-// 값이다. 추적하지 못한 클라이언트의 path param은 모르므로 `{name}`을 값으로 본다(원문으로 두면 치환된
-// 요청이 거짓 route-call-without-decl error가 된다 — 값이면 최악이 거짓 match다).
+// restyResults는 resty 요청의 base 결합 결과다. 요청 노드에서 클라이언트까지의 사슬마다 그 사슬의 설정(base 후보·path
+// param)으로 따로 결합한다 — 요청이나 클라이언트 사이에 path param을 섞으면 raw 키를 가진 요청이 escape 키를 가진 다른
+// 요청의 규칙으로 풀린다. 클라이언트를 추적하지 못했거나 base 설정이 없을 수 있으면 base를 모르는 값이다. 추적하지 못한
+// 클라이언트의 path param은 모르므로 `{name}`을 값으로 본다(원문으로 두면 치환된 요청이 거짓 route-call-without-decl
+// error가 된다 — 값이면 최악이 거짓 match다).
 func (s *clientScan) restyResults(p *packages.Package, recv ast.Expr, path []urlPart) []composedURL {
-	configs := []*restyConfig{{unknownKeys: true}}
-	if nodes := s.flow.eval(p.TypesInfo, p, recv).sorted(); len(nodes) > 0 {
-		configs = configs[:0]
-		for _, n := range nodes {
-			cfg := s.resty[n]
-			if cfg == nil {
-				cfg = &restyConfig{}
-			}
-			configs = append(configs, cfg)
-		}
+	var set nodeSet
+	if recv != nil {
+		set = s.flow.eval(p.TypesInfo, p, recv)
 	}
+	s.flow.linkNodes()
 	var out []composedURL
-	for _, cfg := range configs {
+	for _, cfg := range s.restyConfigs(s.flow.parentIDs(set)) {
 		resolved := restyPlaceholders(path, cfg)
 		bases := cfg.bases
-		if len(bases) == 0 {
-			bases = []restyBase{{parts: []urlPart{valuePart()}}}
+		if !cfg.baseAlways {
+			bases = append(append([]restyBase(nil), bases...), restyBase{parts: []urlPart{valuePart()}})
 		}
 		for _, b := range bases {
 			joined := slashJoinParts(b.parts, b.trimmed, resolved)
@@ -535,6 +548,51 @@ func (s *clientScan) restyResults(p *packages.Package, recv ast.Expr, path []url
 		}
 	}
 	return out
+}
+
+// restyConfigs는 요청 노드마다 클라이언트까지의 사슬 설정을 합친 목록이다.
+func (s *clientScan) restyConfigs(ids []int) []*restyConfig {
+	var out []*restyConfig
+	for _, id := range ids {
+		if id == noParent {
+			out = append(out, &restyConfig{unknownKeys: true})
+			continue
+		}
+		start := s.flow.nodes[id]
+		chains, truncated := chainsOf(start, s.flow.nodes)
+		if truncated {
+			out = append(out, &restyConfig{unknownKeys: true, unknownRawKeys: true})
+		}
+		for _, chain := range chains {
+			merged := &restyConfig{keys: map[string]bool{}, rawKeys: map[string]bool{},
+				unknownKeys: chain.top == nil || chain.top.kind != nodeRoot}
+			merged.inherit(s.resty[start])
+			for _, e := range chain.edges {
+				if e.parent != noParent {
+					merged.inherit(s.resty[s.flow.nodes[e.parent]])
+				}
+			}
+			out = append(out, merged)
+		}
+	}
+	return out
+}
+
+// inherit는 사슬 위쪽 설정을 더한다.
+func (cfg *restyConfig) inherit(from *restyConfig) {
+	if from == nil {
+		return
+	}
+	cfg.bases = append(cfg.bases, from.bases...)
+	cfg.baseAlways = cfg.baseAlways || from.baseAlways
+	cfg.unknownKeys = cfg.unknownKeys || from.unknownKeys
+	cfg.unknownRawKeys = cfg.unknownRawKeys || from.unknownRawKeys
+	for k := range from.keys {
+		cfg.keys[k] = true
+	}
+	for k := range from.rawKeys {
+		cfg.rawKeys[k] = true
+	}
 }
 
 // restyPlaceholders는 resty path param 자리표시(`{name}`)를 값으로 바꾼다(parseRequestURL). 설정이
@@ -555,8 +613,9 @@ func restyPlaceholders(path []urlPart, cfg *restyConfig) []urlPart {
 	return out
 }
 
-// splitPlaceholders는 원문 하나의 `{name}`을 값 조각으로 나눈다. resty는 escape 키(요청 → 클라이언트)를
-// 먼저 채우고 raw 키는 비어 있는 이름에만 넣으므로, 알려진 escape 키는 모르는 raw 키가 있어도 한 세그먼트다.
+// splitPlaceholders는 원문 하나의 `{name}`을 값 조각으로 나눈다. 같은 이름이 raw로도 설정됐으면 여러 세그먼트일 수 있는
+// 쪽을 따른다 — 흐름에 둔감해 어느 설정이 실제로 남는지 모른다. raw 키 이름을 모르는 설정만 있으면, resty가 escape 키를
+// 먼저 채우므로 알려진 escape 키는 한 세그먼트다.
 func splitPlaceholders(text string, cfg *restyConfig) []urlPart {
 	var out []urlPart
 	for {
@@ -574,9 +633,11 @@ func splitPlaceholders(text string, cfg *restyConfig) []urlPart {
 		switch {
 		case key == "":
 			out = appendParts(out, literalPart("{}"))
+		case cfg.rawKeys[key]:
+			out = appendParts(out, urlPart{kind: partValue, multi: true})
 		case cfg.keys[key]:
 			out = appendParts(out, valuePart())
-		case cfg.rawKeys[key] || cfg.unknownRawKeys:
+		case cfg.unknownRawKeys:
 			out = appendParts(out, urlPart{kind: partValue, multi: true})
 		case cfg.unknownKeys:
 			out = appendParts(out, valuePart())
@@ -750,6 +811,12 @@ func (s *clientScan) limitations() []string {
 		add("route-call-coverage: %d request(s) built in ways gartograph does not model (%s); they are not reported",
 			n, strings.Join(kinds, ", "))
 	}
+	if s.valueUses > 0 {
+		add("route-call-coverage: %d use(s) of an HTTP request function as a value that could not be followed to its calls; those requests are not reported", s.valueUses)
+	}
+	if s.flow.capped {
+		add("route-call-coverage: client value propagation stopped at its step limit; calls on the unfinished clients carry pathAnchor \"base\"")
+	}
 	if s.unresolved > 0 {
 		add("unresolved-base-url: %d route-call fact(s) join a base URL that could not be resolved statically; they carry pathAnchor \"base\"", s.unresolved)
 	}
@@ -757,7 +824,7 @@ func (s *clientScan) limitations() []string {
 		add("ambiguous-base-join: %d call(s) append a path without a leading \"/\" to an unresolved base URL; they are dynamic", s.ambiguous)
 	}
 	if s.rewrites > 0 {
-		add("url-rewrite-interceptors: %d assignment(s) rewrite a built request's URL or method (net/http Request.URL/Method, resty Request.URL/Method); those requests may reach other routes", s.rewrites)
+		add("url-rewrite-interceptors: %d assignment(s) rewrite a built request's method, host, or path (net/http Request.URL/Method, directly or through an alias or helper, or resty Request.URL/Method); those requests may reach other routes", s.rewrites)
 	}
 	for _, w := range s.wrappers {
 		switch {

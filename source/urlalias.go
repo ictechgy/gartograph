@@ -1,0 +1,412 @@
+// 참조 값의 별칭과 제자리 쓰기 — 변수 하나를 한 번만 대입했어도 내용은 바뀔 수 있다.
+//
+// *url.URL과 []byte·[]rune은 다른 이름(별칭 변수, 필드, 도우미 함수의 파라미터, 결과)으로 같은 값을 고칠 수 있다.
+// `v := u; v.Path = "/new"`에서 u는 한 번만 대입됐지만 u.String()은 새 경로다. 여기서는 값이 어느 이름에서 어느
+// 이름으로 갔는지를 잇고, 어느 이름으로든 고친 값이 닿는 이름을 모두 모르는 쓰기로 표시한다.
+//
+// 방향이 중요하다. 이름 x로 고치면 x에 값을 준 쪽(원본)과 원본에서 갈라진 쪽이 함께 바뀌지만, 읽기만 하는 도우미의
+// 파라미터를 거쳐 무관한 다른 원본까지 번지지는 않는다. 값 복사(`c := *u`)는 잇지 않는다.
+package source
+
+import (
+	"go/ast"
+	"go/token"
+	"go/types"
+	"strings"
+
+	"golang.org/x/tools/go/packages"
+)
+
+// resultRef는 모듈 함수의 결과 자리다.
+type resultRef struct {
+	fn    *types.Func
+	index int
+}
+
+// refGraph는 참조 값의 이름 사이 흐름이다. 이름은 변수·필드 객체, 함수 결과(resultRef), 요청의 URL을 읽은
+// 자리(`req.URL` 선택식) 중 하나다.
+type refGraph struct {
+	sources, targets map[any][]any
+	mutated          map[any]bool
+	order            []any
+}
+
+// newRefGraph는 빈 그래프다.
+func newRefGraph() *refGraph {
+	return &refGraph{sources: map[any][]any{}, targets: map[any][]any{}, mutated: map[any]bool{}}
+}
+
+// flow는 src의 값이 dst 이름으로도 불린다는 것을 적는다.
+func (g *refGraph) flow(dst, src any) {
+	if dst == nil || src == nil {
+		return
+	}
+	g.sources[dst] = append(g.sources[dst], src)
+	g.targets[src] = append(g.targets[src], dst)
+}
+
+// mutate는 이름을 통한 제자리 쓰기(나 추적하지 못하는 곳으로 넘어감)를 적는다.
+func (g *refGraph) mutate(ref any) {
+	if ref != nil && !g.mutated[ref] {
+		g.mutated[ref] = true
+		g.order = append(g.order, ref)
+	}
+}
+
+// solve는 고친 값이 닿는 이름을 찾는다. through는 그 이름으로 고친 것과 같은 이름(원본 쪽), 나머지는 고친 값을
+// 보게 되는 이름이다.
+func (g *refGraph) solve() (through, seen map[any]bool) {
+	through, seen = map[any]bool{}, map[any]bool{}
+	queue := append([]any(nil), g.order...)
+	for len(queue) > 0 {
+		ref := queue[0]
+		queue = queue[1:]
+		if !through[ref] {
+			through[ref] = true
+			queue = append(queue, g.sources[ref]...)
+		}
+	}
+	for ref := range through {
+		queue = append(queue, ref)
+	}
+	for len(queue) > 0 {
+		ref := queue[0]
+		queue = queue[1:]
+		if !seen[ref] {
+			seen[ref] = true
+			queue = append(queue, g.targets[ref]...)
+		}
+	}
+	return through, seen
+}
+
+// indexReferences는 참조 값의 흐름과 제자리 쓰기를 모아 닿는 변수를 모르는 쓰기로 표시한다. 함수 값 변수를 풀어야
+// 하므로 대입 색인이 끝난 뒤에 부른다.
+func (idx *valueIndex) indexReferences(pkgs []*packages.Package) {
+	g := newRefGraph()
+	for _, p := range pkgs {
+		if p.TypesInfo == nil {
+			continue
+		}
+		for _, f := range p.Syntax {
+			ast.Inspect(f, func(n ast.Node) bool {
+				idx.observeReference(g, p.TypesInfo, n)
+				return true
+			})
+		}
+	}
+	through, seen := g.solve()
+	for ref := range seen {
+		if obj, ok := ref.(types.Object); ok {
+			idx.unknown[obj] = true
+		}
+	}
+	for ref := range through {
+		if sel, ok := ref.(*ast.SelectorExpr); ok {
+			idx.requestRewrites[sel.Pos()] = true
+		}
+	}
+}
+
+// observeReference는 노드 하나의 흐름과 쓰기를 적는다.
+func (idx *valueIndex) observeReference(g *refGraph, info *types.Info, n ast.Node) {
+	switch node := n.(type) {
+	case *ast.AssignStmt:
+		for _, lhs := range node.Lhs {
+			idx.observeInPlaceWrite(g, info, lhs)
+		}
+		idx.assignReferences(g, info, node.Lhs, node.Rhs)
+	case *ast.ValueSpec:
+		lhs := make([]ast.Expr, len(node.Names))
+		for i, name := range node.Names {
+			lhs[i] = name
+		}
+		idx.assignReferences(g, info, lhs, node.Values)
+	case *ast.IncDecStmt:
+		idx.observeInPlaceWrite(g, info, node.X)
+	case *ast.UnaryExpr:
+		if node.Op == token.AND {
+			// `&u.Path`는 그 주소로 경로를 고칠 수 있다.
+			idx.observeInPlaceWrite(g, info, node.X)
+		}
+	case *ast.SendStmt:
+		g.mutate(idx.refOf(info, node.Value))
+	case *ast.CompositeLit:
+		idx.literalReferences(g, info, node)
+	case *ast.CallExpr:
+		idx.callReferences(g, info, node)
+	case *ast.FuncDecl:
+		if fn, ok := info.Defs[node.Name].(*types.Func); ok && node.Body != nil {
+			idx.returnReferences(g, info, fn, node.Body)
+		}
+	case *ast.FuncLit:
+		// 함수 리터럴의 결과는 누가 받는지 잇지 않는다.
+		for _, ret := range functionReturns(node.Body) {
+			for _, expr := range ret.Results {
+				g.mutate(idx.refOf(info, expr))
+			}
+		}
+	}
+}
+
+// urlRoutingFields는 요청이 닿는 라우트를 바꾸는 url.URL 필드다. query·fragment·userinfo는 채널(동사, 경로,
+// authority)에 들지 않는다.
+var urlRoutingFields = map[string]bool{"Scheme": true, "Host": true, "Path": true, "RawPath": true, "Opaque": true}
+
+// observeInPlaceWrite는 대상 식이 참조 값의 내용을 고치는 자리(`u.Path = …`, `*u = …`, `b[i] = …`)인지 본다.
+// 요청의 URL을 바로 고치는 `req.URL.Path = …`는 rewritesRequest가 센다.
+func (idx *valueIndex) observeInPlaceWrite(g *refGraph, info *types.Info, lhs ast.Expr) {
+	switch e := unparen(lhs).(type) {
+	case *ast.SelectorExpr:
+		if urlRoutingFields[e.Sel.Name] && typeKey(info.TypeOf(e.X)) == "net/url.URL" && !isRequestURL(info, e.X) {
+			g.mutate(idx.refOf(info, e.X))
+		}
+	case *ast.StarExpr:
+		g.mutate(idx.refOf(info, e.X))
+	case *ast.IndexExpr:
+		if ref := idx.refOf(info, e.X); ref != nil {
+			g.mutate(ref)
+		} else if t := info.TypeOf(e.X); t != nil {
+			if _, isArray := t.Underlying().(*types.Array); isArray {
+				idx.markUnknown(info, e.X)
+			}
+		}
+	}
+}
+
+// assignReferences는 대입의 흐름을 적는다. 참조 이름이 없는 자리(슬라이스 원소, any 변수)에 넣은 값은 추적하지 못한다.
+func (idx *valueIndex) assignReferences(g *refGraph, info *types.Info, lhs, rhs []ast.Expr) {
+	if len(rhs) == 1 && len(lhs) > 1 {
+		call, ok := unparen(rhs[0]).(*ast.CallExpr)
+		if !ok {
+			return
+		}
+		if target := idx.resolveCall(info, call); target.fn != nil && idx.bodies[target.fn] {
+			for i, target0 := range lhs {
+				g.flow(idx.refOf(info, target0), resultRef{fn: target.fn, index: i})
+			}
+		}
+		return
+	}
+	if len(lhs) != len(rhs) {
+		return
+	}
+	for i := range lhs {
+		if id, ok := unparen(lhs[i]).(*ast.Ident); ok && id.Name == "_" {
+			continue
+		}
+		idx.passReference(g, idx.refOf(info, lhs[i]), idx.refOf(info, rhs[i]))
+	}
+}
+
+// passReference는 값을 이름에 넘긴다. 받을 이름이 없으면 어디서든 고칠 수 있다고 본다.
+func (idx *valueIndex) passReference(g *refGraph, dst, src any) {
+	if dst == nil {
+		g.mutate(src)
+		return
+	}
+	g.flow(dst, src)
+}
+
+// literalReferences는 리터럴 원소로 들어간 참조 값을 적는다. 구조체 필드는 그 필드 이름으로 잇고, 슬라이스·맵 원소는
+// 추적하지 못한다.
+func (idx *valueIndex) literalReferences(g *refGraph, info *types.Info, lit *ast.CompositeLit) {
+	st, isStruct := derefStruct(info.TypeOf(lit))
+	for i, elt := range lit.Elts {
+		value := elt
+		var field *types.Var
+		if kv, ok := elt.(*ast.KeyValueExpr); ok {
+			value = kv.Value
+			if key, ok := kv.Key.(*ast.Ident); ok && isStruct {
+				field = fieldByName(st, key.Name)
+			}
+		} else if isStruct && i < st.NumFields() {
+			field = st.Field(i)
+		}
+		src := idx.refOf(info, value)
+		if src == nil {
+			continue
+		}
+		if field == nil || !isReferenceType(field.Type()) {
+			g.mutate(src)
+			continue
+		}
+		g.flow(field.Origin(), src)
+	}
+}
+
+// callReferences는 호출 인자로 넘어간 참조 값과, 포인터 리시버 메서드가 암묵적으로 주소를 꺼낸 변수를 적는다.
+func (idx *valueIndex) callReferences(g *refGraph, info *types.Info, call *ast.CallExpr) {
+	if tv, ok := info.Types[call.Fun]; ok && tv.IsType() {
+		return
+	}
+	if id, ok := unparen(call.Fun).(*ast.Ident); ok && len(call.Args) > 0 {
+		if _, builtin := info.Uses[id].(*types.Builtin); builtin {
+			if id.Name == "copy" || id.Name == "clear" {
+				g.mutate(idx.refOf(info, call.Args[0]))
+			}
+			return
+		}
+	}
+	idx.markImplicitAddress(info, call)
+	target := idx.resolveCall(info, call)
+	if target.fn != nil && funcKey(target.fn) == "net/url.URL.UnmarshalBinary" {
+		g.mutate(idx.refOf(info, target.recv))
+	}
+	tracked := target.lit != nil || (target.fn != nil && idx.bodies[target.fn])
+	for i, arg := range target.args {
+		src := idx.refOf(info, arg)
+		if src == nil {
+			continue
+		}
+		if !tracked {
+			if !readsOnly(target.fn) {
+				g.mutate(src)
+			}
+			continue
+		}
+		var dst any
+		if param := fixedParam(target.sig, i); param != nil && isReferenceType(param.Type()) {
+			dst = param
+		}
+		idx.passReference(g, dst, src)
+	}
+	if !target.resolved() {
+		for _, arg := range call.Args {
+			g.mutate(idx.refOf(info, arg))
+		}
+	}
+}
+
+// fixedParam은 가변 파라미터가 아닌 i번째 파라미터다(없으면 nil).
+func fixedParam(sig *types.Signature, i int) *types.Var {
+	if sig == nil || i >= sig.Params().Len() || (sig.Variadic() && i == sig.Params().Len()-1) {
+		return nil
+	}
+	return sig.Params().At(i)
+}
+
+// markImplicitAddress는 주소를 꺼낼 수 있는 값에 포인터 리시버 메서드를 부른 자리(`p.Set(…)`)를 모르는 쓰기로 본다.
+// url.URL의 메서드는 값을 고치지 않는다(UnmarshalBinary는 callReferences가 본다).
+func (idx *valueIndex) markImplicitAddress(info *types.Info, call *ast.CallExpr) {
+	sel, ok := unparen(call.Fun).(*ast.SelectorExpr)
+	if !ok {
+		return
+	}
+	s := info.Selections[sel]
+	if s == nil || s.Kind() != types.MethodVal || typeKey(s.Recv()) == "net/url.URL" {
+		return
+	}
+	fn, ok := s.Obj().(*types.Func)
+	if !ok || fn.Signature().Recv() == nil {
+		return
+	}
+	_, wantsPointer := types.Unalias(fn.Signature().Recv().Type()).(*types.Pointer)
+	_, hasPointer := s.Recv().Underlying().(*types.Pointer)
+	if wantsPointer && !hasPointer {
+		idx.markUnknown(info, sel.X)
+	}
+}
+
+// returnReferences는 모듈 함수가 돌려준 참조 값을 결과 자리에 잇는다. 이름 있는 결과의 빈 return은 그 변수를 잇는다.
+func (idx *valueIndex) returnReferences(g *refGraph, info *types.Info, fn *types.Func, body *ast.BlockStmt) {
+	results := fn.Signature().Results()
+	for _, ret := range functionReturns(body) {
+		for i := 0; i < results.Len(); i++ {
+			dst := resultRef{fn: fn, index: i}
+			switch {
+			case len(ret.Results) == results.Len():
+				g.flow(dst, idx.refOf(info, ret.Results[i]))
+			case len(ret.Results) == 0 && isReferenceType(results.At(i).Type()):
+				g.flow(dst, results.At(i))
+			case len(ret.Results) == 1:
+				if call, ok := unparen(ret.Results[0]).(*ast.CallExpr); ok {
+					if target := idx.resolveCall(info, call); target.fn != nil && idx.bodies[target.fn] {
+						g.flow(dst, resultRef{fn: target.fn, index: i})
+					}
+				}
+			}
+		}
+	}
+}
+
+// refOf는 참조 타입 식의 이름이다(참조 타입이 아니거나 새 값이면 nil).
+func (idx *valueIndex) refOf(info *types.Info, expr ast.Expr) any {
+	if expr == nil {
+		return nil
+	}
+	expr = unparen(expr)
+	if slice, ok := expr.(*ast.SliceExpr); ok {
+		expr = unparen(slice.X)
+	}
+	switch e := expr.(type) {
+	case *ast.Ident:
+		obj := info.Defs[e]
+		if obj == nil {
+			obj = info.Uses[e]
+		}
+		if v, ok := obj.(*types.Var); ok && isReferenceType(v.Type()) {
+			return v.Origin()
+		}
+	case *ast.SelectorExpr:
+		if isRequestURL(info, e) {
+			return e
+		}
+		v, ok := info.Uses[e.Sel].(*types.Var)
+		if ok && isReferenceType(v.Type()) {
+			return v.Origin()
+		}
+	case *ast.CallExpr:
+		if !isReferenceType(info.TypeOf(e)) {
+			return nil
+		}
+		if target := idx.resolveCall(info, e); target.fn != nil && idx.bodies[target.fn] {
+			return resultRef{fn: target.fn}
+		}
+	}
+	return nil
+}
+
+// isRequestURL은 식이 net/http 요청의 URL 필드인지 본다. 필드 객체 하나가 모든 요청의 URL이라 읽은 자리로 구분한다.
+func isRequestURL(info *types.Info, expr ast.Expr) bool {
+	sel, ok := unparen(expr).(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "URL" {
+		return false
+	}
+	s := info.Selections[sel]
+	return s != nil && s.Kind() == types.FieldVal && typeKey(s.Recv()) == "net/http.Request"
+}
+
+// isReferenceType은 다른 이름으로 내용을 고칠 수 있는 URL 재료 타입(*url.URL, []byte, []rune)인지 본다.
+func isReferenceType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Pointer:
+		return typeKey(u.Elem()) == "net/url.URL"
+	case *types.Slice:
+		return isTextUnit(u.Elem())
+	}
+	return false
+}
+
+// isTextUnit은 문자열로 바꿀 수 있는 슬라이스의 원소(byte·rune)인지 본다.
+func isTextUnit(t types.Type) bool {
+	b, ok := t.Underlying().(*types.Basic)
+	return ok && (b.Kind() == types.Uint8 || b.Kind() == types.Int32)
+}
+
+// readOnlyPackages는 받은 URL·바이트를 고치지 않는 표준 라이브러리 패키지다. 그 밖의 모듈 밖 함수는 고칠 수 있다고 본다.
+var readOnlyPackages = map[string]bool{
+	"fmt": true, "log": true, "log/slog": true, "errors": true, "strings": true, "net/url": true,
+	"net/http": true, "net/http/httputil": true, "net/http/cookiejar": true, "encoding/json": true,
+}
+
+// readsOnly는 모듈 밖 함수가 인자를 읽기만 하는지 본다. json.Unmarshal류는 `&u`로 받으므로 따로 모르는 쓰기가 된다.
+func readsOnly(fn *types.Func) bool {
+	if fn == nil || fn.Pkg() == nil || !readOnlyPackages[fn.Pkg().Path()] {
+		return false
+	}
+	return !strings.HasPrefix(fn.Name(), "Unmarshal")
+}

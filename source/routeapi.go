@@ -50,11 +50,13 @@ const (
 type deriveKind int
 
 const (
-	deriveChiRoute  deriveKind = iota + 1 // chi Route: 새 Mux를 접두사에 Mount한다
-	deriveChiInline                       // chi Group·With: 같은 트리의 inline Mux
-	deriveGinGroup                        // gin Group: joinPaths(base, rel)
-	deriveEchoGroup                       // echo Group: 접두사 문자열을 이어 붙인다
-	deriveEchoHost                        // echo Host: host 전용 라우터
+	deriveChiRoute     deriveKind = iota + 1 // chi Route: 새 Mux를 접두사에 Mount한다
+	deriveChiInline                          // chi Group·With: 같은 트리의 inline Mux
+	deriveGinGroup                           // gin Group: joinPaths(base, rel)
+	deriveEchoGroup                          // echo Group: 접두사 문자열을 이어 붙인다
+	deriveEchoHost                           // echo Host: host 전용 라우터
+	deriveRestyRequest                       // resty R()·NewRequest(): 클라이언트 설정을 물려받는 새 요청
+	deriveRestyHelper                        // 요청을 돌려주는 모듈 함수 호출: 그 요청의 설정을 물려받는다
 )
 
 // regSpec은 라우터 호출 하나의 인자 규칙이다. 인자 번호가 -1이면 그 인자가 없다.
@@ -208,6 +210,39 @@ var routerConstructors = map[string]routeFramework{
 	ginPath + "..New":       fwGin,
 	ginPath + "..Default":   fwGin,
 	echoPath + "..New":      fwEcho,
+}
+
+// handlerServers는 받은 핸들러를 서버의 최상위 핸들러로 쓰는 함수와 그 인자 번호다.
+var handlerServers = map[string]int{
+	"net/http..ListenAndServe":              1,
+	"net/http..ListenAndServeTLS":           3,
+	"net/http..Serve":                       1,
+	"net/http..ServeTLS":                    1,
+	"net/http/httptest..NewServer":          0,
+	"net/http/httptest..NewTLSServer":       0,
+	"net/http/httptest..NewUnstartedServer": 0,
+}
+
+// handlerWrappers는 요청 경로를 바꾸지 않고 받은 핸들러를 부르는 라이브러리 래퍼와 그 인자 번호다. 여기 없는 모듈 밖
+// 래퍼는 경로를 고칠 수 있다고 보고 안쪽 라우터를 base로 낮춘다.
+var handlerWrappers = map[string]int{
+	"net/http..TimeoutHandler":                                                  0,
+	"net/http..MaxBytesHandler":                                                 0,
+	"net/http..AllowQuerySemicolons":                                            0,
+	"net/http.CrossOriginProtection.Handler":                                    0,
+	"golang.org/x/net/http2/h2c..NewHandler":                                    0,
+	"github.com/rs/cors.Cors.Handler":                                           0,
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp..NewHandler": 0,
+	ginPath + "..WrapH":                                                         0,
+	echoPath + "..WrapHandler":                                                  0,
+}
+
+// routerReaders는 라우터를 읽기만 하는 모듈 밖 함수다 — 넘겨도 마운트되지 않는다.
+var routerReaders = map[string]bool{
+	chiPath + "..Walk":                            true,
+	"github.com/go-chi/docgen..PrintRoutes":       true,
+	"github.com/go-chi/docgen..JSONRoutesDoc":     true,
+	"github.com/go-chi/docgen..MarkdownRoutesDoc": true,
 }
 
 // routerTypes는 흐름 분석이 값을 추적하는 라우터·핸들러 타입이다("패키지 경로.이름").

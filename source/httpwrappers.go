@@ -183,10 +183,13 @@ func wrapperMethod(decl WrapperDecl, args []wrapperArg) string {
 type goWrapper struct {
 	index int
 	decl  WrapperDecl
-	// keys는 실제 선언으로 확인한 조회 키다: 함수면 funcKey("pkg..Name"·"pkg.Type.Name"), 생성자면
-	// typeKey("pkg.Type"). owner 문자열만으로는 "import 경로"와 "경로.타입"을 가를 수 없어(점이 든 마지막
+	// keys는 실제 선언으로 확인한 조회 키다: 함수면 funcKey("pkg..Name"·"pkg.Type.Name"), 생성자는
+	// made로 맞춘다. owner 문자열만으로는 "import 경로"와 "경로.타입"을 가를 수 없어(점이 든 마지막
 	// 경로 원소) 선언을 찾은 해석만 쓴다.
-	keys  map[string]bool
+	keys map[string]bool
+	// made는 생성자 선언이 가리키는 struct 타입의 객체다. 이름이 아니라 객체로 맞춰야 함수 안에서 같은 이름으로 선언한
+	// 타입이 래퍼로 읽히지 않고, 공개 별칭(`type Client = raw.Client`)이 원래 타입의 리터럴과 이어진다.
+	made  *types.TypeName
 	found bool
 	calls int
 	// unbound는 pathArg를 바인딩하지 못한 호출 수다.
@@ -221,8 +224,8 @@ func resolveDeclarations(wrappers []*goWrapper, pkgs []*packages.Package, ids sy
 	}
 	for _, w := range wrappers {
 		if w.decl.Kind == "constructor" {
-			w.found = structTypeNamed(byPath, w.decl.Owner, w.decl.Name)
-			w.keys[w.decl.Owner] = w.found
+			w.made = structTypeNamed(byPath, w.decl.Owner, w.decl.Name)
+			w.found = w.made != nil
 			continue
 		}
 		for _, fn := range declaredFuncs(byPath, w.decl.Owner, w.decl.Name) {
@@ -233,22 +236,45 @@ func resolveDeclarations(wrappers []*goWrapper, pkgs []*packages.Package, ids sy
 	}
 }
 
-// structTypeNamed는 owner가 name이라는 struct 타입인지 본다.
-func structTypeNamed(byPath map[string]*types.Package, owner, name string) bool {
+// constructs는 리터럴 타입이 이 생성자 선언의 타입인지 본다.
+func (w *goWrapper) constructs(t types.Type) bool {
+	return w.made != nil && namedObject(t) == w.made
+}
+
+// namedObject는 별칭과 포인터를 벗긴 명명 타입의 선언 객체다(제네릭 인스턴스는 원형, 이름 없는 타입은 nil).
+func namedObject(t types.Type) *types.TypeName {
+	if t == nil {
+		return nil
+	}
+	t = types.Unalias(t)
+	if ptr, ok := t.(*types.Pointer); ok {
+		t = types.Unalias(ptr.Elem())
+	}
+	named, ok := t.(*types.Named)
+	if !ok {
+		return nil
+	}
+	return named.Origin().Obj()
+}
+
+// structTypeNamed는 owner가 name이라는 struct 타입(이나 그 별칭)이면 실제 타입의 객체다.
+func structTypeNamed(byPath map[string]*types.Package, owner, name string) *types.TypeName {
 	i := strings.LastIndex(owner, ".")
 	if i <= 0 || owner[i+1:] != name {
-		return false
+		return nil
 	}
 	pkg := byPath[owner[:i]]
 	if pkg == nil {
-		return false
+		return nil
 	}
 	tn, ok := pkg.Scope().Lookup(name).(*types.TypeName)
 	if !ok {
-		return false
+		return nil
 	}
-	_, isStruct := tn.Type().Underlying().(*types.Struct)
-	return isStruct
+	if _, isStruct := derefStruct(tn.Type()); !isStruct {
+		return nil
+	}
+	return namedObject(tn.Type())
 }
 
 // declaredFuncs는 owner·name이 가리키는 함수(패키지 함수, 타입에 선언된 메서드, 인터페이스 메서드)다.
@@ -287,10 +313,15 @@ func typeMethodsNamed(tn *types.TypeName, name string) []*types.Func {
 		}
 		return out
 	}
-	named, ok := tn.Type().(*types.Named)
+	t := types.Unalias(tn.Type())
+	if ptr, ok := t.(*types.Pointer); ok && tn.IsAlias() {
+		t = types.Unalias(ptr.Elem())
+	}
+	named, ok := t.(*types.Named)
 	if !ok {
 		return out
 	}
+	named = named.Origin()
 	for m := range named.Methods() {
 		if m.Name() == name {
 			out = append(out, m)

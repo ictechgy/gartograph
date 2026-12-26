@@ -1,0 +1,305 @@
+// route-call의 거짓 확정 회귀 테스트 — 값이 다른 이름으로 바뀌거나 요청마다 설정이 다르면 정적 경로를 주장하지 않는다.
+package source
+
+import (
+	"strings"
+	"testing"
+)
+
+// callCase는 본문 하나와 기대 사실이다(usr는 비교에서 뗀다).
+type callCase struct {
+	name, body string
+	want       []string
+	// rewrites는 url-rewrite-interceptors 한계의 기대 개수다(0이면 없어야 한다).
+	rewrites string
+}
+
+// runCallCases는 사례마다 모듈을 만들어 사실과 한계를 대조한다.
+func runCallCases(t *testing.T, header string, cases []callCase, stubs ...string) {
+	t.Helper()
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			doc := clientDoc(t, clientModule(t, "", map[string]string{"c/c.go": header + c.body}, stubs...), nil)
+			for i := range doc.Facts {
+				doc.Facts[i].Symbol = nil
+			}
+			assertCalls(t, doc, c.want)
+			got := ""
+			for _, l := range doc.Limitations {
+				if rest, ok := strings.CutPrefix(l, "url-rewrite-interceptors: "); ok {
+					got, _, _ = strings.Cut(rest, " ")
+				}
+			}
+			if got != c.rewrites {
+				t.Errorf("url-rewrite-interceptors = %q, want %q: %q", got, c.rewrites, doc.Limitations)
+			}
+		})
+	}
+}
+
+// urlHeader는 *url.URL 별칭 fixture의 공통 머리다.
+const urlHeader = `package c
+
+import (
+	"fmt"
+	"net/http"
+	"net/url"
+)
+
+var _ = fmt.Sprint
+
+type box struct{ base *url.URL }
+
+func setPath(u *url.URL)      { u.Path = "/helper" }
+func forward(u *url.URL)      { setPath(u) }
+func same(u *url.URL) *url.URL { return u }
+func show(u *url.URL) string  { return u.Host }
+`
+
+// TestURLAliasMutation은 *url.URL을 다른 이름으로 고친 요청이 옛 경로로 확정되지 않는지 본다.
+func TestURLAliasMutation(t *testing.T) {
+	const parse = `u, _ := url.Parse("https://h.example/old"); `
+	dynamic, static := []string{"GET <dynamic> base"}, []string{"GET /old root host=h.example"}
+	runCallCases(t, urlHeader, []callCase{
+		{name: "alias", body: `func F() { ` + parse + `v := u; v.Path = "/new"; http.Get(u.String()) }`, want: dynamic},
+		{name: "source of the alias", body: `func F() { ` + parse + `v := u; u.Path = "/new"; http.Get(v.String()) }`, want: dynamic},
+		{name: "helper", body: `func F() { ` + parse + `setPath(u); http.Get(u.String()) }`, want: dynamic},
+		{name: "nested helper", body: `func F() { ` + parse + `forward(u); http.Get(u.String()) }`, want: dynamic},
+		{name: "returned alias", body: `func F() { ` + parse + `v := same(u); v.Host = "x"; http.Get(u.String()) }`, want: dynamic},
+		{name: "struct field", body: `func F() { ` + parse + `c := box{base: u}; c.base.Path = "/new"; http.Get(u.String()) }`, want: dynamic},
+		{name: "whole value", body: `func F() { ` + parse + `v := u; *v = url.URL{Path: "/new"}; http.Get(u.String()) }`, want: dynamic},
+		{name: "field address", body: `func F() { ` + parse + `v := u; p := &v.Path; *p = "/new"; http.Get(u.String()) }`, want: dynamic},
+		{name: "slice element", body: `func F() { ` + parse + `all := []*url.URL{u}; all[0].Path = "/new"; http.Get(u.String()) }`, want: dynamic},
+		{name: "function value", body: `func F(edit func(*url.URL)) { ` + parse + `edit(u); http.Get(u.String()) }`, want: dynamic},
+		{name: "value copy", body: `func F() { ` + parse + `c := *u; c.Path = "/new"; http.Get(u.String()) }`, want: static},
+		{name: "read-only helper", body: `func F() { ` + parse + `_ = show(u); fmt.Println(u); http.Get(u.String()) }`, want: static},
+		{name: "read-only helper shared with a changed URL", body: `func F() { ` + parse +
+			`w, _ := url.Parse("https://w.example/w"); w.Path = "/x"; _ = show(w); _ = show(u); http.Get(u.String()) }`, want: static},
+	})
+}
+
+// TestRequestURLRewrites는 만든 요청의 URL을 별칭·도우미로 고친 자리를 세고, query만 붙이는 관용구는 세지 않는지 본다.
+func TestRequestURLRewrites(t *testing.T) {
+	const make = `req, _ := http.NewRequest("GET", "https://h.example/old", nil); `
+	want := []string{"GET /old root host=h.example"}
+	runCallCases(t, urlHeader, []callCase{
+		{name: "query", body: `func F() { ` + make + `q := req.URL.Query(); q.Set("a", "b"); req.URL.RawQuery = q.Encode(); req.URL.Fragment = "x" }`, want: want},
+		{name: "query through an alias", body: `func F() { ` + make + `u := req.URL; u.RawQuery = "a=b" }`, want: want},
+		{name: "path", body: `func F() { ` + make + `req.URL.Path = "/new"; req.URL.Host = "x" }`, want: want, rewrites: "2"},
+		{name: "alias", body: `func F() { ` + make + `u := req.URL; u.Path = "/new" }`, want: want, rewrites: "1"},
+		{name: "helper", body: `func F() { ` + make + `setPath(req.URL); _ = show(req.URL) }`, want: want, rewrites: "1"},
+	})
+}
+
+// TestInPlaceTextMutation은 바이트 슬라이스와 문자열 포인터를 제자리에서 고친 값을 믿지 않는지 본다.
+// 호스트 바로 뒤에 모르는 값이 붙으면 호스트 이름도 이어질 수 있어 기준점까지 미정이다.
+func TestInPlaceTextMutation(t *testing.T) {
+	runCallCases(t, `package c
+
+import "net/http"
+
+type Path string
+
+func (p *Path) Set(v string) { *p = Path(v) }
+
+func poke(b []byte) { b[1] = 'z' }
+
+const host = "https://h.example"
+`, []callCase{
+		{name: "index", body: `func F() { b := []byte("/a/0"); b[3] = '9'; http.Get(host + string(b)) }`, want: []string{"GET <dynamic> base"}},
+		{name: "helper", body: `func F() { b := []byte("/a/0"); poke(b); http.Get(host + string(b)) }`, want: []string{"GET <dynamic> base"}},
+		{name: "copy", body: `func F() { b := []byte("/a/0"); copy(b, "/b"); http.Get(host + string(b)) }`, want: []string{"GET <dynamic> base"}},
+		{name: "untouched", body: `func F() { b := []byte("/a/0"); http.Get(host + string(b)) }`, want: []string{"GET /a/0 root host=h.example"}},
+		{name: "pointer receiver", body: `func F() { var p Path = "/a"; p.Set("/b"); http.Get(host + string(p)) }`, want: []string{"GET <dynamic> base"}},
+	})
+}
+
+// TestFormattedValues는 fmt가 메서드로 찍는 값과 문자 변환을 원시 상수로 풀지 않는지 본다.
+func TestFormattedValues(t *testing.T) {
+	runCallCases(t, `package c
+
+import (
+	"fmt"
+	"net/http"
+	"net/url"
+)
+
+var _ url.URL
+
+type Kind int
+
+const User Kind = 1
+
+func (Kind) String() string { return "users" }
+
+type Env string
+
+const Prod Env = "prod"
+
+func (e Env) String() string { return "env-" + string(e) }
+
+type Fail string
+
+func (Fail) Error() string { return "failed" }
+
+type Hex int
+
+func (Hex) Format(s fmt.State, verb rune) {}
+
+type Plain int
+
+const host = "https://h.example"
+`, []callCase{
+		{name: "stringer", body: `func F() { http.Get(fmt.Sprintf(host+"/v1/%v/%d", User, User)) }`, want: []string{"GET /v1/{}/1 root host=h.example"}},
+		{name: "string stringer", body: `func F() { http.Get(fmt.Sprintf(host+"/v1/%s", Prod)) }`, want: []string{"GET /v1/{} root host=h.example"}},
+		{name: "stringer variable", body: `func F() { e := Prod; http.Get(fmt.Sprintf(host+"/v1/%s", e)) }`, want: []string{"GET /v1/{} root host=h.example"}},
+		{name: "error", body: `func F() { http.Get(fmt.Sprintf(host+"/v1/%s", Fail("x"))) }`, want: []string{"GET /v1/{} root host=h.example"}},
+		{name: "formatter", body: `func F() { http.Get(fmt.Sprintf(host+"/v1/%d", Hex(3))) }`, want: []string{"GET /v1/{} root host=h.example"}},
+		{name: "plain", body: `func F() { http.Get(fmt.Sprintf(host+"/v1/%v", Plain(3))) }`, want: []string{"GET /v1/3 root host=h.example"}},
+		{name: "concatenation keeps the raw text", body: `func F() { http.Get(host + "/v1/" + string(Prod)) }`, want: []string{"GET /v1/prod root host=h.example"}},
+		{name: "rune conversion", body: `func F() { r := 'x'; http.Get(host + "/r/" + string(r)) }`, want: []string{"GET /r/{} root host=h.example"}},
+		{name: "int conversion", body: `func F() { n := 65; http.Get(host + "/r/" + string(rune(n))) }`, want: []string{"GET /r/{} root host=h.example"}},
+		{name: "constant rune conversion", body: `func F() { http.Get(host + "/r/" + string('x')) }`, want: []string{"GET /r/x root host=h.example"}},
+		{name: "whole path value", body: `func F(p string) { u := url.URL{Scheme: "https", Host: "h.example", Path: p}; http.Get(u.String()) }`,
+			want: []string{"GET <dynamic> root prefix=/ host=h.example"}},
+		{name: "path value after a literal", body: `func F(p string) { u := url.URL{Scheme: "https", Host: "h.example", Path: "/a/" + p}; http.Get(u.String()) }`,
+			want: []string{"GET /a/{} root host=h.example"}},
+	})
+}
+
+// TestFunctionValueRequests는 함수 값으로 보낸 요청을 따라가고, 못 따라가면 공백으로 세는지 본다.
+func TestFunctionValueRequests(t *testing.T) {
+	dir := clientModule(t, "", map[string]string{"c/c.go": `package c
+
+import "net/http"
+
+type api struct{ get func(string) (*http.Response, error) }
+
+func Local() { get := http.Get; get("https://h.example/value") }
+
+func Injected() { a := api{get: http.Get}; a.get("https://h.example/field") }
+
+func Expr(c *http.Client) { head := (*http.Client).Head; head(c, "https://h.example/expr") }
+`})
+	doc := clientDoc(t, dir, nil)
+	assertCalls(t, doc, []string{"GET /value root host=h.example usr=c.Local", "HEAD /expr root host=h.example usr=c.Expr"})
+	assertClientLimitation(t, doc, "route-call-coverage: 1 use(s) of an HTTP request function as a value", "")
+}
+
+// restyHeader는 resty fixture의 공통 머리다.
+const restyHeader = `package c
+
+import "github.com/go-resty/resty/v2"
+
+`
+
+// TestRestyRequestsAreIsolated는 한 요청의 path param이 같은 클라이언트의 다른 요청에 섞이지 않는지 본다.
+func TestRestyRequestsAreIsolated(t *testing.T) {
+	const client = `c := resty.New().SetBaseURL("http://h.example"); `
+	one := `c.R().SetPathParam("id", "one").Get("/a/{id}"); `
+	raw := `c.R().SetRawPathParam("id", "two/three").Get("/b/{id}"); `
+	none := `c.R().Get("/c/{id}"); `
+	want := []string{"GET /a/{} root host=h.example", "GET <dynamic> root prefix=/b/ host=h.example", "GET /c/%7Bid%7D root host=h.example"}
+	runCallCases(t, restyHeader, []callCase{
+		{name: "in order", body: "func F() { " + client + one + raw + none + "}", want: append([]string(nil), want...)},
+		{name: "reversed", body: "func F() { " + client + none + raw + one + "}", want: append([]string(nil), want...)},
+		{name: "request helper", body: `type api struct{ c *resty.Client }
+func (a *api) req() *resty.Request { return a.c.R().SetHeader("a", "b") }
+func F() {
+	a := &api{c: resty.New().SetBaseURL("http://h.example")}
+	a.req().SetPathParam("id", "one").Get("/a/{id}")
+	a.req().Get("/c/{id}")
+}`, want: []string{"GET /a/{} root host=h.example", "GET /c/%7Bid%7D root host=h.example"}},
+		{name: "request variable", body: "func F() { " + client + `r := c.R(); r.SetPathParam("id", "one"); r.Get("/a/{id}") }`,
+			want: []string{"GET /a/{} root host=h.example"}},
+		{name: "client default is inherited", body: "func F() { " + client + `c.SetPathParam("id", "one"); c.R().Get("/a/{id}") }`,
+			want: []string{"GET /a/{} root host=h.example"}},
+		{name: "raw wins when both are set", body: "func F() { " + client + `c.SetRawPathParam("id", "a/b"); c.R().SetPathParam("id", "one").Get("/a/{id}") }`,
+			want: []string{"GET <dynamic> root prefix=/a/ host=h.example"}},
+	}, "resty")
+}
+
+// TestConditionalBaseURL은 분기 안에서만 정한 base가 유일한 base로 확정되지 않는지 본다.
+func TestConditionalBaseURL(t *testing.T) {
+	staging := "GET /s/x root host=s.example"
+	runCallCases(t, restyHeader, []callCase{
+		{name: "only in a branch", body: `func F(on bool) { c := resty.New(); if on { c.SetBaseURL("http://s.example/s") }; c.R().Get("/x") }`,
+			want: []string{staging, "GET /x base"}},
+		{name: "field in a branch", body: `func F(on bool) { c := resty.New(); switch { case on: c.BaseURL = "http://s.example/s" }; c.R().Get("/x") }`,
+			want: []string{staging, "GET /x base"}},
+		{name: "every branch", body: `func F(on bool) { c := resty.New(); if on { c.SetBaseURL("http://s.example/s") } else { c.SetBaseURL("http://p.example") }; c.R().Get("/x") }`,
+			want: []string{staging, "GET /x root host=p.example"}},
+		{name: "override of a default", body: `func F(on bool) { c := resty.New().SetBaseURL("http://p.example"); if on { c.SetBaseURL("http://s.example/s") }; c.R().Get("/x") }`,
+			want: []string{staging, "GET /x root host=p.example"}},
+	}, "resty")
+}
+
+// TestAliasAndShadowedWrappers는 공개 타입 별칭으로 선언한 래퍼는 풀리고, 함수 안의 같은 이름 타입은 래퍼가 아닌지 본다.
+func TestAliasAndShadowedWrappers(t *testing.T) {
+	dir := clientModule(t, "", map[string]string{
+		"raw/raw.go": `package raw
+
+type Client struct{}
+
+func (c *Client) Fetch(path string) {}
+
+type Endpoint struct{ Path string }
+`,
+		"pub/pub.go": `package pub
+
+import "example.com/fixture/raw"
+
+type Client = raw.Client
+
+type Endpoint = raw.Endpoint
+`,
+		"app/app.go": `package app
+
+import "example.com/fixture/pub"
+
+type Endpoint struct{ Path string }
+
+func Fetch(c *pub.Client) { c.Fetch("/v1/items") }
+
+func Public() any { return pub.Endpoint{Path: "/alias"} }
+
+func Package() any { return Endpoint{Path: "/real"} }
+
+func Local() any {
+	type Endpoint struct{ Path string }
+	return Endpoint{Path: "/local"}
+}
+`})
+	path := &WrapperArgRef{Label: "Path"}
+	doc := clientDoc(t, dir, &WrapperFile{Format: "http-wrappers", Version: 1, Wrappers: []WrapperDecl{
+		{Language: "go", Kind: "function", Owner: "example.com/fixture/pub.Client", Name: "Fetch", PathArg: &WrapperArgRef{Label: "path"}, DefaultMethod: "GET", PathAnchor: "root"},
+		{Language: "go", Kind: "constructor", Owner: "example.com/fixture/pub.Endpoint", Name: "Endpoint", PathArg: path, DefaultMethod: "GET", PathAnchor: "root"},
+		{Language: "go", Kind: "constructor", Owner: "example.com/fixture/app.Endpoint", Name: "Endpoint", PathArg: path, DefaultMethod: "GET", PathAnchor: "root"},
+	}})
+	assertCalls(t, doc, []string{"GET /v1/items root usr=app.Fetch", "GET /alias root usr=app.Public", "GET /real root usr=app.Package"})
+	if len(doc.Limitations) != 0 {
+		t.Errorf("limitations = %q, want none", doc.Limitations)
+	}
+}
+
+// TestBaseRefOwner는 필드 선언을 공유하는 두 타입의 baseRef가 각자의 필드를 가리키는지 본다.
+func TestBaseRefOwner(t *testing.T) {
+	doc := clientDoc(t, clientModule(t, "", map[string]string{"c/c.go": `package c
+
+import "net/http"
+
+type A struct{ Base string }
+
+type Z A
+
+type W struct{ A }
+
+func FA(a A) { http.Get(a.Base + "/a") }
+func FZ(z Z) { http.Get(z.Base + "/z") }
+func FW(w W) { http.Get(w.Base + "/w") }
+`}), nil)
+	assertCalls(t, doc, []string{
+		"GET /a base baseRef=example.com/fixture/c.(A).Base usr=c.FA",
+		"GET /z base baseRef=example.com/fixture/c.(Z).Base usr=c.FZ",
+		"GET /w base baseRef=example.com/fixture/c.(A).Base usr=c.FW"})
+}

@@ -372,7 +372,7 @@ func hasGoDebugMux121(f *ast.File) bool {
 
 // harvest는 흐름 분석 뒤 등록마다 사실을 만든다.
 func (s *routeScan) harvest(pkgs []*packages.Package) {
-	s.flow = newRouteFlow(s.ids)
+	s.flow = newRouteFlow(s.ids, newValueIndex(pkgs, s.ids))
 	s.flow.analyze(pkgs)
 	regs := append([]registration(nil), s.flow.regs...)
 	sort.SliceStable(regs, func(i, j int) bool { return regs[i].call.Pos() < regs[j].call.Pos() })
@@ -432,20 +432,20 @@ func (s *routeScan) isRouterMount(r registration) bool {
 	if handler == nil {
 		return false
 	}
-	info := r.pkg.TypesInfo
-	if _, inner, ok := stripPrefixCall(info, handler); ok {
-		handler = inner
+	if fn := serveHTTPFunc(r.pkg.TypesInfo.TypeOf(handler)); fn != nil && s.flow.handlers[fn.Origin()] != nil {
+		// 라우터를 감싼 모듈 핸들러는 라우터에 넘기기 전에 스스로 응답할 수도 있다 — 이 등록도 사실로 남긴다.
+		return false
 	}
-	return len(s.flow.eval(info, r.pkg, handler)) > 0
+	return s.flow.containsRouter(s.flow.eval(r.pkg.TypesInfo, r.pkg, handler))
 }
 
 // registrationPattern은 등록의 경로 패턴 원문과 패턴 안 동사(ServeMux·chi Handle)를 읽는다.
 // 경로가 상수가 아니면 ok가 거짓이다.
 func (s *routeScan) registrationPattern(r registration) (string, string, bool) {
-	if r.spec.pathArg < 0 || r.spec.pathArg >= len(r.call.Args) {
+	if r.spec.pathArg < 0 || r.spec.pathArg >= len(r.args) {
 		return "", "", false
 	}
-	raw, ok := constantString(r.pkg.TypesInfo, r.call.Args[r.spec.pathArg])
+	raw, ok := constantString(r.pkg.TypesInfo, r.args[r.spec.pathArg])
 	if !ok {
 		return "", "", false
 	}
@@ -477,11 +477,11 @@ func (s *routeScan) registrationMethods(r registration, patternMethod string) ([
 		return nil, true // ServeMux — 패턴 해석이 동사를 정한다
 	case r.spec.method != "":
 		return filterMethods([]string{r.spec.method}), true
-	case r.spec.methodArg >= 0 && r.spec.methodArg < len(r.call.Args):
-		m, ok := constantString(r.pkg.TypesInfo, r.call.Args[r.spec.methodArg])
+	case r.spec.methodArg >= 0 && r.spec.methodArg < len(r.args):
+		m, ok := constantString(r.pkg.TypesInfo, r.args[r.spec.methodArg])
 		return filterMethods([]string{methodCase(r.spec.fw, m)}), ok
-	case r.spec.methodsArg >= 0 && r.spec.methodsArg < len(r.call.Args):
-		return constantMethodList(r, r.call.Args[r.spec.methodsArg])
+	case r.spec.methodsArg >= 0 && r.spec.methodsArg < len(r.args):
+		return constantMethodList(r, r.args[r.spec.methodsArg])
 	}
 	return nil, false
 }
@@ -528,15 +528,15 @@ func constantMethodList(r registration, expr ast.Expr) ([]string, bool) {
 func (s *routeScan) handlerOf(r registration) handlerResolution {
 	idx := r.spec.handlerArg
 	if idx == handlerLast {
-		idx = len(r.call.Args) - 1
+		idx = len(r.args) - 1
 		if r.call.Ellipsis.IsValid() || idx <= r.spec.pathArg {
 			return handlerResolution{}
 		}
 	}
-	if idx < 0 || idx >= len(r.call.Args) {
+	if idx < 0 || idx >= len(r.args) {
 		return handlerResolution{}
 	}
-	return resolveHandler(s.ids, r.pkg, r.call.Args[idx], r.owner)
+	return resolveHandler(s.ids, r.pkg, r.args[idx], r.owner)
 }
 
 // initialPatterns는 등록 자체가 만드는 패턴이다. chi Mount(P, 불투명 핸들러)는 P·P/·P/*를 모두
@@ -551,18 +551,18 @@ func initialPatterns(r registration, pattern string) []mountedPattern {
 // contexts는 등록이 닿는 라우터 사슬마다 패턴 합성 결과를 만든다. 수신 라우터를 추적하지
 // 못하면 사슬 없는 base 앵커 문맥 하나다.
 func (s *routeScan) contexts(r registration, patterns []mountedPattern) []routeContext {
-	receivers := s.flow.receiverNodes(r)
-	if len(receivers) == 0 {
-		return []routeContext{s.applyChain(r.spec.fw, patterns, nil, nil)}
-	}
 	var out []routeContext
-	for _, n := range receivers {
-		chains, truncated := chainsOf(n, s.flow.nodes)
+	for _, id := range s.flow.parentIDs(s.flow.receivers(r)) {
+		if id == noParent {
+			out = append(out, s.applyChain(r.spec.fw, patterns, nodeChain{}))
+			continue
+		}
+		chains, truncated := chainsOf(s.flow.nodes[id], s.flow.nodes)
 		if truncated {
 			s.gap("route-coverage:", "route registration(s) reach their router through more than 64 mount chains; the chains beyond 64 are not declared", true).note(r.call.Pos())
 		}
 		for _, chain := range chains {
-			out = append(out, s.applyChain(r.spec.fw, patterns, chain.edges, chain.top))
+			out = append(out, s.applyChain(r.spec.fw, patterns, chain))
 		}
 	}
 	return out
@@ -572,6 +572,17 @@ func (s *routeScan) contexts(r registration, patterns []mountedPattern) []routeC
 type nodeChain struct {
 	edges []parentEdge
 	top   *routerNode
+	// tree는 등록이 실제로 들어가는 라우터 트리의 꼭대기다. StripPrefix나 Handle로 다른 라우터에 넘겨지면 그 앞까지가
+	// 한 트리라 꼭대기(top)와 다르다 — 끝 슬래시 정책과 등록 사이의 비교는 이 트리 안에서만 뜻이 있다.
+	tree *routerNode
+}
+
+// treeAfter는 노드에서 간선 e로 나간 뒤의 트리 꼭대기다.
+func treeAfter(tree, node *routerNode, e parentEdge) *routerNode {
+	if tree == nil && (e.kind == edgeStrip || e.kind == edgePass) {
+		return node
+	}
+	return tree
 }
 
 // maxChains는 한 노드가 펼칠 사슬 수 상한이다 — 넘으면 나머지는 버리고 공백으로 센다.
@@ -584,6 +595,7 @@ func chainsOf(start *routerNode, nodes []*routerNode) ([]nodeChain, bool) {
 		node  *routerNode
 		edges []parentEdge
 		seen  map[*routerNode]bool
+		tree  *routerNode
 	}
 	var out []nodeChain
 	stack := []frame{{node: start, seen: map[*routerNode]bool{start: true}}}
@@ -597,7 +609,7 @@ func chainsOf(start *routerNode, nodes []*routerNode) ([]nodeChain, bool) {
 		for i := len(fr.node.parents) - 1; i >= 0; i-- {
 			e := fr.node.parents[i]
 			if e.parent == noParent {
-				out = append(out, nodeChain{edges: append(append([]parentEdge(nil), fr.edges...), e)})
+				out = append(out, nodeChain{edges: append(append([]parentEdge(nil), fr.edges...), e), tree: treeAfter(fr.tree, fr.node, e)})
 				followed = true
 				continue
 			}
@@ -610,13 +622,17 @@ func chainsOf(start *routerNode, nodes []*routerNode) ([]nodeChain, bool) {
 				seen[k] = true
 			}
 			edges := append(append([]parentEdge(nil), fr.edges...), e)
-			stack = append(stack, frame{node: parent, edges: edges, seen: seen})
+			stack = append(stack, frame{node: parent, edges: edges, seen: seen, tree: treeAfter(fr.tree, fr.node, e)})
 			followed = true
 		}
 		// 부모가 없거나(루트) 모든 부모가 이미 지나온 순환이면 여기서 끝난다 — 순환만 남은 하위 라우터는
 		// 꼭대기가 하위 라우터라 base 앵커가 된다(등록을 조용히 잃지 않는다).
 		if !followed {
-			out = append(out, nodeChain{edges: fr.edges, top: fr.node})
+			tree := fr.tree
+			if tree == nil {
+				tree = fr.node
+			}
+			out = append(out, nodeChain{edges: fr.edges, top: fr.node, tree: tree})
 		}
 	}
 	return out, false
@@ -625,30 +641,45 @@ func chainsOf(start *routerNode, nodes []*routerNode) ([]nodeChain, bool) {
 // applyChain은 패턴에 사슬의 접두사를 안쪽부터 합성한다. 같은 프레임워크의 하위 라우터·chi
 // 마운트를 먼저, 그 뒤 StripPrefix 접두사를 템플릿 수준에서 붙인다. 상수가 아닌 접두사나 그 밖의
 // 조합을 만나면 거기서 멈추고 base 앵커다.
-func (s *routeScan) applyChain(fw routeFramework, patterns []mountedPattern, edges []parentEdge, top *routerNode) routeContext {
-	ctx := routeContext{fw: fw, patterns: append([]mountedPattern(nil), patterns...), anchor: "root", top: top}
+func (s *routeScan) applyChain(fw routeFramework, patterns []mountedPattern, chain nodeChain) routeContext {
+	ctx := routeContext{fw: fw, patterns: append([]mountedPattern(nil), patterns...), anchor: "root", top: chain.tree}
 	var ginRels, echoPrefixes []string
-	stripping := false
-	for _, e := range edges {
-		if e.dynamic || (stripping && e.kind != edgeStrip) {
+	// absolute는 등록한 라우터가 요청 경로 전체를 보는 자리를 지났다는 표시다 — 바깥 라우터의 접두사는 이 라우터의
+	// 패턴에 더해지지 않는다.
+	absolute := false
+	for _, e := range chain.edges {
+		own := e.kind == edgeDerive || e.kind == edgeChiMount
+		if e.dynamic || (own && absolute && len(ctx.strips) > 0) {
 			ctx.anchor = "base"
 			break
 		}
-		switch e.kind {
-		case edgeStrip:
-			stripping = true
+		switch {
+		case e.kind == edgeStrip:
+			absolute = true
 			ctx.strips = append(ctx.strips, e.prefix)
-		case edgeChiMount:
+		case e.kind == edgePass:
+			absolute = true
+		case absolute:
+		case e.kind == edgeChiMount:
 			ctx.patterns = chiMountAll(e.prefix, ctx.patterns)
 		default:
 			ginRels, echoPrefixes = s.applyDerive(&ctx, e, ginRels, echoPrefixes)
 		}
 	}
-	if top == nil || top.kind == nodeDerived {
+	if !chain.reachesRoot() {
 		ctx.anchor = "base"
 	}
 	s.finishChain(&ctx, ginRels, echoPrefixes)
 	return ctx
+}
+
+// reachesRoot는 사슬이 경로의 시작이 증명된 꼭대기에서 끝나는지 본다: 생성한 라우터, 기본 mux, 서버의 최상위 핸들러로
+// 넘긴 StripPrefix. 마운트도 서빙도 보이지 않는 StripPrefix는 어디에 붙는지 모른다.
+func (c nodeChain) reachesRoot() bool {
+	if c.top == nil {
+		return false
+	}
+	return c.top.kind == nodeRoot || c.top.kind == nodeDefault || (c.top.kind == nodeStrip && c.top.served)
 }
 
 // applyDerive는 하위 라우터 간선 하나를 합성한다(gin·echo는 모아 두었다가 바깥부터 합친다).
@@ -907,6 +938,20 @@ func instanceKey(top *routerNode, r registration, host string) string {
 func (s *routeScan) noteUnknownMethod(r registration, ctx routeContext, cs contextShape) {
 	g := s.gap("route-coverage:", "route registration(s) take their method from a non-constant value; they are not declared", false)
 	g.note(r.call.Pos())
+	if ctx.fw == fwEcho {
+		// 이 등록이 다른 echo 끝 파라미터의 자식일 수 있어 그 끝 슬래시 정책을 증명할 수 없다.
+		s.echoDynamic = true
+		if cs.leafPrefix != "" {
+			// 끝 파라미터 노드에 자식이 없으면 echo는 나머지 경로 전부(`/a/b`)를 그 값으로 받는다. 어느 동사인지
+			// 몰라 자식이 있는지도 증명할 수 없으므로 파라미터 앞까지의 접두사 아래를 모두 가린다.
+			if ctx.anchor != "root" || len(ctx.strips) > 0 {
+				g.unscoped = true
+				return
+			}
+			g.prefixes[cs.leafPrefix[:strings.LastIndex(cs.leafPrefix, "/")+1]] = true
+			return
+		}
+	}
 	s.scopeTemplate(g, cs.shape.template(), ctx.anchor)
 }
 
@@ -934,8 +979,8 @@ func (s *routeScan) scopeTemplate(g *routeGap, template, anchor string) {
 // registrationLocation은 등록의 위치다(경로 인자, 없으면 호출).
 func (s *routeScan) registrationLocation(r registration) *BridgeLocation {
 	pos := r.call.Pos()
-	if r.spec.pathArg >= 0 && r.spec.pathArg < len(r.call.Args) {
-		pos = r.call.Args[r.spec.pathArg].Pos()
+	if r.spec.pathArg >= 0 && r.spec.pathArg < len(r.args) {
+		pos = r.args[r.spec.pathArg].Pos()
 	}
 	return locateIn(s.root, r.pkg.Fset, pos)
 }
@@ -950,15 +995,20 @@ func locateIn(root string, fset *token.FileSet, pos token.Pos) *BridgeLocation {
 		return nil
 	}
 	rel, err := filepath.Rel(root, p.Filename)
-	if err != nil || strings.HasPrefix(rel, "..") {
+	if err != nil || outsideRoot(rel) {
 		return nil
 	}
 	return &BridgeLocation{Path: filepath.ToSlash(rel), Line: p.Line, Column: p.Column}
 }
 
+// outsideRoot는 상대 경로가 기준 디렉터리 밖인지 본다. `..api`처럼 `..`로 시작하는 이름은 안쪽이다.
+func outsideRoot(rel string) bool {
+	return rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
 // dynamicFacts는 경로가 상수가 아닌 등록을 dynamic 사실로 보존한다(원문 식, 길이 상한).
 func (s *routeScan) dynamicFacts(r registration) []pendingFact {
-	if r.spec.pathArg < 0 || r.spec.pathArg >= len(r.call.Args) {
+	if r.spec.pathArg < 0 || r.spec.pathArg >= len(r.args) {
 		return nil
 	}
 	methods, known := s.registrationMethods(r, "")
@@ -966,12 +1016,12 @@ func (s *routeScan) dynamicFacts(r registration) []pendingFact {
 		methods = []string{"ANY"}
 	}
 	var buf strings.Builder
-	if err := printer.Fprint(&buf, r.pkg.Fset, r.call.Args[r.spec.pathArg]); err != nil {
+	if err := printer.Fprint(&buf, r.pkg.Fset, r.args[r.spec.pathArg]); err != nil {
 		return nil
 	}
 	text := buf.String()
 	if len(text) > 200 {
-		text = text[:197] + "..."
+		text = truncateUTF8(text, 197) + "..."
 	}
 	s.gap("route-coverage:", "route registration(s) have non-constant path patterns; they are declared as dynamic", true).note(r.call.Pos())
 	s.echoDynamic = s.echoDynamic || r.spec.fw == fwEcho
