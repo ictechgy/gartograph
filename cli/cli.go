@@ -117,7 +117,7 @@ Usage:
   gartograph mapping [--config FILE] [--format text|json] [flags]
   gartograph init   [--dir PATH] [flags]  scaffold .gartograph.yml from observed imports
   gartograph bridges [--dir PATH] [--generated-at TS] [--out FILE]  isthmus bridge-facts (platform "go")
-  gartograph schema  [--dir PATH] [--generated-at TS] [--out FILE]
+  gartograph schema  [--dir PATH] [--tags T] [--goos OS] [--goarch ARCH] [--generated-at TS] [--out FILE]
                      isthmus persistence relation-uses (platform "go")
   gartograph routes  [--role server|client] [--dir PATH] [--pattern P]... [--tags T] [--service NAME]
                      [--wrappers FILE] [--generated-at TS] [--out FILE]
@@ -1939,7 +1939,11 @@ func cmdBridges(args []string, stdout, stderr io.Writer) int {
 func cmdSchema(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("schema", flag.ContinueOnError)
 	setFlagOutput(fs, stderr)
-	dir := fs.String("dir", ".", "module root to scan")
+	var opts source.Options
+	fs.StringVar(&opts.Dir, "dir", ".", "module root to scan")
+	fs.StringVar(&opts.Tags, "tags", "", "build tags to pass to the loader (comma-separated)")
+	fs.StringVar(&opts.GOOS, "goos", "", "target GOOS for conditional files (default: host)")
+	fs.StringVar(&opts.GOARCH, "goarch", "", "target GOARCH for conditional files (default: host)")
 	out := fs.String("out", "", "write the document to FILE instead of stdout")
 	generatedAt := fs.String("generated-at", "", "fixed generatedAt timestamp (RFC 3339, UTC)")
 	if fs.Parse(args) != nil {
@@ -1951,7 +1955,6 @@ func cmdSchema(args []string, stdout, stderr io.Writer) int {
 	}
 	// usr 확인용 그래프는 impact와 같은 exclude로 만든다 — 기본 impact 그래프에
 	// 없는 정점 ID를 usr로 실으면 trace가 순회에서 찾지 못하는 유령 신원이 된다.
-	opts := source.Options{Dir: *dir}
 	if err := applyConfigExclude(&opts); err != nil {
 		return fail(stderr, err)
 	}
