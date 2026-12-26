@@ -63,6 +63,11 @@ func TestFuncMiddlewareCopies(t *testing.T) {
 		{name: "copy written, original passed", want: base, unresolved: true, body: wrap("\t\ttmp := r.WithContext(r.Context())" + trim + "\t\tnext.ServeHTTP(w, r)")},
 		{name: "clone written and passed", want: base, unresolved: true, body: wrap("\t\ttmp := r.Clone(r.Context())" + trim + "\t\tnext.ServeHTTP(w, tmp)")},
 		{name: "struct copy", want: base, unresolved: true, body: wrap("\t\tc := *r\n\t\ttmp := &c" + trim + "\t\tnext.ServeHTTP(w, tmp)")},
+		{name: "copy unmarshalled", want: base, unresolved: true, body: wrap("\t\ttmp := r.WithContext(r.Context())\n\t\ttmp.URL.UnmarshalBinary([]byte(strings.TrimPrefix(tmp.URL.Path, \"/v2\")))\n\t\tnext.ServeHTTP(w, tmp)")},
+		{name: "url passed on", want: base, unresolved: true, body: "\nfunc edit(any) {}\n" + wrap("\t\tedit(r.URL)\n\t\tnext.ServeHTTP(w, r)")},
+		{name: "url address passed on", want: base, unresolved: true, body: "\nfunc edit(any) {}\n" + wrap("\t\tedit(&r.URL)\n\t\tnext.ServeHTTP(w, r)")},
+		{name: "url method value", want: base, unresolved: true, body: wrap("\t\tset := r.URL.UnmarshalBinary\n\t\tset([]byte(\"/x\"))\n\t\tnext.ServeHTTP(w, r)")},
+		{name: "url reads", want: root, body: wrap("\t\t_, _ = r.URL.String(), r.URL.Query()\n\t\t_, _ = r.URL.Parse(\"/x\")\n\t\t_, _ = r.URL.Host, r.URL.User\n\t\tnext.ServeHTTP(w, r)")},
 		{name: "helper writes", want: base, unresolved: true, body: "\nfunc move(r *http.Request) { r.URL.Path = \"/x\" }\n" + wrap("\t\tmove(r)\n\t\tnext.ServeHTTP(w, r)")},
 		{name: "unchanged copy variable", want: root, body: wrap("\t\ttmp := r.WithContext(r.Context())\n\t\tnext.ServeHTTP(w, tmp)")},
 		{name: "unchanged clone", want: root, body: wrap("\t\tnext.ServeHTTP(w, r.Clone(r.Context()))")},
@@ -83,7 +88,80 @@ func TestRoutersEscapeInContainers(t *testing.T) {
 		{name: "map", want: base, unresolved: true, body: "\nfunc F(send func(map[string]http.Handler)) {\n" + mux + "\tsend(map[string]http.Handler{\"a\": m})\n}"},
 		{name: "slice of structs", want: base, unresolved: true, body: box + "func F(send func([]Box)) {\n" + mux + "\tsend([]Box{{M: m}})\n}"},
 		{name: "returned struct", want: base, unresolved: true, body: box + "func F() Box {\n" + mux + "\treturn Box{M: m}\n}"},
+		{name: "named result", want: base, unresolved: true, body: box + "func F() (b Box) {\n" + mux + "\tb.M = m\n\treturn\n}"},
+		{name: "named pointer result", want: base, unresolved: true, body: box + "func F() (b *Box, err error) {\n" + mux + "\tb = &Box{M: m}\n\treturn\n}"},
+		{name: "forwarded results", want: base, unresolved: true, body: box + "func F() (Box, error) { return build() }\n\nfunc build() (Box, error) {\n" + mux + "\treturn Box{M: m}, nil\n}"},
+		{name: "named handler result", want: base, unresolved: true, body: "\ntype pass struct{ next http.Handler }\n\nfunc (p pass) ServeHTTP(w http.ResponseWriter, r *http.Request) { p.next.ServeHTTP(w, r) }\n\nfunc F() (p pass) {\n" + mux + "\tp.next = m\n\treturn\n}"},
+		{name: "tuple argument", want: base, unresolved: true, body: "\nfunc F(send func(http.Handler, int)) { send(build()) }\n\nfunc build() (http.Handler, int) {\n" + mux + "\treturn m, 0\n}"},
+		{name: "tuple parameters", want: []string{"GET /a root"}, body: "\nfunc F() { serve(build()) }\n\nfunc serve(n int, m http.Handler) { http.ListenAndServe(\":80\", m) }\n\nfunc build() (int, http.Handler) {\n" + mux + "\treturn 0, m\n}"},
 		{name: "channel", want: base, unresolved: true, body: box + "func F(out chan Box) {\n" + mux + "\tout <- Box{M: m}\n}"},
 		{name: "used in the module", want: []string{"GET /a root"}, body: box + "func F() {\n" + mux + "\tb := Box{M: m}\n\thttp.ListenAndServe(\":80\", b.M)\n}"},
 	})
+}
+
+// TestTupleRegistrations는 인자 전부를 다중 결과 호출로 받은 등록을 조용히 빠뜨리지 않는지 본다. 함께 넘긴 하위 라우터는
+// 어느 접두사에 놓이는지 모른다.
+func TestTupleRegistrations(t *testing.T) {
+	const limitation = "route-coverage: 1 route registration call(s) take all their arguments"
+	const mux = `
+type fn = func(http.ResponseWriter, *http.Request)
+
+func parts(m *http.ServeMux) (*http.ServeMux, string, fn) { return m, "GET /a", h }
+func pair() (string, fn)                                  { return "GET /a", h }
+`
+	const sub = `
+func parts() (string, http.Handler) {
+	s := http.NewServeMux()
+	s.HandleFunc("GET /inner", h)
+	return "/api/", http.StripPrefix("/api", s)
+}
+`
+	const chi = `
+func parts(m chi.Router) (chi.Router, string, http.HandlerFunc) { return m, "/a", h }
+func pair() (string, http.HandlerFunc)                          { return "/a", h }
+`
+	const gin = `package app
+
+import "github.com/gin-gonic/gin"
+
+func h(c *gin.Context) {}
+
+func pair() (string, gin.HandlerFunc) { return "/a", h }
+
+func F() { r := gin.New(); r.GET(pair()) }
+`
+	const echo = `package app
+
+import "github.com/labstack/echo/v4"
+
+func h(c echo.Context) error { return nil }
+
+func pair() (string, echo.HandlerFunc) { return "/a", h }
+
+func F() { e := echo.New(); e.GET(pair()) }
+`
+	for _, c := range []struct {
+		name, source string
+		stubs        []string
+		want         []string
+	}{
+		{name: "method expression", source: httpHeader + mux + "func F() { m := http.NewServeMux(); (*http.ServeMux).HandleFunc(parts(m)) }"},
+		{name: "bound method", source: httpHeader + mux + "func F() { m := http.NewServeMux(); m.HandleFunc(pair()) }"},
+		{name: "package function", source: httpHeader + mux + "func F() { http.HandleFunc(pair()) }"},
+		{name: "mounted router", source: httpHeader + sub + "func F() { m := http.NewServeMux(); m.Handle(parts()) }", want: []string{"GET /api/inner base"}},
+		{name: "chi method expression", source: chiHeader + chi + "func F() { chi.Router.Get(parts(chi.NewRouter())) }", stubs: []string{"chi"}},
+		{name: "chi bound", source: chiHeader + chi + "func F() { chi.NewRouter().Get(pair()) }", stubs: []string{"chi"}},
+		{name: "chi route callback", source: chiHeader + "func group() (string, func(chi.Router)) { return \"/g\", func(r chi.Router) { r.Get(\"/x\", h) } }\n\nfunc F() { chi.NewRouter().Route(group()) }", stubs: []string{"chi"}, want: []string{"GET /x base"}},
+		{name: "gin", source: gin, stubs: []string{"gin"}},
+		{name: "echo", source: echo, stubs: []string{"echo"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			doc := routeDoc(t, routeModule(t, "1.27", map[string]string{"app/app.go": c.source}, c.stubs...))
+			for i := range doc.Facts {
+				doc.Facts[i].Symbol, doc.Facts[i].TrailingSlash = nil, ""
+			}
+			assertFacts(t, doc, append([]string{}, c.want...))
+			assertLimitation(t, doc, limitation, "")
+		})
+	}
 }

@@ -546,7 +546,7 @@ func (s *clientScan) restyResults(p *packages.Package, call *ast.CallExpr, recv 
 	for _, cfg := range s.restyConfigs(s.flow.parentIDs(set)) {
 		resolved := restyPlaceholders(path, cfg)
 		bases := cfg.bases
-		if !s.hasBase(cfg, flowPos{s.flow.restyAt[call.Lparen], call.Lparen}) {
+		if !s.hasBase(cfg, flowPos{fn: s.flow.restyAt[call.Lparen], pos: call.Lparen}) {
 			bases = append(append([]restyBase(nil), bases...), restyBase{parts: []urlPart{valuePart()}})
 		}
 		for _, b := range bases {

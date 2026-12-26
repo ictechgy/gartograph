@@ -300,10 +300,16 @@ func (idx *valueIndex) callReferences(g *refGraph, info *types.Info, call *ast.C
 			switch {
 			case id.Name == "copy" || id.Name == "clear":
 				g.mutate(idx.refOf(info, call.Args[0]))
-			case id.Name == "append" && !call.Ellipsis.IsValid():
+			case id.Name == "append":
+				if idx.mayBeShortened(info, call.Args[0]) {
+					// 잘라 낸 슬라이스에 붙이면 결과를 버려도 원래 배열의 뒤 원소를 덮어쓴다.
+					g.mutate(idx.refOf(info, call.Args[0]))
+				}
 				// 슬라이스 원소로 들어간 참조 값은 추적하지 못한다. `append(a, b...)`는 원소를 복사한다.
 				for _, arg := range call.Args[1:] {
-					g.mutate(idx.refOf(info, arg))
+					if !call.Ellipsis.IsValid() {
+						g.mutate(idx.refOf(info, arg))
+					}
 				}
 			}
 			return
@@ -312,7 +318,7 @@ func (idx *valueIndex) callReferences(g *refGraph, info *types.Info, call *ast.C
 	idx.markImplicitAddress(info, call)
 	target := idx.resolveCall(info, call)
 	if target.fn != nil && funcKey(target.fn) == "net/url.URL.UnmarshalBinary" {
-		g.mutate(idx.refOf(info, target.recv))
+		idx.unmarshalsURL(g, info, call, target.recv)
 	}
 	tracked := target.lit != nil || (target.fn != nil && idx.bodies[target.fn])
 	if target.tuple {
@@ -325,7 +331,7 @@ func (idx *valueIndex) callReferences(g *refGraph, info *types.Info, call *ast.C
 			continue
 		}
 		if !tracked {
-			if !readsOnly(target.fn) {
+			if !readsOnly(target.fn) || (writesText(target.fn) && !isURLPointer(info.TypeOf(arg))) {
 				g.mutate(src)
 			}
 			continue
@@ -343,6 +349,72 @@ func (idx *valueIndex) callReferences(g *refGraph, info *types.Info, call *ast.C
 	}
 }
 
+// unmarshalsURL은 받은 URL을 통째로 바꾸는 UnmarshalBinary의 수신자를 적는다. 필드 쓰기와 같이 `(*v)`와 임베드한
+// *url.URL을 거친 수신자도 같은 URL이고, url.URL 값 변수면 그 변수가 바뀐다.
+func (idx *valueIndex) unmarshalsURL(g *refGraph, info *types.Info, call *ast.CallExpr, recv ast.Expr) {
+	if recv == nil {
+		return
+	}
+	if sel, ok := calledExpr(call).(*ast.SelectorExpr); ok {
+		if s := info.Selections[sel]; s != nil && s.Kind() == types.MethodVal {
+			if embedded := embeddedOwner(s); embedded != nil {
+				if isReferenceType(embedded.Type()) {
+					g.mutate(embedded.Origin())
+				}
+				idx.markUnknown(info, recv)
+				return
+			}
+		}
+	}
+	if ref := idx.pointerRef(info, recv); ref != nil {
+		g.mutate(ref)
+		return
+	}
+	idx.markUnknown(info, recv)
+}
+
+// mayBeShortened는 슬라이스 식이 더 긴 슬라이스를 잘라 낸 것일 수 있는지 본다: 슬라이스 식, 그것을 담은 변수, 누가 넘겼는지
+// 모르는 파라미터와 필드. 새로 만든 온전한 슬라이스에 붙인 값은 원래 원소를 바꾸지 않는다.
+func (idx *valueIndex) mayBeShortened(info *types.Info, expr ast.Expr) bool {
+	seen := map[types.Object]bool{}
+	type site struct {
+		info *types.Info
+		expr ast.Expr
+	}
+	queue := []site{{info, expr}}
+	for len(queue) > 0 {
+		at := queue[0]
+		queue = queue[1:]
+		switch e := unparen(at.expr).(type) {
+		case *ast.SliceExpr:
+			return true
+		case *ast.CallExpr:
+			// 변환과 append는 첫 인자를 물려받는다. 그 밖의 호출 결과는 모른다.
+			if len(e.Args) == 0 || !(at.info.Types[e.Fun].IsType() || isAppend(at.info, e)) {
+				return true
+			}
+			queue = append(queue, site{at.info, e.Args[0]})
+		case *ast.SelectorExpr:
+			return true
+		case *ast.Ident:
+			v, ok := at.info.Uses[e].(*types.Var)
+			if !ok || seen[v] {
+				continue
+			}
+			seen[v] = true
+			if idx.params[v] || idx.unknown[v] || v.Parent() == v.Pkg().Scope() {
+				return true
+			}
+			for _, assigned := range idx.assigns[v] {
+				if assigned.expr != nil {
+					queue = append(queue, site{assigned.pkg.TypesInfo, assigned.expr})
+				}
+			}
+		}
+	}
+	return false
+}
+
 // tupleReferences는 `f(pair())`로 넘어간 결과를 파라미터에 잇는다. 잇지 못하는 결과는 추적하지 못하는 곳으로 간 것이다.
 func (idx *valueIndex) tupleReferences(g *refGraph, info *types.Info, call *ast.CallExpr, target callTarget, tracked bool) {
 	inner, ok := unparen(call.Args[0]).(*ast.CallExpr)
@@ -350,7 +422,7 @@ func (idx *valueIndex) tupleReferences(g *refGraph, info *types.Info, call *ast.
 		return
 	}
 	source := idx.resolveCall(info, inner)
-	if source.fn == nil || !idx.bodies[source.fn] || (!tracked && readsOnly(target.fn)) {
+	if source.fn == nil || !idx.bodies[source.fn] || (!tracked && readsOnly(target.fn) && !writesText(target.fn)) {
 		return
 	}
 	shift := 0
@@ -498,6 +570,12 @@ func isReferenceType(t types.Type) bool {
 	return false
 }
 
+// isURLPointer는 타입이 *url.URL인지 본다.
+func isURLPointer(t types.Type) bool {
+	_, ok := t.Underlying().(*types.Pointer)
+	return ok && isReferenceType(t)
+}
+
 // isTextUnit은 문자열로 바꿀 수 있는 슬라이스의 원소(byte·rune)인지 본다.
 func isTextUnit(t types.Type) bool {
 	b, ok := t.Underlying().(*types.Basic)
@@ -516,4 +594,10 @@ func readsOnly(fn *types.Func) bool {
 		return false
 	}
 	return !strings.HasPrefix(fn.Name(), "Unmarshal")
+}
+
+// writesText는 읽기만 하는 패키지의 함수 가운데 받은 바이트 슬라이스에 써넣는 것인지 본다: Reader의 Read 계열과,
+// 파라미터 슬라이스 뒤에 붙이는 Append 계열(`fmt.Appendf(b[:0], …)`).
+func writesText(fn *types.Func) bool {
+	return fn != nil && (strings.HasPrefix(fn.Name(), "Read") || strings.HasPrefix(fn.Name(), "Append"))
 }

@@ -76,6 +76,10 @@ func (f *routeFlow) limitations() []string {
 		out = append(out, fmt.Sprintf(
 			"route-coverage: %d use(s) of a route registration method as a function value that could not be followed to its calls; those registrations are not declared", n))
 	}
+	if n := len(f.tupleUses); n > 0 {
+		out = append(out, fmt.Sprintf(
+			"route-coverage: %d route registration call(s) take all their arguments from one multi-result call; those registrations are not declared", n))
+	}
 	if f.capped {
 		out = append(out, "route-coverage: router value propagation stopped at its step limit; routes on the unfinished routers carry pathAnchor \"base\"")
 	}

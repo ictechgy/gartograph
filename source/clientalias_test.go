@@ -114,6 +114,47 @@ const host = "https://h.example"
 	})
 }
 
+// TestSliceBackingArrayWrites는 결과를 버린 append와 Read·Append 계열이 원래 배열을 덮어쓴 것을 놓치지 않는지 본다.
+func TestSliceBackingArrayWrites(t *testing.T) {
+	header := `package c
+
+import (
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+)
+
+const host = "https://h.example"
+
+func add(b []byte) { _ = append(b, "/new"...) }
+
+var _, _ = strings.NewReader, fmt.Append
+var _ io.Reader
+var _ = binary.BigEndian
+
+`
+	dynamic, static := []string{"GET <dynamic> base"}, []string{"GET /old root host=h.example"}
+	run := func(body string) string {
+		return `func F(r io.Reader) { b := []byte("/old"); ` + body + `; http.Get(host + string(b)) }`
+	}
+	runCallCases(t, header, []callCase{
+		{name: "append to a prefix", body: run(`_ = append(b[:0], "/new"...)`), want: dynamic},
+		{name: "append elements", body: run(`_ = append(b[0:1], 'n', 'e', 'w')`), want: dynamic},
+		{name: "append to a prefix variable", body: run(`p := b[:0]; _ = append(p, "/new"...)`), want: dynamic},
+		{name: "append in a helper", body: run(`add(b[:0])`), want: dynamic},
+		{name: "strings reader", body: run(`strings.NewReader("/new").Read(b)`), want: dynamic},
+		{name: "reader interface", body: run(`r.Read(b[1:])`), want: dynamic},
+		{name: "read full", body: run(`io.ReadFull(r, b)`), want: dynamic},
+		{name: "byte order", body: run(`binary.BigEndian.PutUint32(b, 1)`), want: dynamic},
+		{name: "fmt append", body: run(`_ = fmt.Appendf(b[:0], "/new")`), want: dynamic},
+		{name: "append to the whole slice", body: run(`c := append(b, "/new"...); _ = c`), want: static},
+		{name: "append from it", body: run(`c := append([]byte(nil), b...); _ = append(c, 'x')`), want: static},
+		{name: "printed", body: run(`fmt.Println(b)`), want: static},
+	})
+}
+
 // TestFormattedValues는 fmt가 메서드로 찍는 값과 문자 변환을 원시 상수로 풀지 않는지 본다.
 func TestFormattedValues(t *testing.T) {
 	runCallCases(t, `package c
@@ -319,6 +360,11 @@ func TestURLAliasForms(t *testing.T) {
 		{name: "append", body: `func F() { ` + parse + `xs := append([]*url.URL{}, u); xs[0].Host = "new.example"` + get, want: dynamic},
 		{name: "append spread", body: `func F() { ` + parse + `ys := []*url.URL{u}; xs := append([]*url.URL{}, ys...); xs[0].Host = "new.example"` + get, want: dynamic},
 		{name: "pointer to pointer", body: `func F() { ` + parse + `p := &u; (*p).Path = "/new"` + get, want: dynamic},
+		{name: "dereferenced receiver", body: `func F() { ` + parse + `v := u; (*v).UnmarshalBinary([]byte("https://new.example/new"))` + get, want: dynamic},
+		{name: "promoted receiver", body: `func F() { ` + parse + `h := holder{u}; h.UnmarshalBinary([]byte("/new"))` + get, want: dynamic},
+		{name: "value receiver", body: `func F() { u := url.URL{Scheme: "https", Host: "old.example", Path: "/old"}; u.UnmarshalBinary([]byte("/new"))` + get, want: dynamic},
+		{name: "receiver copy", body: `func F() { ` + parse + `c := *u; c.UnmarshalBinary([]byte("/new"))` + get, want: static},
+		{name: "request receiver", body: `func F() { ` + request + `v := req.URL; (*v).UnmarshalBinary([]byte("/new")) }`, want: sent, rewrites: "1"},
 		{name: "value copy", body: `func F() { ` + parse + `c := *u; c.Path = "/new"; _ = c` + get, want: static},
 		{name: "query of a dereferenced alias", body: `func F() { ` + parse + `v := u; (*v).RawQuery = "a=b"` + get, want: static},
 		{name: "request alias", body: `func F() { ` + request + `v := req.URL; (*v).Path = "/new" }`, want: sent, rewrites: "1"},
@@ -386,6 +432,11 @@ type API struct {
 	isolated := []string{"GET /fresh/%7Bid%7D root host=one.example"}
 	runCallCases(t, header, []callCase{
 		{name: "stored", body: "func (a API) Current() *resty.Request { return a.req }\n" + stored, want: shared},
+		{name: "captured by a closure", body: "func F() { c := resty.New().SetBaseURL(\"https://one.example\"); r := c.R(); current := func() *resty.Request { return r }; current().SetRawPathParam(\"id\", \"a/b\"); current().Get(\"/stored/{id}\") }", want: shared},
+		{name: "made inside a closure", body: "func F() { c := resty.New().SetBaseURL(\"https://one.example\"); current := func() *resty.Request { r := c.R(); return r }; current().SetRawPathParam(\"id\", \"a/b\"); current().Get(\"/fresh/{id}\") }", want: isolated},
+		{name: "named result", body: "func (a API) Current() (r *resty.Request) { r = a.c.R(); return }\n" + fresh, want: isolated},
+		{name: "named result returned", body: "func (a API) Current() (r *resty.Request) { r = a.c.R(); return r }\n" + fresh, want: isolated},
+		{name: "stored named result", body: "func (a API) Current() (r *resty.Request) { r = a.req; return }\n" + stored, want: shared},
 		{name: "stored through a local", body: "func (a API) Current() *resty.Request { r := a.req; return r }\n" + stored, want: shared},
 		{name: "lazily stored", body: "func (a *API) Current() *resty.Request { if a.req == nil { a.req = a.c.R() }; return a.req }\n" + stored, want: append([]string{"GET <dynamic> base prefix=/stored/"}, shared...)},
 		{name: "fresh", body: "func (a API) Current() *resty.Request { return a.c.R().SetHeader(\"a\", \"b\") }\n" + fresh, want: isolated},
@@ -403,6 +454,12 @@ func TestConditionalBaseReceivers(t *testing.T) {
 			want: []string{one, bare}},
 		{name: "conditional helper", body: `func F(on bool) { a := resty.New(); if on { set(a) }; a.R().Get("/get") }`, want: []string{one, bare}},
 		{name: "helper on the other client", body: `func F() { ` + two + `set(b); a.R().Get("/get") }`, want: []string{bare}},
+		{name: "request before the base in a branch", body: `func F(on bool) { a := resty.New(); if on { a.SetBaseURL("https://x.example/one") } else { a.R().Get("/get"); a.SetBaseURL("https://x.example/one") } }`, want: []string{one, bare}},
+		{name: "request after the base in a branch", body: `func F(on bool) { a := resty.New(); if on { a.SetBaseURL("https://x.example/one") } else { a.SetBaseURL("https://x.example/one"); a.R().Get("/get") } }`, want: []string{one}},
+		{name: "request between two chains", body: `func F(on bool) { a := resty.New(); a.R().Get("/get"); if on { a.SetBaseURL("https://x.example/one") } else { a.SetBaseURL("https://x.example/one") } }`, want: []string{one, bare}},
+		{name: "field in both branches", body: `func F(on bool) { a := resty.New(); if on { a.BaseURL = "https://x.example/one" } else { a.R().Get("/get"); a.BaseURL = "https://x.example/one" } }`, want: []string{one, bare}},
+		{name: "callback before the base", body: `func do(f func()) { f() }; func F() { a := resty.New(); do(func() { a.R().Get("/get") }); a.SetBaseURL("https://x.example/one") }`, want: []string{one, bare}},
+		{name: "skipped by a labelled break", body: `func F(on bool) { a := resty.New(); set: if true { if on { break set }; a.SetBaseURL("https://x.example/one") } else { a.SetBaseURL("https://x.example/one") }; a.R().Get("/get") }`, want: []string{one, bare}},
 		{name: "unconditional helper", body: `func F() { a := resty.New(); set(a); a.R().Get("/get") }`, want: []string{one}},
 		// 한 갈래만 도우미를 거치면 모든 갈래의 설정을 증명하지 않는다 — 남는 `/get base`는 보수적 후보다.
 		{name: "every branch, one through a helper", body: `func F(on bool) { a := resty.New(); if on { set(a) } else { a.SetBaseURL("https://y.example/two") }; a.R().Get("/get") }`,

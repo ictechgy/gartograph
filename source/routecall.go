@@ -58,6 +58,7 @@ func (idx *valueIndex) resolveCall(info *types.Info, call *ast.CallExpr) callTar
 	}
 	target := idx.funcValue(info, call.Fun)
 	if !target.resolved() {
+		target.tuple = passesTuple(info, call)
 		return target
 	}
 	target.args, target.tuple = call.Args, passesTuple(info, call)
@@ -523,6 +524,16 @@ func holdsRequest(info *types.Info, lhs ast.Expr, requests map[types.Object]bool
 	return ok && (id.Name == "_" || requests[info.Defs[id]] || requests[info.Uses[id]])
 }
 
+// urlReads는 url.URL을 고치지 않는다고 확인한 필드 읽기와 메서드다. Parse·ResolveReference·JoinPath는 새 URL을 돌려준다.
+// 목록에 없는 것(UnmarshalBinary, 앞으로 생길 메서드)은 경로를 바꿀 수 있다고 본다.
+var urlReads = map[string]bool{
+	"Scheme": true, "Opaque": true, "User": true, "Host": true, "Path": true, "RawPath": true, "OmitHost": true,
+	"ForceQuery": true, "RawQuery": true, "Fragment": true, "RawFragment": true,
+	"String": true, "EscapedPath": true, "EscapedFragment": true, "Hostname": true, "Port": true, "Query": true,
+	"Redacted": true, "RequestURI": true, "IsAbs": true, "MarshalBinary": true, "AppendBinary": true, "Parse": true,
+	"ResolveReference": true, "JoinPath": true,
+}
+
 // harmlessRequestField는 `r.X` 선택이 요청의 라우팅을 바꾸지 않는 읽기인지 본다. ancestors는 선택식의 조상이다.
 func harmlessRequestField(sel *ast.SelectorExpr, ancestors []ast.Node) bool {
 	if len(ancestors) == 0 {
@@ -533,7 +544,7 @@ func harmlessRequestField(sel *ast.SelectorExpr, ancestors []ast.Node) bool {
 	if sel.Sel.Name == "URL" {
 		// r.URL은 포인터라 그 필드나 메서드를 바로 읽을 때만 안전하다.
 		inner, ok := parent.(*ast.SelectorExpr)
-		if !ok || len(ancestors) < 2 {
+		if !ok || len(ancestors) < 2 || !urlReads[inner.Sel.Name] {
 			return false
 		}
 		field, parent = inner, ancestors[len(ancestors)-2]

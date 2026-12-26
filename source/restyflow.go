@@ -24,8 +24,25 @@ type funcBody struct {
 
 // flowPos는 함수 안의 한 지점이다. fn은 *types.Func나 *ast.FuncLit이고 패키지 수준이면 nil이다.
 type flowPos struct {
-	fn  any
-	pos token.Pos
+	fn     any
+	pos    token.Pos
+	branch settledBranch
+}
+
+// settledBranch는 모든 가지가 같은 일을 하는 if 사슬에서 지점이 놓인 블록과, 사슬의 끝이다. 어느 가지로 갔는지는 사슬을
+// 지난 뒤에만 상관없다 — 사슬 안의 다른 가지에서는 이 지점을 지나지 않았다. 그런 분기가 아니면 빈 값이다.
+type settledBranch struct {
+	block *ast.BlockStmt
+	end   token.Pos
+}
+
+// reachedBefore는 같은 함수의 뒤 지점 now에 이르렀을 때 p를(나 p와 같은 일을 한 다른 가지를) 반드시 지났는지 본다.
+func (p flowPos) reachedBefore(now token.Pos) bool {
+	if now < p.pos {
+		return false
+	}
+	b := p.branch
+	return b.block == nil || now > b.end || now <= b.block.End()
 }
 
 // callSite는 모듈 함수를 부르는 자리 하나다.
@@ -57,7 +74,7 @@ func (w *flowWalker) noteCall(call *ast.CallExpr, target callTarget) {
 	if len(callees) == 0 {
 		return
 	}
-	site := callSite{at: flowPos{w.enclosing(), call.Lparen}, target: target, pkg: w.p,
+	site := callSite{at: flowPos{fn: w.enclosing(), pos: call.Lparen}, target: target, pkg: w.p,
 		direct: callees[0].key() == target.key(), conditional: w.inBranch(nil)}
 	for _, callee := range callees {
 		w.f.sites[callee.key()] = append(w.f.sites[callee.key()], site)
@@ -151,6 +168,50 @@ func (w *flowWalker) setsBaseOf(recv ast.Expr) func(*ast.BlockStmt) bool {
 	}
 }
 
+// baseBranch는 지금 자리의 base 설정이 실행되지 않을 수 있는지와, 모든 가지가 설정해 그렇지 않다고 본 분기다.
+func (w *flowWalker) baseBranch(recv ast.Expr) (bool, settledBranch) {
+	if recv == nil || w.inBranch(w.setsBaseOf(recv)) {
+		return true, settledBranch{}
+	}
+	var b settledBranch
+	for i := len(w.path) - 2; i >= 0; i-- {
+		switch node := w.path[i].(type) {
+		case *ast.FuncLit:
+			return false, b
+		case *ast.IfStmt:
+			if block, ok := w.path[i+1].(*ast.BlockStmt); ok && b.block == nil {
+				b.block = block
+			}
+			if b.block != nil {
+				b.end = node.End()
+			}
+		}
+	}
+	return false, b
+}
+
+// jumpsOver는 함수 본문에 문장을 건너뛰는 이동(goto, 블록·if에 붙인 라벨의 break)이 있는지 본다. 있으면 글의 순서가 실행을
+// 증명하지 못한다.
+func jumpsOver(body *ast.BlockStmt) bool {
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch s := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.BranchStmt:
+			found = found || s.Tok == token.GOTO
+		case *ast.LabeledStmt:
+			switch s.Stmt.(type) {
+			case *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt:
+			default:
+				found = true
+			}
+		}
+		return true
+	})
+	return found
+}
+
 // baseReceiver는 체인 호출 식 안에 base URL 설정이 있으면 그 수신자의 객체 사슬이다(없으면 nil).
 func (w *flowWalker) baseReceiver(expr ast.Expr) []types.Object {
 	for {
@@ -195,6 +256,9 @@ func (f *routeFlow) alwaysSets(c restyCall, n *routerNode) []flowPos {
 			continue
 		}
 		seen[step.at.fn] = true
+		if body := f.bodies[step.at.fn].body; body != nil && jumpsOver(body) {
+			continue
+		}
 		step.passed = append(step.passed[:len(step.passed):len(step.passed)], step.at)
 		param := -2
 		if step.recv != nil {
@@ -348,7 +412,7 @@ func (f *routeFlow) runsAfter(at flowPos, passed []flowPos) bool {
 		now := queue[0]
 		queue = queue[1:]
 		for _, p := range passed {
-			if p.fn == now.fn && now.pos < p.pos {
+			if p.fn == now.fn && !p.reachedBefore(now.pos) {
 				return false
 			}
 		}
@@ -358,6 +422,9 @@ func (f *routeFlow) runsAfter(at flowPos, passed []flowPos) bool {
 		seen[now.fn] = true
 		for _, site := range f.sites[now.fn] {
 			queue = append(queue, site.at)
+		}
+		if lit, ok := now.fn.(*ast.FuncLit); ok && len(f.sites[lit]) == 0 {
+			queue = append(queue, f.litAt[lit]) // 콜백으로 넘긴 리터럴은 넘긴 자리에서 바로 불릴 수 있다
 		}
 	}
 	return true
@@ -384,11 +451,13 @@ func (f *routeFlow) makesRequests(callees []callTarget, known bool) bool {
 // requestValue는 새 요청인지 확인할 식이다. fn은 식을 담은 함수다.
 type requestValue struct {
 	expr ast.Expr
-	fn   any
+	// result는 값 없는 return이 돌려주는 이름 있는 결과다(expr 대신).
+	result *types.Var
+	fn     any
 }
 
-// provesFresh는 함수의 모든 return이 그 호출에서 만든(R·NewRequest) 요청인지 본다. 필드·파라미터·패키지 변수나, 다른
-// 곳에도 담은 지역 변수를 돌려주면 거짓이다.
+// provesFresh는 함수의 모든 return이 그 호출에서 만든(R·NewRequest) 요청인지 본다. 필드·파라미터·패키지 변수, 바깥 함수의
+// 변수(클로저가 붙잡은 요청은 부를 때마다 같다), 다른 곳에도 담은 지역 변수를 돌려주면 거짓이다.
 func (f *routeFlow) provesFresh(key any) bool {
 	queue, ok := f.returnedRequests(key)
 	if !ok {
@@ -400,6 +469,14 @@ func (f *routeFlow) provesFresh(key any) bool {
 		queue = queue[1:]
 		home := f.bodies[value.fn]
 		info := home.pkg.TypesInfo
+		if value.result != nil {
+			more, ok := f.localRequests(home, value.fn, value.result, seen)
+			if !ok {
+				return false
+			}
+			queue = append(queue, more...)
+			continue
+		}
 		if isNilExpr(info, value.expr) {
 			continue
 		}
@@ -425,24 +502,14 @@ func (f *routeFlow) provesFresh(key any) bool {
 			}
 		case *ast.Ident:
 			v, isVar := info.Uses[e].(*types.Var)
-			if !isVar || v.IsField() || f.idx.params[v] || f.idx.unknown[v] || v.Parent() == v.Pkg().Scope() {
+			if !isVar {
 				return false
 			}
-			if seen[v] {
-				continue
-			}
-			seen[v] = true
-			if !f.keepsRequest(info, home.body, v) {
+			more, ok := f.localRequests(home, value.fn, v, seen)
+			if !ok {
 				return false
 			}
-			for _, assigned := range f.idx.assigns[v] {
-				if assigned.index >= 0 {
-					return false
-				}
-				if assigned.expr != nil {
-					queue = append(queue, requestValue{expr: assigned.expr, fn: value.fn})
-				}
-			}
+			queue = append(queue, more...)
 		default:
 			return false
 		}
@@ -450,8 +517,51 @@ func (f *routeFlow) provesFresh(key any) bool {
 	return true
 }
 
-// returnedRequests는 함수가 돌려주는 첫 결과 식들이다. 값 없는 return이나 다중 결과를 그대로 넘기는 return이 있으면
-// 거짓이다.
+// localRequests는 함수 fn 자신의 지역 변수(나 이름 있는 결과)에 담은 값들이다. 바깥에서 온 변수이거나 요청이 이 호출 밖에
+// 남으면 거짓이다. 이름 있는 결과는 색인이 늘 모르는 쓰기로 두지만, 여기서는 쓰임을 모두 보므로 대입만 믿을 수 있다.
+func (f *routeFlow) localRequests(home funcBody, fn any, v *types.Var, seen map[any]bool) ([]requestValue, bool) {
+	isResult := false
+	for i := range f.resultsOf(home, fn).Len() {
+		isResult = isResult || f.resultsOf(home, fn).At(i) == v
+	}
+	declaredInside := home.body.Pos() <= v.Pos() && v.Pos() <= home.body.End()
+	if !isResult && (!declaredInside || v.IsField() || f.idx.params[v] || f.idx.unknown[v]) {
+		return nil, false
+	}
+	if seen[v] {
+		return nil, true
+	}
+	seen[v] = true
+	if !f.keepsRequest(home.pkg.TypesInfo, home.body, v) {
+		return nil, false
+	}
+	var out []requestValue
+	for _, assigned := range f.idx.assigns[v] {
+		if assigned.index >= 0 {
+			return nil, false
+		}
+		if assigned.expr != nil {
+			out = append(out, requestValue{expr: assigned.expr, fn: fn})
+		}
+	}
+	return out, true
+}
+
+// resultsOf는 함수(나 리터럴)의 결과 목록이다.
+func (f *routeFlow) resultsOf(home funcBody, fn any) *types.Tuple {
+	switch fn := fn.(type) {
+	case *types.Func:
+		return fn.Signature().Results()
+	case *ast.FuncLit:
+		if sig, ok := home.pkg.TypesInfo.TypeOf(fn).(*types.Signature); ok {
+			return sig.Results()
+		}
+	}
+	return nil
+}
+
+// returnedRequests는 함수가 돌려주는 첫 결과의 값들이다. 값 없는 return은 이름 있는 첫 결과를 돌려준다. 다중 결과를 그대로
+// 넘기는 return이 있으면 거짓이다.
 func (f *routeFlow) returnedRequests(key any) ([]requestValue, bool) {
 	home, ok := f.bodies[key]
 	if !ok {
@@ -460,7 +570,12 @@ func (f *routeFlow) returnedRequests(key any) ([]requestValue, bool) {
 	var out []requestValue
 	for _, ret := range functionReturns(home.body) {
 		if len(ret.Results) == 0 {
-			return nil, false
+			results := f.resultsOf(home, key)
+			if results.Len() == 0 {
+				return nil, false
+			}
+			out = append(out, requestValue{result: results.At(0), fn: key})
+			continue
 		}
 		if _, tuple := home.pkg.TypesInfo.TypeOf(ret.Results[0]).(*types.Tuple); tuple {
 			return nil, false
