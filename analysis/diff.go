@@ -412,13 +412,10 @@ func (e fieldEmbeds) recordLostMembers(d *Diff, id string, ov, nv *graph.Vertex)
 		(ov.Struct && !nv.Struct) || embedReported(ov, nv) {
 		return
 	}
-	var lost []string
-	for _, entry := range ov.MethodSet {
-		if name := methodEntryName(strings.TrimPrefix(entry, graph.PointerMethodMark)); !e.declared[graph.CanonicalID(ov.ID)][name] && !providesMethod(nv, entry) {
-			if slices.Contains(nv.MethodSet, graph.PointerMethodMark+entry) {
-				entry += " (now only on the pointer type)"
-			}
-			lost = append(lost, entry)
+	lost := lostMethods(ov.MethodSet, nv.MethodSet, e.declared[graph.CanonicalID(ov.ID)])
+	if ov.PointeeMethods != nil && nv.PointeeMethods != nil {
+		for _, entry := range lostMethods(ov.PointeeMethods, nv.PointeeMethods, nil) {
+			lost = append(lost, entry+" (through the pointer)")
 		}
 	}
 	have := map[string]bool{}
@@ -436,9 +433,29 @@ func (e fieldEmbeds) recordLostMembers(d *Diff, id string, ov, nv *graph.Vertex)
 	}
 }
 
+// lostMethods는 메서드 집합에서 사라졌거나 *T에만 남은 메서드다. declared의 이름은 정점이 따로 있어 건너뛴다.
+func lostMethods(before, after []string, declared map[string]bool) []string {
+	var lost []string
+	for _, entry := range before {
+		if declared[methodEntryName(strings.TrimPrefix(entry, graph.PointerMethodMark))] || hasMethod(after, entry) {
+			continue
+		}
+		if slices.Contains(after, graph.PointerMethodMark+entry) {
+			entry += " (now only on the pointer type)"
+		}
+		lost = append(lost, entry)
+	}
+	return lost
+}
+
 // providesMethod는 타입이 메서드 항목을 여전히 내놓는지 본다. *T에만 있던 메서드는 T의 것이 되어도 그대로 부를 수 있다.
 func providesMethod(v *graph.Vertex, entry string) bool {
-	return slices.Contains(v.MethodSet, entry) || slices.Contains(v.MethodSet, strings.TrimPrefix(entry, graph.PointerMethodMark))
+	return hasMethod(v.MethodSet, entry)
+}
+
+// hasMethod는 메서드 집합에 그 항목이나, 포인터 표지를 뗀 항목이 있는지 본다.
+func hasMethod(set []string, entry string) bool {
+	return slices.Contains(set, entry) || slices.Contains(set, strings.TrimPrefix(entry, graph.PointerMethodMark))
 }
 
 // embedReported는 필드 규칙이 임베드 필드의 변경을 이미 breaking으로 적었는지 본다: 공개 이름의 임베드가 사라졌거나,
@@ -483,10 +500,11 @@ func recordShapeChange(d *Diff, id string, ov, nv *graph.Vertex, newV map[string
 	if ov.Kind != nv.Kind || (ov.Kind == graph.KindType && (ov.Struct && !nv.Struct || ov.Interface && !nv.Interface)) {
 		return // "no longer a struct/an interface"로 보고했다
 	}
-	from, to := shapeText(ov), shapeText(nv)
-	if from == to {
-		return
+	if ov.Signature == nv.Signature && ov.Underlying == nv.Underlying && ov.Pointee == nv.Pointee &&
+		ov.Struct == nv.Struct && ov.Interface == nv.Interface {
+		return // 이어 붙인 글로 견주면 다른 형태가 같은 글이 될 수 있어 항목마다 견준다
 	}
+	from, to := shapeText(ov), shapeText(nv)
 	if owner, ok := graph.MemberOwner(nv.ID); ok && ov.Kind == graph.KindMethod {
 		if v := newV["sym\x00"+owner]; v != nil && v.Interface {
 			return
@@ -498,14 +516,14 @@ func recordShapeChange(d *Diff, id string, ov, nv *graph.Vertex, newV map[string
 	}
 }
 
-// shapeText는 비교할 표기다. struct·인터페이스 타입은 형태가 다른 필드에 있어 종류 이름을 붙인다 — 그래야
+// shapeText는 형태가 바뀐 것을 알릴 때 보이는 표기다. struct·인터페이스 타입은 형태가 다른 필드에 있어 종류 이름을 붙인다 — 그래야
 // `type T int`가 struct가 된 변경도 표기 차이로 보인다. 별칭과 포인터의 표기는 이름(`= inner`)뿐이라 그 이름의 밑 종류를
 // 괄호로 덧붙이고, 포인터면 가리키는 타입의 표기나 계약도 적는다.
 func shapeText(v *graph.Vertex) string {
 	kind := v.Underlying
 	switch {
-	case strings.HasPrefix(v.Pointee, kind):
-		kind = v.Pointee
+	case v.Pointee != "" && (kind == "" || kind == "*interface"):
+		kind = v.Pointee // 가리키는 인터페이스의 계약이 종류까지 말한다
 	case v.Pointee != "":
 		kind += ", " + v.Pointee
 	}

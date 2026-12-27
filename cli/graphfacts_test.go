@@ -369,14 +369,20 @@ func TestDiffStrictSeparatesPackageFields(t *testing.T) {
 		"defined pointer to an interface":     {"package app\n\ntype T *inner\n\ntype inner interface{ error }\n", "package app\n\ntype T *inner\n\ntype inner interface{}\n", true},
 		"alias of a pointer to an interface":  {alias + "type inner *base\n\ntype base interface{ error }\n", alias + "type inner *base\n\ntype base interface{}\n", true},
 		"defined pointer loses a field":       {"package app\n\ntype T *inner\n\ntype inner struct{ X, y int }\n", "package app\n\ntype T *inner\n\ntype inner struct{ y int }\n", true},
+		"alias of a pointer loses a method":   {alias + "type inner *elem\n\ntype elem struct{ error }\n", alias + "type inner *elem\n\ntype elem struct{}\n", true},
+		"defined pointer loses a method":      {"package app\n\ntype T *elem\n\ntype elem struct{ error }\n", "package app\n\ntype T *elem\n\ntype elem struct{}\n", true},
+		"defined pointer gains a method":      {"package app\n\ntype T *elem\n\ntype elem struct{}\n", "package app\n\ntype T *elem\n\ntype elem struct{ error }\n", false},
+		"defined pointer declares its method": {"package app\n\ntype T *elem\n\ntype elem struct{ error }\n", "package app\n\ntype T *elem\n\ntype elem struct{}\n\nfunc (elem) Error() string { return \"\" }\n", false},
+		"defined pointer narrows its value":   {"package app\n\ntype T *elem\n\ntype elem struct{ error }\n", "package app\n\ntype T *elem\n\ntype elem struct{}\n\nfunc (*elem) Error() string { return \"\" }\n", true},
+		"defined pointer to a slice":          {"package app\n\ntype T *elem\n\ntype elem []base\n\ntype base struct{}\n\nfunc (elem) M(int) {}\n", "package app\n\ntype T *elem\n\ntype elem []base\n\ntype base struct{}\n\nfunc (elem) M(string) {}\n", true},
 		"unexported alias changes its type":   {"package app\n\ntype t = inner\n\ntype inner []int\n", "package app\n\ntype t = inner\n\ntype inner struct{}\n", false},
 		"pointer alias keeps a method":        {pointer + "type inner struct{ error }\n", pointer + "type inner struct{}\n\nfunc (*inner) Error() string { return \"\" }\n", false},
 	} {
 		for _, level := range []string{"type", "symbol"} {
 			t.Run(name+"/"+level, func(t *testing.T) {
 				code, d := diffModules(t, level, map[string]string{"dep/a.go": dep, "app/a.go": tc.old}, map[string]string{"dep/a.go": dep, "app/a.go": tc.new})
-				if (code == 1) != tc.breaking || (len(d.Breaking) > 0) != tc.breaking {
-					t.Fatalf("breaking = %v, want %v: %q", code, tc.breaking, d.Breaking)
+				if want := map[bool]int{false: 0, true: 1}[tc.breaking]; code != want || (len(d.Breaking) > 0) != tc.breaking {
+					t.Fatalf("exit code = %d, want breaking %v: %q", code, tc.breaking, d.Breaking)
 				}
 			})
 		}
@@ -441,10 +447,12 @@ func TestDiffAcrossRecordedVersions(t *testing.T) {
 	const tag = "type T[P ~struct{ A int `doc:\"a[i]= x\"` }] struct{ X "
 	sources := map[string]string{
 		"alias": "type T = inner\n\ntype inner interface{ error }\n", "alias without Error": "type T = inner\n\ntype inner interface{}\n",
-		"tag": tag + "int }\n", "tag with a string field": tag + "string }\n",
+		"alias of a struct with M": "type T = inner\n\ntype inner struct{}\n\nfunc (inner) M() {}\n",
+		"tag":                      tag + "int }\n", "tag with a string field": tag + "string }\n",
 	}
 	versions := []string{"main", "round 5", "round 6", "round 7", "now"}
 	knows := map[string]bool{"round 6": true, "round 7": true, "now": true} // 별칭이 인터페이스임을 적은 문서
+	shaped := map[string]bool{"round 7": true, "now": true}                 // 별칭이 struct임도 적은 문서
 	for _, level := range []string{"type", "symbol"} {
 		paths := map[string]string{}
 		for state, source := range sources {
@@ -467,8 +475,12 @@ func TestDiffAcrossRecordedVersions(t *testing.T) {
 			for _, now := range versions {
 				check := func(from, to string, breaking, noted bool) {
 					t.Helper()
+					want := 0
+					if breaking {
+						want = 1
+					}
 					code, out, errb := run(t, "diff", paths[old+"/"+from], paths[now+"/"+to], "--strict")
-					if (code == 1) != breaking || strings.Contains(out, notice) != noted || strings.Contains(out, "innerinterface") {
+					if code != want || strings.Contains(out, notice) != noted || strings.Contains(out, "innerinterface") {
 						t.Errorf("%s: %s %q -> %s %q: want breaking %v and notice %v: %d %s%s", level, old, from, now, to, breaking, noted, code, out, errb)
 					}
 				}
@@ -476,10 +488,55 @@ func TestDiffAcrossRecordedVersions(t *testing.T) {
 				check("alias", "alias", false, one)
 				check("alias", "alias without Error", both, one)
 				check("alias without Error", "alias", both, one)
+				// 메서드 집합은 구체 타입에만 적으므로(apiShapes) 종류를 적지 않던 문서에서도 인터페이스가 아님을 안다.
+				concrete := knows[old] && now != "main"
+				check("alias", "alias of a struct with M", concrete, !concrete && (knows[old] || shaped[now]))
+				check("alias of a struct with M", "alias of a struct with M", false, shaped[old] != shaped[now])
 				check("tag", "tag", false, false)
 				check("tag", "tag with a string field", true, false)
 				check("tag with a string field", "tag", true, false)
 			}
+		}
+	}
+}
+
+// TestDiffComparesShapesSeparately는 모듈 경로가 타입 이름으로 시작해도 가리키는 타입의 변경을 놓치지 않는지 본다.
+func TestDiffComparesShapesSeparately(t *testing.T) {
+	source := func(hidden string) map[string]string {
+		return map[string]string{"go.mod": "module int32.example/app\n\ngo 1.27\n", "a.go": "package app\n\ntype T = inner\n\ntype inner *hidden\n\ntype hidden " + hidden + "\n"}
+	}
+	for _, level := range []string{"type", "symbol"} {
+		for _, tc := range []struct {
+			old, new string
+			want     int
+		}{{"int", "int32", 1}, {"int32", "int", 1}, {"int", "int", 0}} {
+			if code, d := diffModules(t, level, source(tc.old), source(tc.new)); code != tc.want {
+				t.Errorf("%s: %s -> %s: want exit code %d, got %d: %q", level, tc.old, tc.new, tc.want, code, d.Breaking)
+			}
+		}
+	}
+}
+
+// TestDiffPointeeMethodsAgainstOlderDocuments는 포인터 너머의 메서드를 적지 않은 문서(pointeeShapes는 있다)와 견줄 때 메서드를
+// 잃었다고 하지 않고 견주지 못했다고 알리는지 본다.
+func TestDiffPointeeMethodsAgainstOlderDocuments(t *testing.T) {
+	now := filepath.Join(t.TempDir(), "now.json")
+	dir := testutil.WriteModule(t, map[string]string{"a.go": "package fixture\n\ntype T *elem\n\ntype elem struct{ error }\n"})
+	if code, _, errb := run(t, "graph", "--dir", dir, "--level", "type", "--out", now); code != 0 {
+		t.Fatalf("graph: %s", errb)
+	}
+	older := rewriteDocument(t, now, func(doc map[string]any) {
+		for _, item := range doc["vertices"].([]any) {
+			delete(item.(map[string]any), "pointeeMethods")
+		}
+	})
+	for _, tc := range []struct {
+		old, new string
+		noted    bool
+	}{{older, now, true}, {now, older, true}, {now, now, false}, {older, older, false}} {
+		code, out, errb := run(t, "diff", tc.old, tc.new, "--strict")
+		if code != 0 || strings.Contains(out, "lacks the types behind pointers") != tc.noted {
+			t.Errorf("want no breaking change and notice %v: %d %s%s", tc.noted, code, out, errb)
 		}
 	}
 }
@@ -495,7 +552,7 @@ func TestDiffPointeesAgainstOlderDocuments(t *testing.T) {
 		"alias of a pointer":  {"type T = inner\n\ntype inner *struct{ X int }\n", true},
 		"pointed interface":   {"type T = *inner\n\ntype inner interface{ error }\n", true},
 		"alias of a struct":   {"type T = inner\n\ntype inner struct{ X int }\n", false},
-		"defined pointer":     {"type T *inner\n\ntype inner struct{ X int }\n", false},
+		"defined pointer":     {"type T *inner\n\ntype inner struct{ X int }\n", true},
 		"alias of an address": {"type T = *struct{ X int }\n", false},
 	} {
 		for _, level := range []string{"type", "symbol"} {
@@ -511,6 +568,7 @@ func TestDiffPointeesAgainstOlderDocuments(t *testing.T) {
 				delete(doc, "pointeeShapes")
 				for _, item := range doc["vertices"].([]any) {
 					delete(item.(map[string]any), "pointee")
+					delete(item.(map[string]any), "pointeeMethods")
 				}
 			})
 			for _, order := range [][]string{{older, now}, {now, older}} {
@@ -549,6 +607,7 @@ func dropAliasShapes(t *testing.T, doc map[string]any, shapes bool) {
 		delete(v, "alias")
 		delete(v, "underlying")
 		delete(v, "pointee")
+		delete(v, "pointeeMethods")
 		if !shapes {
 			for _, key := range []string{"struct", "embedded", "promoted", "methodSet", "pointerReceiver", "signature"} {
 				delete(v, key)

@@ -16,9 +16,7 @@ import (
 
 // alignShapes는 별칭과 포인터 타입의 정점을 두 문서가 다 아는 형태로 맞춘 문서들이다. 떼어 낸 것이 있으면 노트로 적는다.
 func alignShapes(d *Diff, old, new *graph.Document) (*graph.Document, *graph.Document) {
-	if old.PointeeShapes && new.PointeeShapes {
-		return old, new
-	}
+	exact := old.PointeeShapes && new.PointeeShapes
 	oldCopy, newCopy := *old, *new
 	oldCopy.Vertices, newCopy.Vertices = slices.Clone(old.Vertices), slices.Clone(new.Vertices)
 	newV := indexVertices(&newCopy)
@@ -28,9 +26,14 @@ func alignShapes(d *Diff, old, new *graph.Document) (*graph.Document, *graph.Doc
 		if nv == nil || ov.Kind != graph.KindType || nv.Kind != graph.KindType {
 			continue
 		}
+		pointees = pointees || (ov.Signature == nv.Signature && ov.Underlying == nv.Underlying &&
+			(ov.PointeeMethods == nil) != (nv.PointeeMethods == nil))
+		if exact {
+			continue
+		}
 		ov.Alias, nv.Alias = isAlias(&oldCopy, ov), isAlias(&newCopy, nv)
 		targets := ov.Alias || nv.Alias || ov.Underlying != "" || nv.Underlying != ""
-		if targets && !(knowsShape(&oldCopy, ov) && knowsShape(&newCopy, nv)) {
+		if targets && !(knowsShape(&oldCopy, ov) && knowsShape(&newCopy, nv)) && !provesKindChange(ov, nv) {
 			o, n := dropShape(ov), dropShape(nv)
 			aliases = aliases || o || n
 		}
@@ -57,6 +60,15 @@ func isAlias(d *graph.Document, v *graph.Vertex) bool {
 // 않았고, 어느 쪽인지 표시가 없다 — 적은 것이 없으면 모르는 것이다.
 func knowsShape(d *graph.Document, v *graph.Vertex) bool {
 	return d.AliasShapes || v.Struct || v.Interface || len(v.Fields) > 0
+}
+
+// provesKindChange는 형태를 다 적지 않은 문서가 끼어도 한쪽은 인터페이스이고 한쪽은 구체 타입임이 증명되는지 본다. 인터페이스의
+// 메서드는 어느 버전에서도 MethodSet에 적지 않으므로, MethodSet이 있으면 구체 타입이다.
+func provesKindChange(ov, nv *graph.Vertex) bool {
+	concrete := func(v *graph.Vertex) bool {
+		return !v.Interface && (v.Struct || v.Underlying != "" || len(v.Fields) > 0 || len(v.MethodSet) > 0)
+	}
+	return ov.Interface && concrete(nv) || nv.Interface && concrete(ov)
 }
 
 // dropShape는 정점에서 밑 타입의 형태를 떼고, 뗀 것이 있는지를 돌려준다. *T에서 고르는 메서드 집합(MethodSet)은 옛 문서도

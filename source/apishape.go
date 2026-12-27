@@ -128,8 +128,18 @@ func (s *typeSpeller) pointee(v *graph.Vertex, t types.Type, ptr *types.Pointer)
 	return strings.Join(parts, " "), 0
 }
 
-// fillPointedShape는 포인터 타입 t가 가리키는 이름 있는 타입의 밑 종류와 공개 필드를 채운다.
+// fillPointedShape는 포인터 타입 t가 가리키는 이름 있는 타입의 밑 종류와 공개 필드, 역참조해 부르는 메서드를 채운다. 바로
+// 적은 포인터(`= *elem`)의 메서드는 MethodSet에 있다. 축약한 항목 수를 돌려준다.
 func (s *typeSpeller) fillPointedShape(v *graph.Vertex, t types.Type, named *types.Named) int {
+	methods := 0
+	if _, defined := t.(*types.Named); defined && !types.IsInterface(named) {
+		v.PointeeMethods, methods = s.methodEntries(named)
+	}
+	return methods + s.fillPointedKind(v, t, named)
+}
+
+// fillPointedKind는 포인터 타입 t가 가리키는 이름 있는 타입의 밑 종류와 공개 필드를 채운다.
+func (s *typeSpeller) fillPointedKind(v *graph.Vertex, t types.Type, named *types.Named) int {
 	switch u := named.Underlying().(type) {
 	case *types.Interface:
 		v.Underlying = "*interface"
@@ -192,9 +202,18 @@ func (s *typeSpeller) methodSet(tn *types.TypeName) ([]string, int) {
 	if types.IsInterface(tn.Type()) {
 		return nil, 0
 	}
-	var out []string
+	out, abbreviated := s.methodEntries(types.Unalias(tn.Type()))
+	if len(out) == 0 {
+		return nil, 0
+	}
+	return out, abbreviated
+}
+
+// methodEntries는 구체 타입 t의 공개 메서드 집합의 표기(없으면 빈 목록)와 축약한 항목 수다.
+func (s *typeSpeller) methodEntries(t types.Type) ([]string, int) {
+	out := []string{}
 	abbreviated := 0
-	for _, m := range exportedMethods(types.Unalias(tn.Type())) {
+	for _, m := range exportedMethods(t) {
 		text, abbr := s.setEntry(m)
 		out = append(out, text)
 		if abbr {

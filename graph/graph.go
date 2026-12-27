@@ -135,6 +135,10 @@ type Vertex struct {
 	// 타입의 표기(`*struct{X int}`)이고, 가리키는 것이 이름 있는 인터페이스면 `*interface{…}`에 그 메서드와 타입 원소를 적는다.
 	// 부재의 뜻은 문서의 PointeeShapes가 가른다.
 	Pointee string `json:"pointee,omitempty"`
+	// PointeeMethods는 정의한 포인터 타입(`type T *elem`과 그 별칭)을 역참조한 값의 공개 메서드 집합이다(정렬, MethodSet과 같은
+	// 표기). T에는 메서드가 없지만 `(*t).M()`은 부를 수 있어 elem이 메서드를 잃으면 깨진다. 이름 있는 구체 타입을 가리킬 때만
+	// 싣고, 메서드가 없으면 빈 목록이다 — 그런 정점에 이 필드가 없으면 적지 않던 문서라 "몰랐다"다.
+	PointeeMethods []string `json:"pointeeMethods,omitzero"`
 	// Fields는 struct 타입 정점의 필드 목록을 "name:Type" 형태로 선언
 	// 순서대로 담는다 — unkeyed composite literal의 컴파일 계약은 필드
 	// 목록·순서·타입이기 때문에 diff의 breaking 판정 재료다.
@@ -293,6 +297,7 @@ type Document struct {
 	// "몰랐다"다.
 	AliasShapes bool `json:"aliasShapes,omitempty"`
 	// PointeeShapes는 정점의 Pointee를 실었다는 표시다. AliasShapes만 있는 옛 문서에서 Pointee의 부재는 "몰랐다"다.
+	// PointeeMethods는 정점마다 있고 없음으로 가른다.
 	PointeeShapes bool `json:"pointeeShapes,omitempty"`
 	// FieldTypeRefs는 field 정점의 TypeRefs를 수확했다는 표시다 — 없는 옛 문서에서는 members 순회가 필드 표기의
 	// 문자열로 필드의 타입을 짐작한다.

@@ -368,7 +368,7 @@ func (Taker) Take(dep.A14) {}
 func abbreviatedEntries(doc *graph.Document) int {
 	n := 0
 	for _, v := range doc.Vertices {
-		for _, list := range [][]string{v.Fields, v.Methods, v.TypeSet, v.Promoted, v.MethodSet, v.Satisfies, {v.Signature, v.Underlying, v.Pointee}} {
+		for _, list := range [][]string{v.Fields, v.Methods, v.TypeSet, v.Promoted, v.MethodSet, v.PointeeMethods, v.Satisfies, {v.Signature, v.Underlying, v.Pointee}} {
 			for _, entry := range list {
 				if strings.Contains(entry, graph.SpellingDigestMarker) {
 					n++
