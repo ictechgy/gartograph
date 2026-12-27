@@ -50,12 +50,21 @@ type localDef struct {
 	zero   bool
 	// deref는 `*p = v`다. 변수 p가 아니라 가리키는 값을 바꾼다.
 	deref bool
+	// calls는 다른 함수가 값을 바꿀 수 있는 호출이다. 어느 자리를 바꾸는지는 localDefs.rewrites가 본다.
+	calls bool
+	// elements는 슬라이스·맵의 원소를 바꾸는 내장 함수다. 어느 원소인지, 다른 이름이 같은 배열을 보는지 모른다.
+	elements bool
 }
 
 // localDefs는 함수 선언 하나(안쪽 리터럴 포함)의 대입들과, 주소를 꺼낸 변수들이다.
 type localDefs struct {
 	defs      []localDef
 	addressed map[types.Object]bool
+	// passed는 다른 이름이나 함수로 넘어가, 담은 원소와 필드를 다른 곳에서 바꿀 수 있는 변수다.
+	passed map[types.Object]bool
+	// writers는 필드 → 그 필드를 바꾸는 함수 선언들이다(routeFlow.fieldWriters).
+	writers map[*types.Var]map[ast.Node]bool
+	root    ast.Node
 }
 
 // selectedFields는 필드 선택이 차례로 거치는 필드들이다(임베드 포함).
@@ -132,7 +141,7 @@ func (f *routeFlow) defsIn(info *types.Info, root ast.Node) *localDefs {
 	if known := f.localDefs[root]; known != nil {
 		return known
 	}
-	out := &localDefs{addressed: map[types.Object]bool{}}
+	out := &localDefs{addressed: map[types.Object]bool{}, passed: map[types.Object]bool{}, writers: f.fieldWriters(), root: root}
 	f.localDefs[root] = out
 	var path []ast.Node
 	add := func(target, value ast.Expr, at []ast.Node, zero bool) {
@@ -186,10 +195,211 @@ func (f *routeFlow) defsIn(info *types.Info, root ast.Node) *localDefs {
 			if id, ok := unparen(n.X).(*ast.Ident); ok && n.Op == token.AND {
 				out.addressed[info.ObjectOf(id)] = true
 			}
+		case *ast.CallExpr:
+			if f.rewritesArguments(info, n) {
+				out.defs = append(out.defs, localDef{path: slices.Clone(path), fn: closureOf(path), calls: true})
+			}
+			if rewritesElements(info, n) {
+				out.defs = append(out.defs, localDef{path: slices.Clone(path), fn: closureOf(path), elements: true})
+			}
+		case *ast.Ident:
+			if v, ok := info.Uses[n].(*types.Var); ok && passesContents(info, path) {
+				out.passed[v] = true
+			}
 		}
 		return true
 	})
 	return out
+}
+
+// rewritesElements는 내장 함수가 서버를 담을 수 있는 슬라이스나 맵의 원소를 바꾸는지 본다. append도 잘라 낸 슬라이스의 뒤
+// 원소를 덮어쓴다.
+func rewritesElements(info *types.Info, call *ast.CallExpr) bool {
+	switch builtinName(info, call) {
+	case "copy", "append", "clear", "delete":
+	default:
+		return false
+	}
+	t := info.TypeOf(call.Args[0])
+	if tuple, ok := t.(*types.Tuple); ok && tuple.Len() > 0 {
+		t = tuple.At(0).Type()
+	}
+	container, ok := t.Underlying().(interface{ Elem() types.Type })
+	if !ok {
+		return true // 타입 파라미터다
+	}
+	_, basic := container.Elem().Underlying().(*types.Basic)
+	return !basic
+}
+
+// rewritesArguments는 호출이 넘겨받은 값의 원소나 필드를 바꿀 수 있는지 본다: 모듈 함수와 함수 값, 그리고 슬라이스·맵을 받는
+// 모듈 밖 함수(slices.Reverse)다.
+func (f *routeFlow) rewritesArguments(info *types.Info, call *ast.CallExpr) bool {
+	if tv := info.Types[call.Fun]; tv.IsType() || tv.IsBuiltin() {
+		return false
+	}
+	if fn := f.idx.resolveCall(info, call).fn; fn == nil || f.module[fn.Pkg()] {
+		return true
+	}
+	return slices.ContainsFunc(call.Args, func(arg ast.Expr) bool {
+		t := info.TypeOf(arg)
+		if t == nil {
+			return false
+		}
+		if ptr, ok := t.Underlying().(*types.Pointer); ok {
+			t = ptr.Elem()
+		}
+		switch t.Underlying().(type) {
+		case *types.Slice, *types.Map, *types.Array:
+			return true
+		}
+		return false
+	})
+}
+
+// passesContents는 경로 끝의 변수(나 그 안의 자리)가 다른 이름이나 함수로 넘어가 담은 것이 바뀔 수 있는지 본다. 필드를
+// 고르거나 첨자로 읽거나 견주는 것은 아니고, 서버의 포인터를 넘기는 것은 어느 서버인지를 바꾸지 못한다.
+func passesContents(info *types.Info, path []ast.Node) bool {
+	expr := path[len(path)-1].(ast.Expr)
+	for i := len(path) - 2; i >= 0; i-- {
+		switch parent := path[i].(type) {
+		case *ast.ParenExpr:
+			expr = parent
+			continue
+		case *ast.SelectorExpr:
+			s := info.Selections[parent]
+			if s == nil || s.Kind() == types.FieldVal {
+				expr = parent
+				continue
+			}
+			return typeKey(info.TypeOf(expr)) != serverType
+		case *ast.IndexExpr:
+			if parent.X != expr {
+				return false
+			}
+			expr = parent
+			continue
+		case *ast.BinaryExpr:
+			return false
+		case *ast.RangeStmt:
+			return false
+		case *ast.AssignStmt:
+			if slices.Contains(parent.Lhs, expr) {
+				return false
+			}
+		case *ast.CallExpr:
+			if name := builtinName(info, parent); name == "len" || name == "cap" {
+				return false
+			}
+		case *ast.UnaryExpr:
+			_, isStruct := info.TypeOf(expr).Underlying().(*types.Struct)
+			return parent.Op == token.AND && !(isStruct && typeKey(info.TypeOf(expr)) == serverType)
+		case *ast.ExprStmt, *ast.IfStmt, *ast.SwitchStmt:
+			return false
+		}
+		break
+	}
+	return typeKey(info.TypeOf(expr)) != serverType
+}
+
+// fieldWriters는 모듈의 필드마다 그것(이나 그것을 담은 struct 전체)을 바꾸거나 주소를 꺼내는 함수 선언들이다.
+func (f *routeFlow) fieldWriters() map[*types.Var]map[ast.Node]bool {
+	if f.writers != nil {
+		return f.writers
+	}
+	f.writers = map[*types.Var]map[ast.Node]bool{}
+	for _, p := range f.pkgs {
+		if p.TypesInfo == nil {
+			continue
+		}
+		for _, file := range p.Syntax {
+			for _, decl := range file.Decls {
+				f.noteFieldWrites(p.TypesInfo, decl)
+			}
+		}
+	}
+	return f.writers
+}
+
+// noteFieldWrites는 선언 하나가 바꾸는 필드를 적는다.
+func (f *routeFlow) noteFieldWrites(info *types.Info, decl ast.Decl) {
+	add := func(field *types.Var) {
+		if f.writers[field.Origin()] == nil {
+			f.writers[field.Origin()] = map[ast.Node]bool{}
+		}
+		f.writers[field.Origin()][decl] = true
+	}
+	target := func(expr ast.Expr) {
+		switch e := unparen(expr).(type) {
+		case *ast.SelectorExpr:
+			if s := info.Selections[e]; s != nil && s.Kind() == types.FieldVal {
+				add(s.Obj().(*types.Var))
+			}
+		case *ast.Ident, nil:
+			return
+		}
+		if t := info.TypeOf(expr); t != nil {
+			if st, ok := t.Underlying().(*types.Struct); ok && typeKey(t) != serverType {
+				for i := range st.NumFields() {
+					add(st.Field(i)) // `*h = holder{…}`는 필드를 모두 바꾼다
+				}
+			}
+		}
+	}
+	ast.Inspect(decl, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.AssignStmt:
+			for _, lhs := range n.Lhs {
+				target(lhs)
+			}
+		case *ast.RangeStmt:
+			target(n.Key)
+			target(n.Value)
+		case *ast.UnaryExpr:
+			if _, isLiteral := n.X.(*ast.CompositeLit); n.Op == token.AND && !isLiteral {
+				target(n.X)
+			}
+		}
+		return true
+	})
+}
+
+// rewrites는 다른 함수를 부르는 동안 변수 v 안의 자리 steps가 다른 값으로 바뀔 수 있는지 본다. 값으로 이어진 자리는 v를
+// 넘기지 않으면 그대로이고, 필드는 다른 함수가 그것을 바꾸는 코드가 있을 때만 바뀐다.
+func (l *localDefs) rewrites(v *types.Var, steps []serverStep) bool {
+	_, passed := l.passed[v]
+	if owned := v.Parent() != nil && v.Pkg() != nil && v.Parent() != v.Pkg().Scope(); owned && !passed && !l.isParam(v) {
+		return false
+	}
+	for i, step := range steps {
+		if valueRooted(v, steps[:i+1]) {
+			continue // 담은 서버 자신이라 내용이 바뀌어도 같은 서버다
+		}
+		if step.field == nil {
+			return true
+		}
+		for writer := range l.writers[step.field] {
+			if writer != l.root {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// sharedElement는 자리가 다른 이름도 볼 수 있는 슬라이스나 맵의 원소를 거치는지 본다. 배열에 값으로 담은 서버는 아니다.
+func sharedElement(v *types.Var, steps []serverStep) bool {
+	for i, step := range steps {
+		if step.field == nil && !valueRooted(v, steps[:i+1]) {
+			return true
+		}
+	}
+	return false
+}
+
+// isParam은 변수가 이 선언 안에서 값을 넣은 적이 없는지 본다 — 파라미터·리시버의 안은 부른 쪽도 안다.
+func (l *localDefs) isParam(v *types.Var) bool {
+	return !slices.ContainsFunc(l.defs, func(d localDef) bool { return d.root == v && len(d.steps) == 0 && !d.deref })
 }
 
 // closureOf는 경로를 감싸는 가장 안쪽 함수 리터럴이다(없으면 nil).
@@ -286,6 +496,12 @@ func (l *localDefs) reaching(v *types.Var, steps []serverStep, path []ast.Node) 
 	var setters, others []*localDef
 	for i := range l.defs {
 		sets, blurs := l.defs[i].effect(v, steps)
+		switch {
+		case l.defs[i].calls:
+			sets, blurs = false, l.rewrites(v, steps)
+		case l.defs[i].elements:
+			sets, blurs = false, sharedElement(v, steps)
+		}
 		if sets {
 			setters = append(setters, &l.defs[i])
 		}

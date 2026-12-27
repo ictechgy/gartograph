@@ -176,11 +176,20 @@ func (f *routeFlow) reachesRead(i int, read handlerSite) bool {
 		return false
 	}
 	for j, other := range f.handlerWrites {
-		if j != i && other.fn == write.fn && len(other.path) > 0 && other.at().End() <= read.at().Pos() && f.overwrites(i, other) == handlerReplaced {
+		if j != i && other.fn == write.fn && len(other.path) > 0 && other.at().End() <= read.at().Pos() && f.surelyFollows(i, other) {
 			return false
 		}
 	}
 	return true
+}
+
+// surelyFollows는 쓰기 i를 지나 더 아래로 간 실행이 같은 서버의 쓰기 b를 반드시 지나는지 본다. 함수가 b 앞에서 끝나는 것은
+// 아래의 읽기와 상관없다.
+func (f *routeFlow) surelyFollows(i int, b handlerSite) bool {
+	a := f.handlerWrites[i]
+	born := f.bornAt(a)
+	return b.node == nil && f.alias(a, b) == aliasMust && straight(a.path, b.path) && mayFollow(a.path, b.path, born) &&
+		!slices.ContainsFunc(f.eventsOf(i), func(e serverEvent) bool { return e.use == serverJumps && e.before(b.path, born) })
 }
 
 // bornAt은 자리의 서버를 만든 위치다(모르면 NoPos).
@@ -255,27 +264,74 @@ func (f *routeFlow) callsWithin(fn, caller any) ([]token.Pos, bool) {
 	return out, true
 }
 
-// usedBetween은 쓰기 i와 자리 b 사이에서 서버가 쓰이는지 본다: 시작하거나 돌려주면 그 값이 서빙되고(handlerServed), 다른
-// 함수로 나가면 알 수 없고(handlerUnsure), 필드만 읽고 쓰면 b가 그 값을 덮는다(handlerReplaced).
+// usedBetween은 쓰기 i와 자리 b 사이에서 서버가 쓰이는지 본다: 시작하거나 복사하거나 돌려주면 그 값이 서빙되고
+// (handlerServed), 다른 함수로 나가면 알 수 없고(handlerUnsure), 필드만 읽고 쓰면 b가 그 값을 덮는다(handlerReplaced). b에
+// 닿지 않고 함수가 끝날 수 있으면 그때까지 담아 둔 서버가 앞의 값으로 시작한다.
 func (f *routeFlow) usedBetween(i int, b handlerSite) handlerState {
-	a := f.handlerWrites[i]
-	state, held := handlerReplaced, f.sharedServer(a)
-	for _, e := range f.eventsOf(i) {
-		if e.at >= b.at().Pos() {
+	a, events := f.handlerWrites[i], f.eventsOf(i)
+	born, outside := f.bornAt(a), f.reachedOutside(a)
+	held := outside || slices.ContainsFunc(events, func(e serverEvent) bool {
+		return (e.use == serverHeld || e.use == serverStored) && e.before(b.path, born)
+	})
+	state := handlerReplaced
+	for _, e := range events {
+		if !e.before(b.path, born) {
 			continue
 		}
-		switch {
-		case e.use == serverStarts:
-			// 이미 도는 서버는 요청마다 Handler를 다시 읽으므로 앞에서 시작했어도 이 값이 서빙된다.
+		if e.use == serverStarts {
+			return handlerServed // 이미 도는 서버는 요청마다 Handler를 다시 읽으므로 앞에서 시작했어도 이 값이 서빙된다
+		}
+		if !mayFollow(a.path, e.path, born) {
+			continue
+		}
+		switch e.use {
+		case serverCopied, serverReturned:
 			return handlerServed
-		case e.use == serverHeld:
-			held = true
-		case e.at < a.at().End():
-		case e.use == serverLeaves || (e.use == serverCalls && held):
+		case serverLeaves, serverJumps:
+			state = handlerUnsure
+		case serverCalls:
+			if held && e.at < b.at().Pos() {
+				state = handlerUnsure
+			}
+		case serverExits:
+			if left := leftAt(e, events, outside, born); left == handlerServed {
+				return handlerServed
+			} else if left == handlerUnsure {
+				state = handlerUnsure
+			}
+		}
+	}
+	return state
+}
+
+// leftAt은 함수가 exit에서 끝날 때 그때의 Handler가 서빙되는지 본다: 앞에서 defer에 담았으면 시작하고, 밖에서 닿으면 모른다.
+func leftAt(exit serverEvent, events []serverEvent, outside bool, born token.Pos) handlerState {
+	state := handlerReplaced
+	if outside {
+		state = handlerUnsure
+	}
+	for _, e := range events {
+		if !e.before(exit.path, born) {
+			continue
+		}
+		switch e.use {
+		case serverDeferred, serverDeferredLater:
+			return handlerServed
+		case serverStored, serverLeaves, serverPassedLater:
 			state = handlerUnsure
 		}
 	}
 	return state
+}
+
+// reachedOutside는 쓰기를 담은 함수가 끝나도 다른 함수가 그 서버에 닿는지 본다: 함수 밖에서 만들었거나 밖에도 담겨 있다.
+func (f *routeFlow) reachedOutside(a handlerSite) bool {
+	if !a.ref.fresh || f.sharedServer(a) {
+		return true
+	}
+	lit, ok := a.fn.(*ast.FuncLit)
+	born := f.bornAt(a)
+	return ok && (born < lit.Pos() || born >= lit.End())
 }
 
 // sameServer는 식이 자리 a의 서버를 가리킬 수 있는지 본다. held면 어느 서버인지 모르는 식도 그 서버일 수 있다.
@@ -342,7 +398,13 @@ func (f *routeFlow) abandoned(i int) bool {
 		if holder == nil || set.obj != holder || set.fn != a.fn || !mayFollow(a.path, set.path, f.bornAt(a)) || !straight(a.path, set.path) {
 			continue
 		}
-		held := slices.ContainsFunc(f.eventsOf(i), func(e serverEvent) bool { return e.use == serverHeld && e.at < set.at().Pos() })
+		held := slices.ContainsFunc(f.eventsOf(i), func(e serverEvent) bool {
+			switch e.use {
+			case serverHeld, serverStored, serverDeferred, serverPassedLater:
+				return e.before(set.path, f.bornAt(a))
+			}
+			return false
+		})
 		if !held && f.usedBetween(i, set) == handlerReplaced {
 			return true
 		}

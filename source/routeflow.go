@@ -188,7 +188,9 @@ type routeFlow struct {
 	serverAt         map[*routerNode]token.Pos
 	// localDefs는 함수 선언마다 모은 대입, uses는 Handler를 쓰는 자리마다 그 서버의 쓰임이다(serverref.go·serveruse.go).
 	localDefs map[ast.Node]*localDefs
-	uses      map[int][]serverEvent
+	// writers는 필드마다 그것을 바꾸는 함수 선언들이다(serverref.go fieldWriters가 처음 부를 때 채운다).
+	writers map[*types.Var]map[ast.Node]bool
+	uses    map[int][]serverEvent
 	// fieldBoxes는 인터페이스 타입 필드에 넣은 값들이다.
 	fieldBoxes map[*types.Var][]boxSite
 	// valueUses는 등록 함수를 부르지 않고 값으로 쓴 자리다(route-coverage).
