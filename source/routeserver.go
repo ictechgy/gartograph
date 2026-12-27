@@ -10,7 +10,6 @@ import (
 	"go/token"
 	"go/types"
 	"slices"
-	"strings"
 
 	"golang.org/x/tools/go/packages"
 )
@@ -28,6 +27,10 @@ type handlerSite struct {
 	obj  types.Object
 	node *routerNode
 	cell *flowCell
+	// server와 inner는 서버를 고른 식과 그 안에서 거친 임베드 필드들이고, ref는 거슬러 찾은 서버다.
+	server ast.Expr
+	inner  []serverStep
+	ref    serverRef
 	// isNil은 nil을 넣는 자리다(Handler를 적지 않은 리터럴 포함) — 서버는 http.DefaultServeMux를 쓴다.
 	isNil bool
 }
@@ -64,8 +67,11 @@ func (f *routeFlow) serverNode(pos token.Pos, p *packages.Package) *routerNode {
 
 // handlerSite는 지금 자리에서 selector(`s.Handler`)로 고른 서버의 자리다.
 func (w *flowWalker) handlerSite(sel *ast.SelectorExpr) handlerSite {
-	site := handlerSite{fn: w.enclosing(), path: slices.Clone(w.path), pkg: w.p, base: sel.X, obj: w.targetObject(sel.X), cell: newFlowCell()}
+	site := handlerSite{fn: w.enclosing(), path: slices.Clone(w.path), pkg: w.p, base: sel.X, obj: w.targetObject(sel.X), cell: newFlowCell(), server: sel.X}
 	if s := w.info().Selections[sel]; s != nil {
+		if fields := selectedFields(s); len(fields) > 1 {
+			site.inner = fieldSteps(fields[:len(fields)-1])
+		}
 		if embedded := embeddedOwner(s); embedded != nil {
 			site.base, site.obj = nil, embedded
 		}
@@ -119,33 +125,37 @@ func (f *routeFlow) serverKeys(s handlerSite) []any {
 	return out
 }
 
-// writesByServer는 서버마다 Handler를 쓰는 자리의 번호들이다.
-func (f *routeFlow) writesByServer() map[any][]int {
-	out := map[any][]int{}
-	for i, write := range f.handlerWrites {
-		for _, key := range f.serverKeys(write) {
-			out[key] = append(out[key], i)
+// resolveSites는 Handler를 쓰고 읽는 자리마다 어느 서버인지 찾는다.
+func (f *routeFlow) resolveSites() {
+	resolve := func(site handlerSite) serverRef {
+		if site.node != nil {
+			return serverRef{root: site.node, exact: true, fresh: true}
 		}
+		return f.serverRefOf(site.pkg.TypesInfo, site.server, site.inner, site.path)
 	}
-	return out
+	for i := range f.handlerWrites {
+		f.handlerWrites[i].ref = resolve(f.handlerWrites[i])
+	}
+	for _, sel := range f.handlerReadOrder {
+		read := f.handlerReads[sel]
+		read.ref = resolve(read)
+		f.handlerReads[sel] = read
+	}
 }
 
 // bindHandlerReads는 `s.Handler`를 읽는 식에 그 자리까지 살아 있는 값들을 잇고, 다시 계산할 규칙 번호를 돌려준다.
 func (f *routeFlow) bindHandlerReads() []int {
+	f.resolveSites()
 	first := len(f.rules)
-	writes := f.writesByServer()
 	for _, sel := range f.handlerReadOrder {
 		read := f.handlerReads[sel]
-		seen := map[int]bool{}
-		for _, key := range f.serverKeys(read) {
-			for _, i := range writes[key] {
-				if !seen[i] && !f.handlerWrites[i].isNil && f.reachesRead(i, writes[key], read, key) {
-					seen[i] = true
-					f.rules = append(f.rules, flowRule{dst: read.cell, src: f.handlerWrites[i].cell})
-				}
+		for i, write := range f.handlerWrites {
+			if !write.isNil && f.reachesRead(i, read) {
+				f.rules = append(f.rules, flowRule{dst: read.cell, src: write.cell})
 			}
 		}
 	}
+	f.uses = map[int][]serverEvent{} // 전파가 이어지면 어느 이름이 어느 서버인지도 넓어진다
 	out := make([]int, 0, len(f.rules)-first)
 	for i := first; i < len(f.rules); i++ {
 		out = append(out, i)
@@ -154,33 +164,48 @@ func (f *routeFlow) bindHandlerReads() []int {
 }
 
 // reachesRead는 쓰기 i의 값이 읽는 자리까지 남을 수 있는지 본다.
-func (f *routeFlow) reachesRead(i int, siblings []int, read handlerSite, key any) bool {
+func (f *routeFlow) reachesRead(i int, read handlerSite) bool {
 	write := f.handlerWrites[i]
+	if f.alias(write, read) == aliasNever {
+		return false
+	}
 	if write.fn != read.fn || len(write.path) == 0 {
 		return true
 	}
-	if !mayFollow(write.path, read.path, f.bornAt(key)) {
+	if !mayFollow(write.path, read.path, f.bornAt(write)) {
 		return false
 	}
-	for _, j := range siblings {
-		other := f.handlerWrites[j]
-		if j != i && other.fn == write.fn && f.overwrites(write, other, key) == handlerReplaced && other.at().End() <= read.at().Pos() {
+	for j, other := range f.handlerWrites {
+		if j != i && other.fn == write.fn && len(other.path) > 0 && other.at().End() <= read.at().Pos() && f.overwrites(i, other) == handlerReplaced {
 			return false
 		}
 	}
 	return true
 }
 
-// bornAt은 서버를 만든 위치다(모르면 NoPos).
-func (f *routeFlow) bornAt(key any) token.Pos {
-	n, _ := key.(*routerNode)
-	return f.serverAt[n]
+// bornAt은 자리의 서버를 만든 위치다(모르면 NoPos).
+func (f *routeFlow) bornAt(site handlerSite) token.Pos {
+	switch root := site.ref.root.(type) {
+	case *routerNode:
+		return f.serverAt[root]
+	case types.Object:
+		return root.Pos()
+	case ast.Node:
+		return root.Pos()
+	}
+	return token.NoPos
 }
 
-// overwrites는 쓰기 b가 같은 서버에 넣은 a의 값을 덮는지 본다. handlerServed는 b가 a의 서빙에 영향이 없다는 뜻이다.
-func (f *routeFlow) overwrites(a, b handlerSite, key any) handlerState {
+// overwrites는 쓰기 b가 쓰기 i의 값을 덮는지 본다. handlerServed는 b가 그 값의 서빙에 영향이 없다는 뜻이다. 두 쓰기의
+// 서버가 반드시 같을 때만 덮는다.
+func (f *routeFlow) overwrites(i int, b handlerSite) handlerState {
+	a := f.handlerWrites[i]
 	if b.node != nil {
 		return handlerServed // 서버를 만들며 넣은 값은 언제나 처음이다
+	}
+	alias := f.alias(a, b)
+	if alias == aliasNever {
+		return handlerServed
 	}
 	if a.fn != b.fn {
 		return f.overwritesAcross(a, b)
@@ -188,33 +213,14 @@ func (f *routeFlow) overwrites(a, b handlerSite, key any) handlerState {
 	if len(a.path) == 0 || len(b.path) == 0 {
 		return handlerUnsure
 	}
-	if !mayFollow(a.path, b.path, f.bornAt(key)) {
+	if !mayFollow(a.path, b.path, f.bornAt(a)) {
 		return handlerServed
 	}
-	stmts, straight := between(a.path, b.path)
-	if !straight {
-		stmts = f.sharedStatements(a.path, b.path)
-	}
-	state := f.usedBetween(stmts, a, b, key)
-	if state == handlerReplaced && !straight {
+	state := f.usedBetween(i, b)
+	if state == handlerReplaced && (alias != aliasMust || !straight(a.path, b.path)) {
 		return handlerUnsure
 	}
 	return state
-}
-
-// sharedStatements는 두 자리를 함께 담은 문장 목록에서 a의 문장부터 b의 문장 앞까지다.
-func (f *routeFlow) sharedStatements(a, b []ast.Node) []ast.Stmt {
-	at := commonAncestor(a, b)
-	if at < 0 || at == len(a)-1 || at == len(b)-1 {
-		return nil
-	}
-	var out []ast.Stmt
-	for _, stmt := range statementList(a[at]) {
-		if stmt.Pos() >= a[at+1].Pos() && stmt.Pos() < b[at+1].Pos() {
-			out = append(out, stmt)
-		}
-	}
-	return out
 }
 
 // overwritesAcross는 서로 다른 함수의 두 쓰기를 부르는 자리의 순서로 견준다. 늘 a보다 먼저 끝나는 쓰기만 영향이 없다.
@@ -249,156 +255,78 @@ func (f *routeFlow) callsWithin(fn, caller any) ([]token.Pos, bool) {
 	return out, true
 }
 
-// usedBetween은 a와 b 사이에서 서버가 쓰이는지 본다: 시작하면 a가 서빙되고(handlerServed), 다른 함수로 나가면 알 수 없고
-// (handlerUnsure), 필드만 읽고 쓰면 b가 a를 덮는다(handlerReplaced).
-func (f *routeFlow) usedBetween(stmts []ast.Stmt, a, b handlerSite, key any) handlerState {
-	state := handlerReplaced
-	if a.node != nil && passedOn(a.path) {
-		state = handlerUnsure // `start(&http.Server{…})`는 만든 문장 안에서 이미 나갔다
-	}
-	shared := f.sharedServer(key)
-	info := a.pkg.TypesInfo
-	started := false
-	for _, stmt := range stmts {
-		var path []ast.Node
-		ast.Inspect(stmt, func(n ast.Node) bool {
-			if n == nil {
-				path = path[:len(path)-1]
-				return true
-			}
-			path = append(path, n)
-			if n.Pos() < a.at().End() || n.Pos() >= b.at().Pos() {
-				return true
-			}
-			switch n := n.(type) {
-			case *ast.BranchStmt:
-				state = handlerUnsure
-			case *ast.CallExpr:
-				if fn := f.idx.resolveCall(info, n).fn; shared && !info.Types[n.Fun].IsType() && !info.Types[n.Fun].IsBuiltin() && (fn == nil || f.module[fn.Pkg()]) {
-					state = handlerUnsure // 필드나 패키지 변수에 담긴 서버는 모듈 함수가 시작할 수 있다
-				}
-			case ast.Expr:
-				if typeKey(info.TypeOf(n)) != serverType || info.Types[n].IsType() || !f.sameServer(a.pkg, n, key) {
-					return true
-				}
-				switch use := serverUseOf(info, path); {
-				case use == serverStarts:
-					started = true
-				case use == serverLeaves:
-					state = handlerUnsure
-				}
-			}
-			return true
-		})
-	}
-	if started {
-		return handlerServed
+// usedBetween은 쓰기 i와 자리 b 사이에서 서버가 쓰이는지 본다: 시작하거나 돌려주면 그 값이 서빙되고(handlerServed), 다른
+// 함수로 나가면 알 수 없고(handlerUnsure), 필드만 읽고 쓰면 b가 그 값을 덮는다(handlerReplaced).
+func (f *routeFlow) usedBetween(i int, b handlerSite) handlerState {
+	a := f.handlerWrites[i]
+	state, held := handlerReplaced, f.sharedServer(a)
+	for _, e := range f.eventsOf(i) {
+		if e.at >= b.at().Pos() {
+			continue
+		}
+		switch {
+		case e.use == serverStarts:
+			// 이미 도는 서버는 요청마다 Handler를 다시 읽으므로 앞에서 시작했어도 이 값이 서빙된다.
+			return handlerServed
+		case e.use == serverHeld:
+			held = true
+		case e.at < a.at().End():
+		case e.use == serverLeaves || (e.use == serverCalls && held):
+			state = handlerUnsure
+		}
 	}
 	return state
 }
 
-// sameServer는 식이 key의 서버를 가리킬 수 있는지 본다.
-func (f *routeFlow) sameServer(p *packages.Package, expr ast.Expr, key any) bool {
-	var obj types.Object
+// sameServer는 식이 자리 a의 서버를 가리킬 수 있는지 본다. held면 어느 서버인지 모르는 식도 그 서버일 수 있다.
+func (f *routeFlow) sameServer(a handlerSite, expr ast.Expr, path []ast.Node, held bool) bool {
+	n := handlerSite{pkg: a.pkg, base: expr, ref: f.serverRefOf(a.pkg.TypesInfo, expr, nil, path)}
 	switch e := unparen(expr).(type) {
 	case *ast.Ident:
-		obj = p.TypesInfo.ObjectOf(e)
+		n.obj = a.pkg.TypesInfo.ObjectOf(e)
 	case *ast.SelectorExpr:
-		obj = p.TypesInfo.Uses[e.Sel]
+		n.obj = a.pkg.TypesInfo.Uses[e.Sel]
 	}
-	return slices.Contains(f.serverKeys(handlerSite{pkg: p, base: expr, obj: obj}), key)
+	if f.alias(a, n) != aliasNever {
+		return true
+	}
+	if !held || n.ref.fresh {
+		return false
+	}
+	return !slices.ContainsFunc(f.serverKeys(n), func(key any) bool { _, isNode := key.(*routerNode); return isNode })
 }
 
-// sharedServer는 서버가 필드나 패키지 변수에도 담겨 있어 다른 함수가 시작할 수 있는지 본다.
-func (f *routeFlow) sharedServer(key any) bool {
+// sharedServer는 서버가 필드·원소나 패키지 변수에도 담겨 있어 다른 함수가 시작할 수 있는지 본다.
+func (f *routeFlow) sharedServer(a handlerSite) bool {
 	outside := func(obj types.Object) bool {
 		v, ok := obj.(*types.Var)
 		return ok && (v.IsField() || (v.Pkg() != nil && v.Parent() == v.Pkg().Scope()))
 	}
-	n, ok := key.(*routerNode)
-	if !ok {
-		return outside(key.(types.Object))
+	if root, ok := a.ref.root.(types.Object); len(a.ref.steps) > 0 || (ok && outside(root)) {
+		return true
 	}
-	for obj, cell := range f.cells {
-		if cell.nodes[n] && outside(obj) {
-			return true
-		}
-	}
-	return false
-}
-
-// passedOn은 리터럴이 놓인 문장 안에서 다른 함수로 넘어가거나 반환되는지 본다.
-func passedOn(path []ast.Node) bool {
-	for i := len(path) - 2; i >= 0; i-- {
-		switch path[i].(type) {
-		case *ast.CallExpr, *ast.ReturnStmt, *ast.SendStmt:
-			return true
-		case *ast.BlockStmt, *ast.FuncLit:
-			return false
-		}
-	}
-	return false
-}
-
-// serverUse는 서버 식의 쓰임이다.
-type serverUse int
-
-const (
-	serverStays  serverUse = iota // 필드를 읽고 쓰거나 다른 이름에 담는다
-	serverStarts                  // 요청을 받기 시작한다
-	serverLeaves                  // 다른 함수가 시작할 수 있는 곳으로 나간다
-)
-
-// serverUseOf는 경로 끝의 서버 식이 어떻게 쓰이는지 본다.
-func serverUseOf(info *types.Info, path []ast.Node) serverUse {
-	expr := path[len(path)-1]
-	inClosure, launched := false, false
-	for i, n := range path[:len(path)-1] {
-		switch n.(type) {
-		case *ast.FuncLit:
-			inClosure = true
-			launched = false
-			if i >= 2 {
-				_, launched = path[i-2].(*ast.GoStmt)
+	for _, key := range f.serverKeys(a) {
+		n, ok := key.(*routerNode)
+		if !ok {
+			if outside(key.(types.Object)) {
+				return true
 			}
-		}
-	}
-	for i := len(path) - 2; i >= 0; i-- {
-		switch parent := path[i].(type) {
-		case *ast.ParenExpr, *ast.StarExpr, *ast.UnaryExpr:
-			expr = parent
 			continue
-		case *ast.SelectorExpr:
-			if parent.Sel == expr {
-				return serverStays // 바깥 선택식에서 본다
-			}
-			s := info.Selections[parent]
-			if s == nil || s.Kind() != types.MethodVal {
-				return serverStays
-			}
-			switch name := s.Obj().Name(); {
-			case strings.HasPrefix(name, "ListenAndServe") || strings.HasPrefix(name, "Serve"):
-				if inClosure && !launched {
-					return serverLeaves
-				}
-				return serverStarts
-			}
-			return serverStays // Close·Shutdown 같은 나머지 메서드는 시작하지 않는다
-		case *ast.AssignStmt, *ast.ValueSpec, *ast.KeyValueExpr, *ast.CompositeLit, *ast.BinaryExpr, *ast.ExprStmt:
-			if inClosure {
-				return serverLeaves
-			}
-			return serverStays
 		}
-		return serverLeaves
+		for obj, cell := range f.cells {
+			if cell.nodes[n] && outside(obj) {
+				return true
+			}
+		}
 	}
-	return serverStays
+	return false
 }
 
-// abandoned는 a의 서버를 담은 하나뿐인 지역 변수가 시작 전에 다른 서버로 바뀌는지 본다.
-func (f *routeFlow) abandoned(a handlerSite, key any) bool {
-	n, ok := key.(*routerNode)
-	if !ok || len(a.path) == 0 || f.sharedServer(key) {
+// abandoned는 쓰기 i의 서버를 담은 하나뿐인 지역 변수가 시작 전에 다른 서버로 바뀌는지 본다.
+func (f *routeFlow) abandoned(i int) bool {
+	a := f.handlerWrites[i]
+	n, ok := a.ref.root.(*routerNode)
+	if !ok || !a.ref.exact || len(a.path) == 0 || f.sharedServer(a) {
 		return false
 	}
 	var holder types.Object
@@ -411,10 +339,11 @@ func (f *routeFlow) abandoned(a handlerSite, key any) bool {
 		}
 	}
 	for _, set := range f.serverSets {
-		if holder == nil || set.obj != holder || set.fn != a.fn || !mayFollow(a.path, set.path, f.bornAt(key)) {
+		if holder == nil || set.obj != holder || set.fn != a.fn || !mayFollow(a.path, set.path, f.bornAt(a)) || !straight(a.path, set.path) {
 			continue
 		}
-		if stmts, straight := between(a.path, set.path); straight && f.usedBetween(stmts, a, set, key) == handlerReplaced {
+		held := slices.ContainsFunc(f.eventsOf(i), func(e serverEvent) bool { return e.use == serverHeld && e.at < set.at().Pos() })
+		if !held && f.usedBetween(i, set) == handlerReplaced {
 			return true
 		}
 	}
@@ -422,25 +351,19 @@ func (f *routeFlow) abandoned(a handlerSite, key any) bool {
 }
 
 // resolveServers는 서버가 실제로 쓰는 핸들러의 라우터를 서빙된 것으로, 덮어썼는지 모르는 것은 빠져나간 것으로 적는다.
-// 다른 값으로 어차피 서빙되는 라우터는 모름으로 낮추지 않는다.
+// 다른 값으로 어차피 서빙되는 라우터는 모름으로 낮추지 않는다. 어느 서버인지 모르는 쓰기는 덮어쓰였다고 보지 않는다.
 func (f *routeFlow) resolveServers() {
+	f.resolveSites()
 	states := make([]handlerState, len(f.handlerWrites))
-	for i := range states {
-		states[i] = handlerReplaced
-	}
-	writes := f.writesByServer()
-	for i, write := range f.handlerWrites {
-		for _, key := range f.serverKeys(write) {
-			state := handlerServed
-			if f.abandoned(write, key) {
-				state = handlerReplaced
+	for i := range f.handlerWrites {
+		if f.abandoned(i) {
+			states[i] = handlerReplaced
+			continue
+		}
+		for j, other := range f.handlerWrites {
+			if j != i {
+				states[i] = max(states[i], f.overwrites(i, other))
 			}
-			for _, j := range writes[key] {
-				if j != i {
-					state = max(state, f.overwrites(write, f.handlerWrites[j], key))
-				}
-			}
-			states[i] = min(states[i], state) // 한 식이 여러 서버를 가리키면 하나에서만 살아도 서빙된다
 		}
 	}
 	for i, write := range f.handlerWrites {
@@ -457,6 +380,9 @@ func (f *routeFlow) resolveServers() {
 	for i, write := range f.handlerWrites {
 		if states[i] != handlerUnsure {
 			continue
+		}
+		if mux := f.defaultServeMux(); write.isNil && !mux.served {
+			mux.maybeServed = true
 		}
 		for _, n := range write.cell.nodes.known() {
 			if !n.served && (n.kind == nodeStrip || n.kind == nodeRoot) {

@@ -1,7 +1,10 @@
 // http.Server의 Handler를 덮어쓰는 순서, 공개 변수 안쪽의 접근 메서드, ServeHTTP 전달자 증명의 회귀 테스트.
 package source
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // TestServerHandlerOverwrites는 서버를 시작할 때 담긴 Handler만 최상위로 보고, 덮어썼는지 모르면 한계를 남기는지 본다.
 func TestServerHandlerOverwrites(t *testing.T) {
@@ -10,7 +13,7 @@ func TestServerHandlerOverwrites(t *testing.T) {
 	body := func(code string) string { return "\nfunc F(on bool) *http.Server {\n" + mux + code + "\n}" }
 	outer, root, both := []string{"GET /outer/a root"}, []string{"GET /a root"}, []string{"GET /a root", "GET /outer/a root"}
 	unsure := []string{"GET /a base", "GET /outer/a root"}
-	runRouteCases(t, httpHeader, []routeCase{
+	runRouteCases(t, strings.Replace(httpHeader, "import ", "import \"net\"\n\nimport ", 1)+"\nvar _ net.Listener\n", []routeCase{
 		{name: "overwritten literal", want: outer, body: body("\ts := &http.Server{Handler: m}\n\ts.Handler = " + strip + "\n\treturn s")},
 		{name: "overwritten assignment", want: outer, body: body("\tvar s http.Server\n\ts.Handler = m\n\ts.Addr = \":80\"\n\ts.Handler = " + strip + "\n\treturn &s")},
 		{name: "overwritten through an alias", want: outer, body: body("\ts := &http.Server{Handler: m}\n\tt := s\n\tt.Handler = " + strip + "\n\treturn s")},
@@ -30,6 +33,35 @@ func TestServerHandlerOverwrites(t *testing.T) {
 		{name: "two servers", want: both, body: body("\ts, u := &http.Server{Handler: m}, &http.Server{}\n\tu.Handler = " + strip + "\n\tgo u.ListenAndServe()\n\treturn s")},
 		{name: "one constructor for two servers", want: both, body: "\nfunc server(h http.Handler) *http.Server { return &http.Server{Handler: h} }\n" + body("\tgo server(m).ListenAndServe()\n\treturn server("+strip+")")},
 		{name: "server field", want: root, body: "\ntype app struct{ srv http.Server }\n\nfunc F(a *app) {\n" + mux + "\ta.srv.Handler = m\n\ta.srv.ListenAndServe()\n}"},
+		{name: "method value stored before the overwrite", want: outer, body: "\nfunc F() func(net.Listener) error {\n" + mux + "\ts := &http.Server{Handler: m}\n\trun := s.Serve\n\ts.Handler = " + strip + "\n\treturn run\n}\n"},
+		{name: "method value called before the overwrite", want: both, body: "\nfunc F(ln net.Listener) {\n" + mux + "\ts := &http.Server{Handler: m}\n\trun := s.Serve\n\tgo run(ln)\n\ts.Handler = " + strip + "\n}\n"},
+		{name: "method value called after the overwrite", want: outer, body: "\nfunc F(ln net.Listener) {\n" + mux + "\ts := &http.Server{}\n\trun := s.Serve\n\ts.Handler = m\n\ts.Handler = " + strip + "\n\trun(ln)\n}\n"},
+		{name: "method value passed on", want: unsure, unresolved: true, body: "\nfunc start(run func() error) { go run() }\n" + body("\ts := &http.Server{Handler: m}\n\tstart(s.ListenAndServe)\n\ts.Handler = "+strip+"\n\treturn s")},
+		{name: "closure called after the overwrite", want: outer, body: body("\ts := &http.Server{Handler: m}\n\tstart := func() { s.ListenAndServe() }\n\ts.Handler = " + strip + "\n\tstart()\n\treturn s")},
+		{name: "closure called before the overwrite", want: both, body: body("\ts := &http.Server{Handler: m}\n\tstart := func() { s.ListenAndServe() }\n\tgo start()\n\ts.Handler = " + strip + "\n\treturn s")},
+		{name: "deferred start", want: outer, body: body("\ts := &http.Server{Handler: m}\n\tdefer s.ListenAndServe()\n\ts.Handler = " + strip + "\n\treturn nil")},
+		{name: "returned early", want: both, body: body("\ts := &http.Server{Handler: m}\n\tif on {\n\t\treturn s\n\t}\n\ts.Handler = " + strip + "\n\treturn s")},
+		{name: "running before both writes", want: both, body: body("\ts := &http.Server{}\n\tgo s.ListenAndServe()\n\ts.Handler = m\n\ts.Handler = " + strip + "\n\treturn s")},
+		{name: "new with a value", want: root, body: body("\ts := new(http.Server{Handler: m})\n\treturn s")},
+		{name: "new with a value overwritten", want: outer, body: body("\ts := new(http.Server{Handler: m})\n\ts.Handler = " + strip + "\n\treturn s")},
+		{name: "new of a copied server", want: both, body: body("\tvar s http.Server\n\ts.Handler = m\n\tt := new(s)\n\tt.Handler = " + strip + "\n\tgo t.ListenAndServe()\n\treturn &s")},
+		{name: "copied before the overwrite", want: both, body: body("\tvar s http.Server\n\ts.Handler = m\n\tt := s\n\ts.Handler = " + strip + "\n\tgo t.ListenAndServe()\n\treturn &s")},
+		{name: "fields of two values", want: both, body: "\ntype holder struct{ s *http.Server }\n" + body("\tx := holder{&http.Server{Handler: m}}\n\ty := holder{&http.Server{}}\n\ty.s.Handler = "+strip+"\n\tgo x.s.ListenAndServe()\n\treturn y.s")},
+		{name: "assigned fields of two values", want: both, body: "\ntype holder struct{ s *http.Server }\n" + body("\tvar x, y holder\n\tx.s, y.s = &http.Server{Handler: m}, &http.Server{}\n\ty.s.Handler = "+strip+"\n\tgo x.s.ListenAndServe()\n\treturn y.s")},
+		{name: "server values in two values", want: both, body: "\ntype holder struct{ s http.Server }\n" + body("\tvar x, y holder\n\tx.s.Handler = m\n\ty.s.Handler = "+strip+"\n\tgo x.s.ListenAndServe()\n\treturn &y.s")},
+		{name: "same field through an alias", want: outer, body: "\ntype holder struct{ s *http.Server }\n" + body("\tx := &holder{&http.Server{Handler: m}}\n\ty := x\n\ty.s.Handler = "+strip+"\n\treturn x.s")},
+		{name: "fields of two parameters", want: unsure, unresolved: true, body: "\ntype holder struct{ s *http.Server }\n\nfunc F(x, y *holder) {\n" + mux + "\tx.s.Handler = m\n\ty.s.Handler = " + strip + "\n}"},
+		{name: "reassigned alias", want: both, body: body("\ts := &http.Server{Handler: m}\n\tt := s\n\tt = &http.Server{}\n\tt.Handler = " + strip + "\n\tgo t.ListenAndServe()\n\treturn s")},
+		{name: "alias reassigned in a branch", want: unsure, unresolved: true, body: body("\ts := &http.Server{Handler: m}\n\tt := s\n\tif on {\n\t\tt = &http.Server{}\n\t}\n\tt.Handler = " + strip + "\n\tgo t.ListenAndServe()\n\treturn s")},
+		{name: "array element", want: root, body: body("\tvar servers [1]http.Server\n\tservers[0].Handler = m\n\treturn &servers[0]")},
+		{name: "array element beside a mount", want: both, body: body("\troot := http.NewServeMux()\n\troot.Handle(\"/outer/\", " + strip + ")\n\tgo http.ListenAndServe(\":80\", root)\n\tvar servers [1]http.Server\n\tservers[0].Handler = m\n\treturn &servers[0]")},
+		{name: "array element overwritten", want: outer, body: body("\tvar servers [1]http.Server\n\tservers[0].Handler = m\n\tservers[0].Handler = " + strip + "\n\treturn &servers[0]")},
+		{name: "array element started", want: both, body: body("\tvar servers [1]http.Server\n\tservers[0].Handler = m\n\tgo servers[0].ListenAndServe()\n\tservers[0].Handler = " + strip + "\n\treturn &servers[0]")},
+		{name: "two array elements", want: both, body: body("\tservers := make([]http.Server, 2)\n\tservers[0].Handler = m\n\tservers[1].Handler = " + strip + "\n\treturn &servers[0]")},
+		{name: "unknown array element", want: unsure, unresolved: true, body: "\nfunc F(i int) *http.Server {\n" + mux + "\tvar servers [2]http.Server\n\tservers[0].Handler = m\n\tservers[i].Handler = " + strip + "\n\treturn &servers[0]\n}"},
+		{name: "started through a slice", want: unsure, unresolved: true, body: "\nfunc start(all []*http.Server) { go all[0].ListenAndServe() }\n" + body("\ts := &http.Server{Handler: m}\n\tall := []*http.Server{s}\n\tstart(all)\n\ts.Handler = "+strip+"\n\treturn s")},
+		{name: "kept in a slice and replaced", want: both, body: body("\ts := &http.Server{Handler: m}\n\tall := []*http.Server{s}\n\ts = &http.Server{Handler: " + strip + "}\n\tgo all[0].ListenAndServe()\n\treturn s")},
+		{name: "one server per iteration", want: outer, body: body("\tvar s *http.Server\n\tfor range 2 {\n\t\ts = &http.Server{Handler: m}\n\t\ts.Handler = " + strip + "\n\t}\n\treturn s")},
 	})
 }
 
@@ -43,6 +75,9 @@ func TestDefaultMuxServedAndMounted(t *testing.T) {
 		{name: "explicit", want: both, body: serve("go http.ListenAndServe(\":81\", http.DefaultServeMux)")},
 		{name: "nil", want: both, body: serve("go http.ListenAndServe(\":81\", nil)")},
 		{name: "server without a handler", want: both, body: serve("s := &http.Server{Addr: \":81\"}\n\tgo s.ListenAndServe()")},
+		{name: "method value of a server without a handler", want: []string{"GET /outer/a root"}, body: serve("s := &http.Server{}\n\trun := s.ListenAndServe\n\ts.Handler = root\n\tgo run()")},
+		{name: "new with a handler", want: []string{"GET /outer/a root"}, body: serve("s := new(http.Server{Handler: root})\n\tgo s.ListenAndServe()")},
+		{name: "maybe without a handler", want: []string{"GET /a base", "GET /outer/a root"}, unresolved: true, body: "\nfunc set(s *http.Server, h http.Handler) { s.Handler = h }\n" + serve("s := &http.Server{}\n\tset(s, root)\n\tgo s.ListenAndServe()")},
 		{name: "only mounted", want: []string{"GET /outer/a root"}, body: serve("s := &http.Server{Addr: \":81\"}\n\ts.Handler = root\n\tgo s.ListenAndServe()")},
 	})
 }
@@ -80,6 +115,12 @@ func TestForwarderProof(t *testing.T) {
 		{name: "never calls", want: lost, unresolved: true, body: typed("\tw.WriteHeader(404)")},
 		{name: "mutator first", want: lost, unresolved: true, body: typed("\tmutator{}.ServeHTTP(w, r)\n\tf(w, r)")},
 		{name: "helper first", want: lost, unresolved: true, body: "\nfunc edit(r *http.Request) { r.URL.Path = \"/no\" }\n" + typed("\tedit(r)\n\tf(w, r)")},
+		{name: "closure never called", want: lost, unresolved: true, body: typed("\t_ = func() { http.HandlerFunc(f).ServeHTTP(w, r) }\n\tw.WriteHeader(404)")},
+		{name: "closure passed on", want: lost, unresolved: true, body: "\nfunc skip(func()) {}\n" + typed("\tskip(func() { f(w, r) })\n\tw.WriteHeader(404)")},
+		{name: "closure called at once", want: joined, body: typed("\tfunc() { f(w, r) }()")},
+		{name: "closure deferred", want: joined, body: typed("\tdefer (func() { f(w, r) })()")},
+		{name: "middleware closure never called", want: lost, unresolved: true, body: wrapped("\t\t_ = func() { next.ServeHTTP(w, r) }\n\t\tw.WriteHeader(404)")},
+		{name: "middleware never calls", want: lost, unresolved: true, body: wrapped("\t\tw.WriteHeader(404)")},
 		{name: "calls", want: joined, body: typed("\tw.Header().Set(\"a\", \"b\")\n\tf(w, r)")},
 		{name: "calls through HandlerFunc", want: joined, body: typed("\thttp.HandlerFunc(f).ServeHTTP(w, r)")},
 		{name: "mutator in another branch", want: joined, body: typed("\tif r.Method == \"PUT\" {\n\t\tmutator{}.ServeHTTP(w, r)\n\t\treturn\n\t}\n\tf(w, r)")},

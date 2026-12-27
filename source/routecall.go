@@ -363,9 +363,58 @@ func servesRequests(sig *types.Signature) bool {
 	return sig != nil && isHandlerSignature(sig) && sig.Params().Len() == 2
 }
 
+// runsNow는 경로 끝의 식이 본문을 실행하는 동안 실행될 수 있는지 본다. 부르지 않은(이나 부르는지 모르는) 함수 리터럴 안의
+// 호출은 요청을 넘긴 증거가 아니다. 그 자리에서 바로 부르거나 defer한 리터럴만 본문의 일부다. go로 부른 것은 응답이 끝난 뒤에
+// 돌 수 있다.
+func runsNow(path []ast.Node) bool {
+	for i, n := range path[:len(path)-1] {
+		if _, launched := n.(*ast.GoStmt); launched {
+			return false
+		}
+		lit, ok := n.(*ast.FuncLit)
+		if !ok {
+			continue
+		}
+		child := ast.Node(lit)
+		at := i - 1
+		for at >= 0 {
+			paren, wrapped := path[at].(*ast.ParenExpr)
+			if !wrapped {
+				break
+			}
+			child, at = paren, at-1
+		}
+		if at < 0 {
+			return false
+		}
+		if call, called := path[at].(*ast.CallExpr); !called || ast.Node(call.Fun) != child {
+			return false
+		}
+	}
+	return true
+}
+
+// runningCalls는 본문을 실행하는 동안 부를 수 있는 호출들이다.
+func runningCalls(body *ast.BlockStmt) map[*ast.CallExpr]bool {
+	out := map[*ast.CallExpr]bool{}
+	var path []ast.Node
+	ast.Inspect(body, func(n ast.Node) bool {
+		if n == nil {
+			path = path[:len(path)-1]
+			return true
+		}
+		path = append(path, n)
+		if call, ok := n.(*ast.CallExpr); ok && runsNow(path) {
+			out[call] = true
+		}
+		return true
+	})
+	return out
+}
+
 // servesUnchanged는 핸들러 본문의 `x.ServeHTTP(w, r)` 호출이 받은 요청을 URL·동사를 바꾸지 않고 넘기는지 본다.
 func servesUnchanged(info *types.Info, sig *types.Signature, body *ast.BlockStmt, call *ast.CallExpr) bool {
-	if !servesRequests(sig) || body == nil || len(call.Args) != 2 {
+	if !servesRequests(sig) || body == nil || len(call.Args) != 2 || !runningCalls(body)[call] {
 		return false
 	}
 	requests := requestAliases(info, body, sig.Params().At(1))
@@ -384,17 +433,18 @@ func callsReceiver(info *types.Info, sig *types.Signature, body *ast.BlockStmt) 
 		return false
 	}
 	requests := requestAliases(info, body, sig.Params().At(1))
-	called := map[*ast.Ident]bool{}
+	called, running, runs := map[*ast.Ident]bool{}, runningCalls(body), false
 	ast.Inspect(body, func(n ast.Node) bool {
 		if call, ok := n.(*ast.CallExpr); ok && len(call.Args) == 2 && isRequestExpr(info, call.Args[1], requests) {
 			if id := calledFunc(info, call); id != nil && info.Uses[id] == recv {
 				called[id] = true
+				runs = runs || running[call]
 			}
 		}
 		return true
 	})
 	isNext := func(call *ast.CallExpr) bool { id := calledFunc(info, call); return id != nil && info.Uses[id] == recv }
-	return len(called) > 0 && len(called) == len(usesOf(info, body, recv)) && !rewritesRequests(info, body, requests, isNext)
+	return runs && len(called) == len(usesOf(info, body, recv)) && !rewritesRequests(info, body, requests, isNext)
 }
 
 // calledFunc는 함수 값을 그대로 부르는 호출의 그 식별자다: `f(w, r)`, `http.HandlerFunc(f)(w, r)`,
@@ -509,17 +559,19 @@ func servesOriginalRequest(info *types.Info, lit *ast.FuncLit, next *types.Var, 
 		return false
 	}
 	requests := requestAliases(info, lit.Body, sig.Params().At(1))
+	running, runs := runningCalls(lit.Body), false
 	ast.Inspect(lit.Body, func(n ast.Node) bool {
 		if call, isCall := n.(*ast.CallExpr); isCall {
 			if sel, isSel := unparen(call.Fun).(*ast.SelectorExpr); isSel && sel.Sel.Name == "ServeHTTP" && len(call.Args) == 2 {
 				if id, isIdent := unparen(sel.X).(*ast.Ident); isIdent && info.Uses[id] == next && isRequestExpr(info, call.Args[1], requests) {
 					allowed[id] = true
+					runs = runs || running[call]
 				}
 			}
 		}
 		return true
 	})
-	return !rewritesRequests(info, lit.Body, requests, func(call *ast.CallExpr) bool {
+	return runs && !rewritesRequests(info, lit.Body, requests, func(call *ast.CallExpr) bool {
 		sel, ok := unparen(call.Fun).(*ast.SelectorExpr)
 		if !ok || sel.Sel.Name != "ServeHTTP" {
 			return false

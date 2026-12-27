@@ -53,6 +53,8 @@ type routerNode struct {
 	parents []parentEdge
 	// escaped는 모델링하지 않은 자리로 빠져나간 라우터, served는 서버의 최상위 핸들러로 넘긴 라우터다.
 	escaped, served bool
+	// maybeServed는 Handler가 빈 서버가 쓸 수도 있는 기본 mux다. 다른 곳에 마운트했을 때만 뜻이 있다.
+	maybeServed bool
 }
 
 // unknown은 못 본 값을 나타내는 노드인지 본다.
@@ -184,6 +186,9 @@ type routeFlow struct {
 	handlerReadOrder []*ast.SelectorExpr
 	serverSets       []handlerSite
 	serverAt         map[*routerNode]token.Pos
+	// localDefs는 함수 선언마다 모은 대입, uses는 Handler를 쓰는 자리마다 그 서버의 쓰임이다(serverref.go·serveruse.go).
+	localDefs map[ast.Node]*localDefs
+	uses      map[int][]serverEvent
 	// fieldBoxes는 인터페이스 타입 필드에 넣은 값들이다.
 	fieldBoxes map[*types.Var][]boxSite
 	// valueUses는 등록 함수를 부르지 않고 값으로 쓴 자리다(route-coverage).
@@ -263,6 +268,7 @@ func newRouteFlow(ids symbolIDs, idx *valueIndex) *routeFlow {
 		bodies: map[any]funcBody{}, sites: map[any][]callSite{}, usedAsValue: map[any]bool{}, valueAt: map[any][]flowPos{},
 		restyAt: map[token.Pos]any{}, fresh: map[any]bool{}, paramAt: map[*types.Var]paramSlot{}, forwarders: map[*types.Func]bool{},
 		handlerReads: map[*ast.SelectorExpr]handlerSite{}, serverAt: map[*routerNode]token.Pos{}, fieldBoxes: map[*types.Var][]boxSite{},
+		localDefs: map[ast.Node]*localDefs{}, uses: map[int][]serverEvent{},
 	}
 	f.unknownValue = f.addNode(&routerNode{kind: nodeUnknownValue})
 	f.unknownCaller = f.addNode(&routerNode{kind: nodeUnknownCaller})
@@ -581,6 +587,10 @@ func (w *flowWalker) enter(key any, sig *types.Signature, body *ast.BlockStmt) {
 		w.f.paramAt[sig.Params().At(i)] = paramSlot{key: key, at: i, variadic: sig.Variadic() && i == sig.Params().Len()-1}
 		if param := sig.Params().At(i); isRouterType(param.Type()) {
 			w.f.params = append(w.f.params, w.f.cell(param))
+			if sig.Results().Len() == 1 && isRouterType(sig.Results().At(0).Type()) && len(usesOf(w.info(), body, param)) == 0 {
+				// 받은 핸들러를 쓰지 않는 래퍼다. 그 라우터는 감싼 값의 자리에 놓이지 않는다.
+				w.f.escapes = append(w.f.escapes, flowSite{cell: w.f.cell(param)})
+			}
 		}
 	}
 }
@@ -1202,6 +1212,9 @@ func (w *flowWalker) call(call *ast.CallExpr) {
 	if isNewOf(info, call, serverType) {
 		w.newServer(call.Lparen, nil)
 	}
+	if builtinName(info, call) == "new" {
+		return // `new(T{…})`는 리터럴을 옮긴 포인터라 안의 값은 리터럴 자리에서 본다
+	}
 	target := w.f.idx.resolveCall(info, call)
 	w.noteCall(call, target)
 	key := funcKey(target.fn)
@@ -1611,6 +1624,9 @@ func (f *routeFlow) passThrough(info *types.Info, expr ast.Expr) ast.Expr {
 			return e.X
 		}
 	case *ast.CallExpr:
+		if builtinName(info, e) == "new" && !info.Types[e.Args[0]].IsType() {
+			return e.Args[0] // `new(T{…})`는 `&T{…}`와 같다
+		}
 		if tv, ok := info.Types[e.Fun]; ok && tv.IsType() && len(e.Args) == 1 {
 			if !f.keepsHandler(tv.Type, info.TypeOf(e.Args[0])) {
 				return nil
@@ -1738,13 +1754,13 @@ func isNewServeMux(info *types.Info, call *ast.CallExpr) bool {
 	return isNewOf(info, call, "net/http.ServeMux")
 }
 
-// isNewOf는 호출이 key 타입의 `new(T)`인지 본다.
+// isNewOf는 호출이 key 타입의 영값을 만드는 `new(T)`인지 본다. 값을 받는 `new(T{…})`는 passThrough가 벗긴다.
 func isNewOf(info *types.Info, call *ast.CallExpr, key string) bool {
 	id, ok := unparen(call.Fun).(*ast.Ident)
 	if !ok || len(call.Args) != 1 {
 		return false
 	}
-	if _, builtin := info.Uses[id].(*types.Builtin); !builtin || id.Name != "new" {
+	if _, builtin := info.Uses[id].(*types.Builtin); !builtin || id.Name != "new" || !info.Types[call.Args[0]].IsType() {
 		return false
 	}
 	return typeKey(info.TypeOf(call.Args[0])) == key
@@ -1781,7 +1797,7 @@ func (f *routeFlow) resolveParents() {
 		f.resolveMount(r)
 	}
 	for _, n := range f.nodes {
-		if n.escaped {
+		if n.escaped || (n.maybeServed && len(n.parents) > 0) {
 			n.parents = append(n.parents, parentEdge{parent: noParent, kind: edgePass, dynamic: true})
 		}
 	}

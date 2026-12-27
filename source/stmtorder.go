@@ -92,18 +92,18 @@ func exclusive(parent, a, b ast.Node) bool {
 	return false
 }
 
-// between은 a 다음에 문장 b가 조건 없이 이어 실행될 때 그 사이의 문장들이다. a를 담은 문장도 포함하므로 쓰는 쪽이 a 뒤의
-// 노드만 봐야 한다. b가 갈래 안에 있거나 다른 목록에 있으면 거짓이다.
-func between(a, b []ast.Node) ([]ast.Stmt, bool) {
+// straight는 a 다음에 문장 b가 조건 없이 이어 실행되는지 본다. b가 갈래 안에 있거나 다른 목록에 있으면 거짓이다.
+func straight(a, b []ast.Node) bool {
 	at := commonAncestor(a, b)
-	if at < 0 || at+2 != len(b) || at == len(a)-1 {
-		return nil, false
+	return at >= 0 && at+2 == len(b) && at < len(a)-1 && len(statementList(a[at])) > 0 && a[at+1].Pos() < b[at+1].Pos()
+}
+
+// dominates는 문장 a가 b보다 늘 먼저 실행되는지 본다: a가 b를 담은 문장 목록(이나 그 조건문의 초기화)에 바로 있고 앞에 적혔다.
+func dominates(a, b []ast.Node) bool {
+	at := commonAncestor(a, b)
+	if at < 0 || len(a) != at+2 || len(b) < at+2 || a[at+1].Pos() >= b[at+1].Pos() {
+		return false
 	}
-	var out []ast.Stmt
-	for _, stmt := range statementList(a[at]) {
-		if stmt.End() > a[at+1].Pos() && stmt.Pos() < b[at+1].Pos() {
-			out = append(out, stmt)
-		}
-	}
-	return out, len(out) > 0
+	loop, ok := a[at].(*ast.ForStmt)
+	return !ok || loop.Post == nil || ast.Node(loop.Post) != a[at+1]
 }
