@@ -53,31 +53,75 @@ func (s *typeSpeller) declSignature(obj types.Object) (string, bool) {
 	return "", false
 }
 
-// promotedMembers는 struct 타입이 임베드 필드에서 승격해 내보내는 공개 필드·메서드다(graph.Vertex.Promoted). 가려졌거나
+// promotedMembers는 struct 타입 t가 임베드 필드에서 승격해 내보내는 공개 필드·메서드다(graph.Vertex.Promoted). 가려졌거나
 // 모호한 이름은 go/types의 선택 규칙대로 빠진다. 축약한 항목 수도 돌려준다.
-func (s *typeSpeller) promotedMembers(named *types.Named, st *types.Struct) ([]string, int) {
+func (s *typeSpeller) promotedMembers(t types.Type, st *types.Struct) ([]string, int) {
+	var methods []string
+	abbreviated := 0
+	for _, m := range exportedMethods(t) {
+		if m.promoted {
+			text, abbr := s.setEntry(m)
+			methods = append(methods, text)
+			if abbr {
+				abbreviated++
+			}
+		}
+	}
+	fields, n := s.selectedFields(t, embeddedFieldNames(st), 2)
+	out := append(methods, fields...)
+	sort.Strings(out)
+	return out, abbreviated + n
+}
+
+// selectedFields는 타입 t의 값에서 이름으로 고르는 필드 가운데 depth단계 이상 들어간 것의 "이름:타입"이다(1이면 자기 필드
+// 부터). 축약한 항목 수도 돌려준다.
+func (s *typeSpeller) selectedFields(t types.Type, names []string, depth int) ([]string, int) {
 	var out []string
 	abbreviated := 0
-	add := func(text string, abbr bool) {
-		out = append(out, text)
+	for _, name := range names {
+		obj, index, _ := types.LookupFieldOrMethod(t, true, nil, name)
+		field, ok := obj.(*types.Var)
+		if !ok || len(index) < depth {
+			continue
+		}
+		text, abbr := s.canonicalType(field.Type())
+		out = append(out, field.Name()+":"+text)
 		if abbr {
 			abbreviated++
 		}
 	}
-	for _, m := range exportedMethods(named) {
-		if m.promoted {
-			add(s.setEntry(m))
-		}
-	}
-	for _, name := range embeddedFieldNames(st) {
-		obj, index, _ := types.LookupFieldOrMethod(named, true, nil, name)
-		if field, ok := obj.(*types.Var); ok && len(index) > 1 {
-			text, abbr := s.canonicalType(field.Type())
-			add(field.Name()+":"+text, abbr)
-		}
-	}
-	sort.Strings(out)
 	return out, abbreviated
+}
+
+// fillPointerShape는 이름 있는 타입을 가리키는 포인터 타입 t의 밑 종류와, struct를 가리킬 때 `t.X`로 고르는 공개 필드를
+// 채운다. 표기는 `*inner`뿐이라 비공개 inner가 필드를 잃어도 같다. 축약한 항목 수를 돌려준다.
+func (s *typeSpeller) fillPointerShape(v *graph.Vertex, t types.Type, ptr *types.Pointer) int {
+	named, ok := types.Unalias(ptr.Elem()).(*types.Named)
+	if !ok {
+		return 0
+	}
+	switch u := named.Underlying().(type) {
+	case *types.Interface:
+		v.Underlying = "*interface"
+	case *types.Struct:
+		v.Underlying = "*struct"
+		names := embeddedFieldNames(u)
+		for i := range u.NumFields() {
+			if f := u.Field(i); f.Exported() {
+				names = append(names, f.Name())
+			}
+		}
+		var abbreviated int
+		v.Promoted, abbreviated = s.selectedFields(t, uniqueSorted(names), 1)
+		return abbreviated
+	default:
+		text, abbr := s.canonicalType(u)
+		v.Underlying = "*" + text
+		if abbr {
+			return 1
+		}
+	}
+	return 0
 }
 
 // exportedMethod는 메서드 집합의 공개 메서드 하나다. pointer는 *T에만 있다는 표시다.

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -224,6 +225,19 @@ func TestAssemblyCallSpacing(t *testing.T) {
 		"bare macro from a missing header": {body: "#include \"names.h\"\n\tINVOKE\n", dead: []string{fixMod + ".helper"}, unresolved: "1 Go"},
 		"known header macros":              {body: "#include \"textflag.h\"\n\tNO_LOCAL_POINTERS\n\tCALL ·helper(SB)\n"},
 		"call without a space":             {body: "\tCALL(AX)\n", dead: []string{fixMod + ".helper"}, unresolved: "1 Go"},
+		"macro name with a middle dot":     {body: "#define CALL·GO CALL ·helper(SB)\n\tCALL·GO\n"},
+		"macro name starting with a dot":   {body: "#define ·INVOKE CALL ·helper(SB)\n\t·INVOKE\n"},
+		"macro name with a slash":          {body: "#define DO∕IT(x) CALL x\n\tDO∕IT(·helper(SB))\n"},
+		"unused macro with a middle dot":   {body: "#define CALL·GO CALL ·helper(SB)\n\tNOP\n", dead: []string{fixMod + ".helper"}},
+		"empty argument":                   {body: "#define RUN CALL ·helper(SB)\n#define INVOKE(RUN) RUN\n\tINVOKE()\n"},
+		"one empty argument of two":        {body: "#define RUN CALL\n#define INVOKE(RUN,target) RUN target\n\tINVOKE( ,·helper(SB))\n"},
+		"filled argument hides a macro":    {body: "#define RUN CALL ·helper(SB)\n#define INVOKE(RUN) RUN\n\tINVOKE(NOP)\n", dead: []string{fixMod + ".helper"}},
+		"macro name in a string":           {body: "#define NEVER CALL FN(SB)\n#define FN ·helper\nDATA data<>+0(SB)/5, $\"NEVER\"\n", dead: []string{fixMod + ".helper"}},
+		"symbol in a string":               {body: "DATA data<>+0(SB)/8, $\"·helper(SB)\"\n", dead: []string{fixMod + ".helper"}},
+		"comment marks in a string":        {body: "DATA data<>+0(SB)/2, $\"//\"; CALL ·helper(SB)\nDATA data<>+2(SB)/4, $\"/*;\\\"\"\n"},
+		"quotes in a comment":              {body: "\t// don't \"\n\tCALL ·helper(SB) /* ' \" */\n"},
+		"string in a macro body":           {body: "#define LOG(x) MOVQ $\"x;(\", AX; CALL x\n\tLOG(·helper(SB))\n"},
+		"raw string and character":         {body: "#define NEVER CALL ·helper(SB)\n\tMOVQ $`NEVER`, AX\n\tMOVB $'(', AX\n", dead: []string{fixMod + ".helper"}},
 		"assembly symbol":                  {body: "\tCALL libc_f(SB)\n\tJMP local<>(SB)\n", dead: []string{fixMod + ".helper"}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -298,6 +312,26 @@ func TestDiffStrictSeparatesPackageFields(t *testing.T) {
 		"interface alias narrows its types":   {alias + "type inner interface{ ~int | ~string }\n", alias + "type inner interface{ ~int }\n", true},
 		"unexported interface alias":          {"package app\n\ntype t = inner\n\ntype inner interface{ error }\n", "package app\n\ntype t = inner\n\ntype inner interface{}\n", false},
 		"alias becomes a defined type":        {alias + "type inner interface{ error }\n", "package app\n\ntype T interface{ error }\n\ntype inner interface{ error }\n", true},
+		"alias turns into an interface":       {alias + "type inner struct{ error }\n", alias + "type inner interface{}\n", true},
+		"alias of an empty struct changes":    {alias + "type inner struct{}\n", alias + "type inner interface{}\n", true},
+		"alias of an interface turns struct":  {alias + "type inner interface{}\n", alias + "type inner struct{}\n", true},
+		"alias changes its underlying type":   {alias + "type inner []int\n", alias + "type inner map[int]int\n", true},
+		"alias of a slice turns struct":       {alias + "type inner []int\n", alias + "type inner struct{}\n", true},
+		"alias of a slice turns interface":    {alias + "type inner []int\n", alias + "type inner interface{}\n", true},
+		"alias keeps its underlying type":     {alias + "type inner []octet\n\ntype octet = byte\n", alias + "type inner []uint8\n", false},
+		"alias loses a field":                 {alias + "type inner struct{ X, y int }\n", alias + "type inner struct{ y int }\n", true},
+		"alias field changes type":            {alias + "type inner struct{ X, y int }\n", alias + "type inner struct{ X string; y int }\n", true},
+		"alias loses a promoted field":        {alias + "type inner struct{ base }\n\ntype base struct{ X int }\n", alias + "type inner struct{ base }\n\ntype base struct{}\n", true},
+		"alias loses an unexported field":     {alias + "type inner struct{ X, y int }\n", alias + "type inner struct{ X int; z string }\n", false},
+		"alias keeps its fields":              {alias + "type inner struct{ X, y int }\n", alias + "type inner struct{ X, y, z int }\n", false},
+		"generic alias loses a field":         {"package app\n\ntype T[P any] = inner[P]\n\ntype inner[P any] struct{ X P; y int }\n", "package app\n\ntype T[P any] = inner[P]\n\ntype inner[P any] struct{ y int }\n", true},
+		"generic alias renames its parameter": {"package app\n\ntype T[P any] = inner[P]\n\ntype inner[P any] struct{ X P; y int }\n", "package app\n\ntype T[Q any] = inner[Q]\n\ntype inner[R any] struct{ X R; y int }\n", false},
+		"pointer alias loses a field":         {pointer + "type inner struct{ X, y int }\n", pointer + "type inner struct{ y int }\n", true},
+		"pointer alias loses an embed field":  {pointer + "type inner struct{ base }\n\ntype base struct{ X int }\n", pointer + "type inner struct{ base }\n\ntype base struct{}\n", true},
+		"pointer alias declares its field":    {pointer + "type inner struct{ base }\n\ntype base struct{ X int }\n", pointer + "type inner struct{ base; X int }\n\ntype base struct{ X int }\n", false},
+		"pointer alias changes its target":    {pointer + "type inner struct{}\n", pointer + "type inner int\n", true},
+		"defined pointer loses a field":       {"package app\n\ntype T *inner\n\ntype inner struct{ X, y int }\n", "package app\n\ntype T *inner\n\ntype inner struct{ y int }\n", true},
+		"unexported alias changes its type":   {"package app\n\ntype t = inner\n\ntype inner []int\n", "package app\n\ntype t = inner\n\ntype inner struct{}\n", false},
 		"pointer alias keeps a method":        {pointer + "type inner struct{ error }\n", pointer + "type inner struct{}\n\nfunc (*inner) Error() string { return \"\" }\n", false},
 	} {
 		for _, level := range []string{"type", "symbol"} {
@@ -309,6 +343,94 @@ func TestDiffStrictSeparatesPackageFields(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestDiffAliasesAgainstLegacyDocuments는 별칭이 가리키는 타입의 형태(aliasShapes)가 없던 문서와 견줄 때 같은 코드를 어느
+// 순서로도 깨진 변경으로 적지 않고, 비교하지 못했다고 알리는지 본다.
+func TestDiffAliasesAgainstLegacyDocuments(t *testing.T) {
+	const notice = "lacks the shapes behind type aliases (aliasShapes)"
+	const inner = "\n\ntype inner "
+	for name, tc := range map[string]struct {
+		source string
+		notice bool
+	}{
+		"interface":       {"type T = inner" + inner + "interface{ error }", true},
+		"empty interface": {"type T = inner" + inner + "interface{}", true},
+		"generic":         {"type T[P any] = inner[P]" + inner + "[P any] interface{ M(P) }", true},
+		"struct":          {"type T = inner" + inner + "struct{ X int; error }", true},
+		"slice":           {"type T = inner" + inner + "[]int", true},
+		"pointer":         {"type T = *inner" + inner + "struct{ X int }", true},
+		"defined pointer": {"type T *inner" + inner + "struct{ X int }", true},
+		"no alias":        {"type T struct{ X int; inner }" + inner + "interface{ M() }", false},
+	} {
+		for _, level := range []string{"type", "symbol"} {
+			for _, shapes := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s/%s/shapes=%v", name, level, shapes), func(t *testing.T) {
+					now := filepath.Join(t.TempDir(), "now.json")
+					dir := testutil.WriteModule(t, map[string]string{"a.go": "package fixture\n\n" + tc.source + "\n"})
+					if code, _, errb := run(t, "graph", "--dir", dir, "--level", level, "--out", now); code != 0 {
+						t.Fatalf("graph: %s", errb)
+					}
+					legacy := legacyAliases(t, now, shapes)
+					for _, order := range [][]string{{legacy, now}, {now, legacy}} {
+						code, out, errb := run(t, "diff", order[0], order[1], "--strict")
+						if code != 0 || strings.Contains(out, notice) != tc.notice {
+							t.Errorf("want notice %v and no breaking change: %d %s%s", tc.notice, code, out, errb)
+						}
+					}
+					if code, out, _ := run(t, "diff", now, now, "--strict"); code != 0 || strings.Contains(out, notice) {
+						t.Errorf("the same document must not differ: %d %s", code, out)
+					}
+				})
+			}
+		}
+	}
+}
+
+// legacyAliases는 별칭·포인터 정점의 형태가 없는 문서 사본의 경로다. shapes가 거짓이면 그보다 옛 문서처럼 선언의 형태도 뺀다.
+func legacyAliases(t *testing.T, path string, shapes bool) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc["aliasShapes"] != true || doc["apiShapes"] != true {
+		t.Fatal("the document must carry aliasShapes and apiShapes")
+	}
+	delete(doc, "aliasShapes")
+	for _, item := range doc["vertices"].([]any) {
+		v := item.(map[string]any)
+		if v["alias"] == true {
+			for _, key := range []string{"struct", "interface", "fields", "embedded", "methods", "typeSet"} {
+				delete(v, key)
+			}
+		}
+		if v["alias"] == true || v["underlying"] != nil {
+			delete(v, "promoted")
+		}
+		delete(v, "alias")
+		delete(v, "underlying")
+		if !shapes {
+			for _, key := range []string{"struct", "embedded", "promoted", "methodSet", "pointerReceiver", "signature"} {
+				delete(v, key)
+			}
+		}
+	}
+	if !shapes {
+		delete(doc, "apiShapes")
+	}
+	if data, err = json.Marshal(doc); err != nil {
+		t.Fatal(err)
+	}
+	legacy := filepath.Join(t.TempDir(), "legacy.json")
+	if err := os.WriteFile(legacy, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return legacy
 }
 
 // TestDiffStrictKeepsTagsAgainstLegacyDocuments는 형태 사실(apiShapes)이 없는 옛 문서와 견줄 때 임베드·패키지 표지만 떼고

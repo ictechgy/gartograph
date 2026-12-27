@@ -130,6 +130,7 @@ func harvestSymbols(doc *graph.Document, internal []*packages.Package, level gra
 	doc.DispatchEvidence = wantSymbols // CHA 팬아웃(candidateEdge)은 심볼 레벨에서만 생긴다
 	// 정점 없는 모듈 인터페이스 메서드의 팬아웃(unnamedModuleMethod)도 심볼 레벨 몸체 순회에서 생긴다.
 	doc.ModuleLocalDispatch = wantSymbols
+	doc.AliasShapes = true          // fillUnderlyingShape가 채운다
 	doc.APIShapes = true            // fillTypeShape·addSymbolVertices·methodVertex가 채운다
 	doc.FieldTypeRefs = wantSymbols // 필드 정점은 심볼 레벨에만 있다
 
@@ -184,7 +185,7 @@ func harvestSymbols(doc *graph.Document, internal []*packages.Package, level gra
 				"harvest at symbol level to see those bindings", h.linknameUnmodeled, level))
 	}
 	if h.abbreviated > 0 {
-		doc.Limitation(fmt.Sprintf("%d fields/methods/typeSet/promoted/methodSet/satisfies/signature entries abbreviate a type spelling "+
+		doc.Limitation(fmt.Sprintf("%d fields/methods/typeSet/promoted/methodSet/satisfies/signature/underlying entries abbreviate a type spelling "+
 			"over %d bytes as its first %d bytes followed by %s and a structural hash",
 			h.abbreviated, maxSpellingBytes, abbreviationPrefixBytes, graph.SpellingDigestMarker))
 	}
@@ -257,22 +258,20 @@ func (s *typeSpeller) fillTypeShape(v *graph.Vertex, tn *types.TypeName) int {
 	return methods + s.fillUnderlyingShape(v, tn)
 }
 
-// fillUnderlyingShape는 정의 타입의 밑 타입이 인터페이스나 struct일 때의 형태를 채운다. 인터페이스는 별칭에도 채운다 —
-// `type T = inner`의 메서드 집합은 비공개 inner의 정점에서는 공개 계약으로 비교되지 않는다.
+// fillUnderlyingShape는 밑 타입이 인터페이스나 struct일 때의 형태와, 표기가 이름만 적는 밑 타입을 채운다. 별칭에도 채운다 —
+// `type T = inner`의 필드와 메서드는 비공개 inner의 정점에서는 공개 계약으로 비교되지 않는다.
 func (s *typeSpeller) fillUnderlyingShape(v *graph.Vertex, tn *types.TypeName) int {
-	if iface, ok := tn.Type().Underlying().(*types.Interface); ok {
+	v.Alias = tn.IsAlias()
+	t := types.Unalias(tn.Type())
+	switch u := t.Underlying().(type) {
+	case *types.Interface:
 		var methods, elements int
 		v.Interface = true
-		v.Methods, methods = s.interfaceMethods(iface)
-		v.TypeSet, elements = s.interfaceTypeSet(iface)
+		v.Methods, methods = s.interfaceMethods(u)
+		v.TypeSet, elements = s.interfaceTypeSet(u)
 		return methods + elements
-	}
-	named, ok := tn.Type().(*types.Named)
-	if !ok {
-		return 0
-	}
-	if u, ok := named.Underlying().(*types.Struct); ok {
-		var fields int
+	case *types.Struct:
+		var fields, promoted int
 		v.Struct = true
 		v.Fields, fields = s.structFields(u)
 		for i := range u.NumFields() {
@@ -280,11 +279,20 @@ func (s *typeSpeller) fillUnderlyingShape(v *graph.Vertex, tn *types.TypeName) i
 				v.Embedded = append(v.Embedded, f.Name())
 			}
 		}
-		var promoted int
-		v.Promoted, promoted = s.promotedMembers(named, u)
+		v.Promoted, promoted = s.promotedMembers(t, u)
 		return fields + promoted
+	case *types.Pointer:
+		return s.fillPointerShape(v, t, u)
+	default:
+		if _, named := t.(*types.Named); !named || !v.Alias {
+			return 0 // 표기가 밑 타입을 이미 적었다
+		}
+		var abbr bool
+		if v.Underlying, abbr = s.canonicalType(u); abbr {
+			return 1
+		}
+		return 0
 	}
-	return 0
 }
 
 // interfaceMethods는 인터페이스의 전체 메서드 집합(임베드 포함)을 정렬된 항목으로

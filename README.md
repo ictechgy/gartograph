@@ -750,7 +750,8 @@ timeout, `ulimit`, or a container.
   package (the package directory first, even for a name the toolchain also has),
   is expanded where it is used, so a macro nobody uses keeps nothing alive; one
   that cannot be expanded, and a header that cannot be read, are counted the same
-  way.
+  way. Names follow the assembler's rules (`·` and `∕` are letters, an empty macro
+  argument leaves the parameter name in place), and string literals name nothing.
 - `limitations` is counted per run (omitted external imports/references,
   `reflect` use, unresolved `//go:linkname`, packages without type info) — absent
   means nothing to report, not a boilerplate warning. Omitted references count
@@ -885,7 +886,7 @@ entry counts the entries that carry an abbreviation, and
 `--type-edges members` treats an abbreviated field type as naming any type,
 since the rest may lie past the prefix.
 
-Three document markers tell "harvested, and absent" from "an older document that
+Four document markers tell "harvested, and absent" from "an older document that
 did not record it":
 
 - `apiShapes: true`: type vertices carry `struct` (an empty struct has no
@@ -893,8 +894,7 @@ did not record it":
   `promoted` (the exported fields and methods its embedded fields promote;
   `(*) ` marks a method only `*T` has), every type other than an interface
   carries `methodSet` (its exported methods, declared or promoted, in the same
-  form), an alias of an interface carries that interface's `methods` and
-  `typeSet`, methods carry `pointerReceiver`, and
+  form), methods carry `pointerReceiver`, and
   declarations carry `signature`, their canonical type without parameter names.
   `diff` uses them to report `func F(int)` → `func F(string)`, an unembedded
   field (`struct{ Base }` → `struct{ Base Base }`), exported methods and
@@ -906,6 +906,14 @@ did not record it":
   struct is marked `(embedded) ` and an unexported field with its package,
   `(package m/p) x int`, since the same name in two packages is two fields. When only one of the two documents has the marker, `diff`
   says in a note what it could not compare.
+- `aliasShapes: true`: an alias vertex carries `alias: true` and the shape of the
+  type it names (`struct` with its `fields`, `interface` with its `methods` and
+  `typeSet`, or `underlying`, such as `[]int`), and a pointer to a named struct
+  (`type T = *inner`) carries `underlying: "*struct"` and the fields selectable
+  through it in `promoted`. With `type T = inner`, an unexported `inner` that loses
+  an exported field or turns from a struct into an interface breaks users of `T`,
+  and `diff` reports it. When only one document has the marker, `diff` leaves these
+  shapes out and says so in a note.
 - `fieldTypeRefs: true`: field vertices carry `typeRefs`, the module types their
   declaration names, including the symbols an array length uses
   (`[len(Row{})]byte`). `--type-edges members` follows these; for an older document

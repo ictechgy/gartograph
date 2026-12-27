@@ -598,7 +598,8 @@ gartograph가 실행하는 외부 프로그램은 둘입니다. `go` 명령은 �
   사용이 보이지 않습니다. 읽지 못한 어셈블리 파일과, 대상이 심볼 하나가 아닌 호출·분기(레지스터,
   메모리 `CALL (R0)`, 모르는 이름)는 `limitations`에 셉니다. 파일이나 패키지에서 include한 헤더(도구가 주는 이름이어도
   패키지 디렉터리를 먼저 봅니다)가 정의한 매크로는 쓰는 자리에서 펴서 읽으므로 쓰지 않는 매크로는 아무것도 살리지
-  않습니다. 펴지 못한 매크로와 읽지 못한 헤더도 같이 셉니다.
+  않습니다. 펴지 못한 매크로와 읽지 못한 헤더도 같이 셉니다. 이름은 어셈블러의 규칙대로 읽고(`·`와 `∕`도 글자이고, 빈
+  매크로 인자는 파라미터 이름을 그대로 둡니다) 문자열 리터럴 안의 글은 이름으로 보지 않습니다.
 - `limitations`는 매 실행에서 실제로 세어 만듭니다(생략한 외부 참조 수,
   `reflect` 사용, 해석하지 못한 `//go:linkname`) — 없으면 키가 빠집니다. 생략한 참조는 출발 정점·간선
   종류·지점마다 한 번 셉니다: 호출은 `call`과 `references` 두 사실이고, `var a, b = …`는 초기화식 전체를
@@ -736,12 +737,11 @@ SHA-256(hex)으로 적습니다 — 같은 타입은 같은 항목, 다른 타�
 `dead --algo rta`는 수확한 CHA 간선 대신 SSA 기반 RTA를 씁니다 —
 더 좁지만 소스가 필요하고 과소 근사이므로 그 사실이 `limitations`에 실립니다.
 
-문서 표시 셋은 "수확했는데 없다"와 "기록하지 않은 옛 문서다"를 가릅니다.
+문서 표시 넷은 "수확했는데 없다"와 "기록하지 않은 옛 문서다"를 가릅니다.
 
 - `apiShapes: true`: type 정점이 `struct`(빈 struct는 `fields`로 알 수 없습니다)와 `embedded`(`fields` 중 임베드
   필드), `promoted`(임베드 필드에서 승격한 공개 필드·메서드, `*T`에만 있는 메서드에는 `(*) `)를, 인터페이스가 아닌
-  type 정점이 `methodSet`(선언했든 승격했든 가리지 않은 공개 메서드 집합, 같은 표기)을, 인터페이스의 별칭이
-  그 인터페이스의 `methods`·`typeSet`을, 메서드가
+  type 정점이 `methodSet`(선언했든 승격했든 가리지 않은 공개 메서드 집합, 같은 표기)을, 메서드가
   `pointerReceiver`를, 선언이 `signature`(파라미터 이름을 뺀 정규 타입)를 답니다. `diff`는 이것으로 `func F(int)` →
   `func F(string)`, 임베드 해제(`struct{ Base }` → `struct{ Base Base }`), 타입이 잃은 공개 메서드와 승격
   필드(`struct{ error }` → `struct{}`, 임베드한 메서드를 `*T`의 선언이 가린 경우. 같은 메서드를 직접 선언으로 바꾸면 타입
@@ -749,6 +749,11 @@ SHA-256(hex)으로 적습니다 — 같은 타입은 같은 항목, 다른 타�
   타입 표기 안에서 이름 없는 struct의 임베드 필드에는 `(embedded) `를, 비공개 필드에는 `(package m/p) x int`처럼 패키지를
   붙입니다. 같은 이름이라도 패키지가 다르면 다른 필드이기 때문입니다.
   두 문서 중 하나에만 표시가 있으면 비교하지 못한 것을 안내로 적습니다.
+- `aliasShapes: true`: 별칭 정점이 `alias: true`와 가리키는 타입의 형태(`struct`와 `fields`, `interface`와 `methods`·`typeSet`,
+  또는 `[]int` 같은 `underlying`)를 답니다. 이름 있는 struct의 포인터(`type T = *inner`)는 `underlying: "*struct"`와 그
+  값에서 고를 수 있는 공개 필드(`promoted`)를 답니다. `type T = inner`에서 비공개 `inner`가 공개 필드를 잃거나 struct에서
+  인터페이스로 바뀌면 `T`를 쓰는 코드가 깨지므로 `diff`가 breaking으로 봅니다. 두 문서 중 하나에만 표시가 있으면 이
+  형태를 빼고 견주고 안내로 적습니다.
 - `fieldTypeRefs: true`: field 정점이 선언에서 이름 부른 모듈 타입을 `typeRefs`로 답니다(배열 길이
   `[len(Row{})]byte`가 쓰는 심볼 포함). `--type-edges members`가
   이것을 따라가고, 옛 문서에서는 `fields`의 표기로 짐작하며 `field-types-inferred:` 한계로 알립니다.

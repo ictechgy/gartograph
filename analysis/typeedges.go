@@ -53,7 +53,7 @@ func newFieldIndex(d *graph.Document) fieldIndex {
 	for _, v := range d.Vertices {
 		idx.kinds[v.ID] = v.Kind
 		idx.pos[v.ID] = v.Position
-		if v.Kind == graph.KindType && len(v.Fields) > 0 {
+		if v.Kind == graph.KindType && len(v.Fields) > 0 && !v.Alias { // 별칭의 필드는 가리키는 타입의 정점이 갖는다
 			idx.fields[v.ID] = v.Fields
 		}
 	}

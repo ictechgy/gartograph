@@ -124,6 +124,13 @@ type Vertex struct {
 	// 인터페이스를 가리키는 별칭(`type T = inner`)도 표시하고 Methods·TypeSet을 함께 담는다 — 가리키는 타입이 비공개면
 	// 그 계약은 별칭으로만 바깥에 보인다.
 	Interface bool `json:"interface,omitempty"`
+	// Alias는 type 정점이 별칭 선언(`type T = inner`)이라는 표시다. 별칭의 Struct·Interface와 그 형태는 가리키는 타입의
+	// 것이다. 부재의 뜻은 문서의 AliasShapes가 가른다.
+	Alias bool `json:"alias,omitempty"`
+	// Underlying은 Signature가 이름만 적은 밑 타입이다: 별칭이 가리키는 이름 있는 타입의 밑 타입(`[]int`)과, 포인터 타입이
+	// 가리키는 이름 있는 타입의 밑 종류(`*struct`)다. struct·인터페이스를 바로 가리키면 Struct·Interface가 말하므로 비운다.
+	// 부재의 뜻은 문서의 AliasShapes가 가른다.
+	Underlying string `json:"underlying,omitempty"`
 	// Fields는 struct 타입 정점의 필드 목록을 "name:Type" 형태로 선언
 	// 순서대로 담는다 — unkeyed composite literal의 컴파일 계약은 필드
 	// 목록·순서·타입이기 때문에 diff의 breaking 판정 재료다.
@@ -137,7 +144,9 @@ type Vertex struct {
 	Embedded []string `json:"embedded,omitempty"`
 	// Promoted는 struct 타입 정점이 임베드 필드에서 승격해 내보내는 공개 멤버다(정렬). 필드는 "Name:Type", 메서드는
 	// "Name(params) results"이고, 포인터 메서드 집합에만 있는 메서드는 앞에 PointerMethodMark가 붙는다. 임베드 필드의 이름이
-	// 비공개여도(`struct{ error }`) 사라지면 소비자의 컴파일이 깨진다. 부재의 뜻은 문서의 APIShapes가 가른다.
+	// 비공개여도(`struct{ error }`) 사라지면 소비자의 컴파일이 깨진다. 이름 있는 struct의 포인터
+	// 타입(`type T = *inner`)이면 그 값에서 바로 고를 수 있는 공개 필드다. 부재의 뜻은 문서의 APIShapes가, 별칭과 포인터
+	// 타입에서는 AliasShapes가 가른다.
 	Promoted []string `json:"promoted,omitempty"`
 	// MethodSet은 인터페이스가 아닌 type 정점의 공개 메서드 집합이다(정렬). 선언한 메서드와 임베드에서 승격한 메서드를 가리지
 	// 않고 "Name(params) results"로 적으며, *T에만 있는 메서드는 앞에 PointerMethodMark가 붙는다. 같은 메서드를 임베드로
@@ -275,6 +284,10 @@ type Document struct {
 	// APIShapes는 정점의 Struct·Embedded·Promoted·MethodSet·PointerReceiver·Signature를 수확했다는 표시다 — 없는 옛 문서에서 그 필드의 부재는
 	// "몰랐다"이고, diff는 필드·간선 사실로 증명되는 차이만 판정한다.
 	APIShapes bool `json:"apiShapes,omitempty"`
+	// AliasShapes는 별칭과 포인터 타입의 정점에 가리키는 타입의 형태(Alias·Underlying과, 별칭의 Struct·Fields·Interface·
+	// Methods 등)를 실었다는 표시다. APIShapes만 있는 옛 문서에서 별칭의 Interface가 없는 것은 "인터페이스가 아니다"가 아니라
+	// "몰랐다"다.
+	AliasShapes bool `json:"aliasShapes,omitempty"`
 	// FieldTypeRefs는 field 정점의 TypeRefs를 수확했다는 표시다 — 없는 옛 문서에서는 members 순회가 필드 표기의
 	// 문자열로 필드의 타입을 짐작한다.
 	FieldTypeRefs bool `json:"fieldTypeRefs,omitempty"`

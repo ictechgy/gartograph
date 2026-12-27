@@ -88,6 +88,15 @@ func DiffDocuments(old, new *graph.Document) *Diff {
 			"underlying-type changes were not compared; re-harvest both to compare them")
 		old, new = withoutFieldMarks(old), withoutFieldMarks(new)
 	}
+	if old.AliasShapes != new.AliasShapes {
+		plainOld, o := withoutAliasShapes(old)
+		plainNew, n := withoutAliasShapes(new)
+		old, new = plainOld, plainNew
+		if o || n {
+			d.Notes = append(d.Notes, "one document lacks the shapes behind type aliases (aliasShapes) — fields, methods, and "+
+				"kinds that an alias or pointer type gained or lost through its target were not compared; re-harvest both to compare them")
+		}
+	}
 	diffVertices(d, old, new)
 	diffEdges(d, old, new)
 	diffIfaceMethods(d, old, new)
@@ -112,6 +121,36 @@ func withoutFieldMarks(d *graph.Document) *graph.Document {
 		}
 	}
 	return &out
+}
+
+// withoutAliasShapes는 별칭과 포인터 타입의 정점에서 가리키는 타입의 형태를 뗀 문서 사본과, 뗀 것이 있는지다. 한쪽 문서만
+// 그 형태를 실었으면 바뀌지 않은 `type T = inner`가 인터페이스나 필드를 얻거나 잃은 것으로 보인다. *T에서 고르는 메서드
+// 집합(MethodSet)은 옛 문서도 실으므로 남긴다.
+func withoutAliasShapes(d *graph.Document) (*graph.Document, bool) {
+	out, found := *d, false
+	out.Vertices = slices.Clone(d.Vertices)
+	for i := range out.Vertices {
+		v := &out.Vertices[i]
+		if v.Kind != graph.KindType {
+			continue
+		}
+		alias := v.Alias || isAliasText(v.Signature)
+		if alias {
+			found = found || v.Struct || v.Interface
+			v.Alias, v.Struct, v.Interface = false, false, false
+			v.Fields, v.Embedded, v.Methods, v.TypeSet = nil, nil, nil, nil
+		}
+		if v.Underlying != "" || alias {
+			found = found || v.Underlying != ""
+			v.Underlying, v.Promoted = "", nil
+		}
+	}
+	return &out, found
+}
+
+// isAliasText는 type 정점의 표기가 별칭의 것(`= 타입`, 제네릭이면 `[제약]= 타입`)인지 본다. 표시(Alias)가 없던 문서에서 쓴다.
+func isAliasText(signature string) bool {
+	return strings.HasPrefix(signature, "= ") || strings.HasPrefix(signature, "[") && strings.Contains(signature, "]= ")
 }
 
 // diffVertices는 정점 집합 차이와 공개 심볼의 signature 간선 변화를 채운다.
@@ -498,15 +537,20 @@ func recordShapeChange(d *Diff, id string, ov, nv *graph.Vertex, newV map[string
 }
 
 // shapeText는 비교할 표기다. struct·인터페이스 타입은 형태가 다른 필드에 있어 종류 이름을 붙인다 — 그래야
-// `type T int`가 struct가 된 변경도 표기 차이로 보인다. 별칭의 표기는 가리키는 타입을 이미 적어 붙이지 않는다.
+// `type T int`가 struct가 된 변경도 표기 차이로 보인다. 별칭과 포인터의 표기는 이름(`= inner`)뿐이라 그 이름의 밑 종류를
+// 괄호로 덧붙인다.
 func shapeText(v *graph.Vertex) string {
+	kind := v.Underlying
 	switch {
 	case v.Struct:
-		return v.Signature + "struct"
-	case v.Interface && !strings.Contains(v.Signature, "= "):
-		return v.Signature + "interface"
+		kind = "struct"
+	case v.Interface:
+		kind = "interface"
 	}
-	return v.Signature
+	if kind != "" && (v.Alias || v.Underlying != "") {
+		kind = " (" + kind + ")"
+	}
+	return v.Signature + kind
 }
 
 // embedIndex는 struct 타입의 정규 ID → 그 struct가 임베드한 명명 타입의 정규 ID 집합이다.
