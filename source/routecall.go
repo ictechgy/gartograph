@@ -275,9 +275,10 @@ func (idx *valueIndex) tracksFuncVar(v *types.Var) bool {
 
 // passedHandler는 함수가 받은 핸들러를 경로를 바꾸지 않고 그대로 넘기는 미들웨어임이 증명되면 그 파라미터
 // 번호다(아니면 -1). 모든 return이 같은 파라미터이거나, 본문이 그 파라미터의 ServeHTTP만 원래 요청으로 부르는
-// `http.HandlerFunc(func(w, r) {…})`일 때다. 증명하지 못한 래퍼는 경로를 고쳐 쓸 수 있어 -1로 둔다.
-func passedHandler(info *types.Info, sig *types.Signature, body *ast.BlockStmt) int {
-	if sig == nil || body == nil || sig.Results().Len() != 1 {
+// `http.HandlerFunc(func(w, r) {…})`일 때다. 증명하지 못한 래퍼는 경로를 고쳐 쓸 수 있어 -1로 둔다. 결과나
+// 변환의 타입이 ServeHTTP를 새로 정의하면 그 메서드가 불리므로 증명하지 못한 것이다.
+func (f *routeFlow) passedHandler(info *types.Info, sig *types.Signature, body *ast.BlockStmt) int {
+	if sig == nil || body == nil || sig.Results().Len() != 1 || f.rewraps(sig.Results().At(0).Type()) {
 		return -1
 	}
 	returns := functionReturns(body)
@@ -286,7 +287,7 @@ func passedHandler(info *types.Info, sig *types.Signature, body *ast.BlockStmt) 
 	}
 	for i := 0; i < sig.Params().Len(); i++ {
 		param := sig.Params().At(i)
-		if isRouterType(param.Type()) && passesParam(info, body, returns, param) {
+		if isRouterType(param.Type()) && f.passesParam(info, body, returns, param) {
 			return i
 		}
 	}
@@ -309,7 +310,7 @@ func functionReturns(body *ast.BlockStmt) []*ast.ReturnStmt {
 }
 
 // passesParam은 모든 return이 param을 그대로 넘기고, param이 그 밖의 자리에 쓰이지 않는지 본다.
-func passesParam(info *types.Info, body *ast.BlockStmt, returns []*ast.ReturnStmt, param *types.Var) bool {
+func (f *routeFlow) passesParam(info *types.Info, body *ast.BlockStmt, returns []*ast.ReturnStmt, param *types.Var) bool {
 	allowed := map[*ast.Ident]bool{}
 	for _, ret := range returns {
 		if len(ret.Results) != 1 {
@@ -317,7 +318,7 @@ func passesParam(info *types.Info, body *ast.BlockStmt, returns []*ast.ReturnStm
 		}
 		expr := unparen(ret.Results[0])
 		if call, ok := expr.(*ast.CallExpr); ok && len(call.Args) == 1 {
-			if tv, isConv := info.Types[call.Fun]; isConv && tv.IsType() {
+			if tv, isConv := info.Types[call.Fun]; isConv && tv.IsType() && f.keepsHandler(tv.Type, info.TypeOf(call.Args[0])) {
 				expr = unparen(call.Args[0])
 			}
 		}
@@ -367,7 +368,30 @@ func servesUnchanged(info *types.Info, sig *types.Signature, body *ast.BlockStmt
 		return false
 	}
 	requests := requestAliases(info, body, sig.Params().At(1))
-	return isRequestExpr(info, call.Args[1], requests) && !rewritesRequests(info, body, requests)
+	return isRequestExpr(info, call.Args[1], requests) && !rewritesRequests(info, body, requests, nil)
+}
+
+// callsReceiver는 함수 타입의 ServeHTTP가 리시버를 받은 요청 그대로 부르기만 하는지 본다(`f(w, r)`, http.HandlerFunc와
+// 같은 모양). 리시버를 다른 자리에 쓰면 고친 요청으로 불릴 수 있다.
+func callsReceiver(info *types.Info, sig *types.Signature, body *ast.BlockStmt) bool {
+	recv := sig.Recv()
+	if recv == nil || !servesRequests(sig) {
+		return false
+	}
+	if _, isFunc := recv.Type().Underlying().(*types.Signature); !isFunc {
+		return false
+	}
+	requests := requestAliases(info, body, sig.Params().At(1))
+	called := map[*ast.Ident]bool{}
+	ast.Inspect(body, func(n ast.Node) bool {
+		if call, ok := n.(*ast.CallExpr); ok && len(call.Args) == 2 && isRequestExpr(info, call.Args[1], requests) {
+			if id, ok := unparen(call.Fun).(*ast.Ident); ok && info.Uses[id] == recv {
+				called[id] = true
+			}
+		}
+		return true
+	})
+	return len(called) == len(usesOf(info, body, recv)) && !rewritesRequests(info, body, requests, recv)
 }
 
 // requestAliases는 받은 요청과 같은 URL을 가리키는 변수들이다: 요청 파라미터와, 그것이나 그 사본(WithContext·Clone)을
@@ -409,8 +433,8 @@ func requestAliases(info *types.Info, body *ast.BlockStmt, request *types.Var) m
 }
 
 // rewritesRequests는 본문이 요청들의 URL·동사를 바꿀 수 있는지 본다. chi가 요청 문맥에 두는 RoutePath를 고치는 것도
-// 라우터가 볼 경로를 바꾸는 일이다.
-func rewritesRequests(info *types.Info, body *ast.BlockStmt, requests map[types.Object]bool) bool {
+// 라우터가 볼 경로를 바꾸는 일이다. next는 요청을 넘겨도 되는 함수 값이다(없으면 nil).
+func rewritesRequests(info *types.Info, body *ast.BlockStmt, requests map[types.Object]bool, next types.Object) bool {
 	harmless := true
 	var path []ast.Node
 	ast.Inspect(body, func(n ast.Node) bool {
@@ -421,7 +445,7 @@ func rewritesRequests(info *types.Info, body *ast.BlockStmt, requests map[types.
 		path = append(path, n)
 		switch node := n.(type) {
 		case *ast.Ident:
-			if requests[info.Uses[node]] && !harmlessRequestUse(info, path, requests) {
+			if requests[info.Uses[node]] && !harmlessRequestUse(info, path, requests, next) {
 				harmless = false
 			}
 		case *ast.AssignStmt:
@@ -454,7 +478,7 @@ func servesOriginalRequest(info *types.Info, lit *ast.FuncLit, next *types.Var, 
 		}
 		return true
 	})
-	return !rewritesRequests(info, lit.Body, requests)
+	return !rewritesRequests(info, lit.Body, requests, nil)
 }
 
 // isRequestCopy는 셀렉터가 URL을 그대로 둔 요청 사본을 만드는 메서드(WithContext·Clone)인지 본다.
@@ -479,8 +503,8 @@ func isRequestExpr(info *types.Info, expr ast.Expr, requests map[types.Object]bo
 }
 
 // harmlessRequestUse는 요청 식별자(조상 스택의 끝)의 쓰임이 URL·동사를 바꿀 수 없는지 본다: 필드·메서드 읽기,
-// ServeHTTP에 넘기기, 요청 변수끼리의 대입. 요청·사본이나 `r.URL`을 다른 곳에 넘기면 바꿀 수 있다고 본다.
-func harmlessRequestUse(info *types.Info, path []ast.Node, requests map[types.Object]bool) bool {
+// ServeHTTP나 next에 넘기기, 요청 변수끼리의 대입. 요청·사본이나 `r.URL`을 다른 곳에 넘기면 바꿀 수 있다고 본다.
+func harmlessRequestUse(info *types.Info, path []ast.Node, requests map[types.Object]bool, next types.Object) bool {
 	at := len(path) - 1
 	for at >= 2 {
 		sel, ok := path[at-1].(*ast.SelectorExpr)
@@ -500,6 +524,9 @@ func harmlessRequestUse(info *types.Info, path []ast.Node, requests map[types.Ob
 	}
 	switch parent := path[at-1].(type) {
 	case *ast.CallExpr:
+		if id, ok := unparen(parent.Fun).(*ast.Ident); ok && next != nil && info.Uses[id] == next {
+			return len(parent.Args) == 2 && parent.Args[1] == path[at]
+		}
 		sel, ok := unparen(parent.Fun).(*ast.SelectorExpr)
 		return ok && sel.Sel.Name == "ServeHTTP" && len(parent.Args) == 2 && parent.Args[1] == path[at]
 	case *ast.AssignStmt:

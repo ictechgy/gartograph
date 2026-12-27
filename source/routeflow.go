@@ -164,6 +164,7 @@ type routeFlow struct {
 	methods    map[string][]*types.Func
 	handlers   map[*types.Func][]*types.Var // 모듈 타입의 ServeHTTP → 요청을 넘기는 라우터 필드
 	module     map[*types.Package]bool
+	pkgs       []*packages.Package
 	nodes      []*routerNode
 	nodeAt     map[token.Pos]*routerNode
 	defaultMux *routerNode
@@ -206,13 +207,19 @@ type routeFlow struct {
 	fresh map[any]bool
 	// returned는 라우터를 담은 struct를 돌려주는 자리다. 부르는 자리가 모듈에 없으면 누가 마운트하는지 모른다.
 	returned []returnedRouters
-	ids      symbolIDs
+	// boxes는 안의 라우터가 추적 밖으로 나가는 값의 자리다. 인터페이스에 담긴 값은 흐름을 모두 모은 뒤에야 풀 수 있다.
+	boxes []boxSite
+	// paramAt은 모듈 함수의 파라미터가 어느 함수의 몇 번째인지다.
+	paramAt map[*types.Var]paramSlot
+	// forwarders는 함수 타입의 ServeHTTP가 받은 요청을 그대로 함수에 넘기는지 확인한 결과다.
+	forwarders map[*types.Func]bool
+	ids        symbolIDs
 }
 
-// returnedRouters는 함수 key가 돌려주는 struct의 라우터 필드 칸들이다.
+// returnedRouters는 함수 key가 돌려주는, 안에 라우터를 담을 수 있는 값이다.
 type returnedRouters struct {
-	key   any
-	cells []*flowCell
+	key any
+	box boxSite
 }
 
 // restyCall은 resty 설정 하나다. 고정점 뒤에 recv를 평가해 어느 클라이언트의 설정인지 푼다.
@@ -244,7 +251,7 @@ func newRouteFlow(ids symbolIDs, idx *valueIndex) *routeFlow {
 		ginRedirect: map[*routerNode][]ginAssign{}, slashMiddleware: map[routeFramework]bool{},
 		valueUses: map[token.Pos]bool{}, tupleUses: map[token.Pos]bool{}, litAt: map[*ast.FuncLit]flowPos{}, reading: -1, ids: ids,
 		bodies: map[any]funcBody{}, sites: map[any][]callSite{}, usedAsValue: map[any]bool{}, valueAt: map[any][]flowPos{},
-		restyAt: map[token.Pos]any{}, fresh: map[any]bool{},
+		restyAt: map[token.Pos]any{}, fresh: map[any]bool{}, paramAt: map[*types.Var]paramSlot{}, forwarders: map[*types.Func]bool{},
 	}
 	f.unknownValue = f.addNode(&routerNode{kind: nodeUnknownValue})
 	f.unknownCaller = f.addNode(&routerNode{kind: nodeUnknownCaller})
@@ -260,6 +267,9 @@ func (f *routeFlow) addNode(n *routerNode) *routerNode {
 
 // analyze는 패키지의 제약을 모으고 고정점까지 전파한 뒤 부모 간선을 푼다.
 func (f *routeFlow) analyze(pkgs []*packages.Package) {
+	for _, p := range pkgs {
+		f.indexForwarders(p)
+	}
 	for _, p := range pkgs {
 		f.indexDecls(p)
 	}
@@ -388,6 +398,7 @@ func (f *routeFlow) indexDecls(p *packages.Package) {
 		return
 	}
 	f.module[p.Types] = true
+	f.pkgs = append(f.pkgs, p)
 	for _, file := range p.Syntax {
 		for _, decl := range file.Decls {
 			fd, ok := decl.(*ast.FuncDecl)
@@ -406,7 +417,7 @@ func (f *routeFlow) indexDecls(p *packages.Package) {
 			if fd.Recv != nil && fn.Name() == "ServeHTTP" {
 				f.handlers[fn] = servedFields(p.TypesInfo, fn.Signature(), fd.Body)
 			}
-			if at := passedHandler(p.TypesInfo, fn.Signature(), fd.Body); at >= 0 {
+			if at := f.passedHandler(p.TypesInfo, fn.Signature(), fd.Body); at >= 0 {
 				f.passes[fn] = at
 			}
 		}
@@ -414,7 +425,7 @@ func (f *routeFlow) indexDecls(p *packages.Package) {
 			if lit, ok := n.(*ast.FuncLit); ok {
 				f.bodies[lit] = funcBody{body: lit.Body, pkg: p}
 				sig, _ := p.TypesInfo.TypeOf(lit).(*types.Signature)
-				if at := passedHandler(p.TypesInfo, sig, lit.Body); at >= 0 {
+				if at := f.passedHandler(p.TypesInfo, sig, lit.Body); at >= 0 {
 					f.passes[lit] = at
 				}
 			}
@@ -520,6 +531,14 @@ func (f *routeFlow) collectFile(p *packages.Package, file *ast.File) {
 		return
 	}
 	for _, decl := range file.Decls {
+		if gen, ok := decl.(*ast.GenDecl); ok {
+			// 아래 조각은 값 식만 담는다. 이름으로 이어지는 흐름과 공개 변수로 나가는 라우터는 선언 전체에서 읽는다.
+			for _, spec := range gen.Specs {
+				if vs, ok := spec.(*ast.ValueSpec); ok {
+					(&flowWalker{f: f, p: p}).valueSpec(vs)
+				}
+			}
+		}
 		for _, part := range declParts(f.ids, p, decl) {
 			w := &flowWalker{f: f, p: p, owner: part.owner}
 			if fd, ok := part.node.(*ast.FuncDecl); ok {
@@ -546,6 +565,7 @@ func (w *flowWalker) enter(key any, sig *types.Signature, body *ast.BlockStmt) {
 		w.f.params = append(w.f.params, w.f.cell(recv))
 	}
 	for i := 0; i < sig.Params().Len(); i++ {
+		w.f.paramAt[sig.Params().At(i)] = paramSlot{key: key, at: i}
 		if param := sig.Params().At(i); isRouterType(param.Type()) {
 			w.f.params = append(w.f.params, w.f.cell(param))
 		}
@@ -659,7 +679,7 @@ func (f *routeFlow) forwards(info *types.Info, expr ast.Expr) bool {
 			continue
 		}
 		next, ok := f.idx.funcVarValue(info, expr)
-		if !ok {
+		if !ok || f.rewraps(info.TypeOf(expr)) {
 			return false
 		}
 		expr, info = next.expr, next.pkg.TypesInfo
@@ -670,9 +690,12 @@ func (f *routeFlow) forwards(info *types.Info, expr ast.Expr) bool {
 // escapeContents는 풀지 못한 함수나 채널이 받은 값 안의 라우터 필드를 빠져나간 것으로 적는다 — 받는 쪽이 어느 접두사에
 // 마운트할지 모른다.
 func (w *flowWalker) escapeContents(expr ast.Expr) {
-	for _, cell := range w.f.routerFields(w.info().TypeOf(expr)) {
-		w.f.escapes = append(w.f.escapes, flowSite{cell: cell})
-	}
+	w.f.boxes = append(w.f.boxes, w.boxOf(expr))
+}
+
+// boxOf는 단일 값 식의 자리다.
+func (w *flowWalker) boxOf(expr ast.Expr) boxSite {
+	return boxSite{expr: expr, index: -1, pkg: w.p}
 }
 
 // routerFields는 타입 안에서 공개 필드를 따라 닿는 라우터 필드의 칸들이다. 비공개 필드는 모듈 안에서만 읽고, 그 읽기는
@@ -782,7 +805,7 @@ func (w *flowWalker) assign(s *ast.AssignStmt) {
 	if len(s.Lhs) == len(s.Rhs) {
 		for i := range s.Lhs {
 			w.flowInto(s.Lhs[i], s.Rhs[i])
-			w.publish(s.Lhs[i], w.info().TypeOf(s.Rhs[i]))
+			w.publish(s.Lhs[i], w.boxOf(s.Rhs[i]))
 			w.observeGinSetting(s.Lhs[i], s.Rhs[i])
 			w.observeRestyBase(s.Lhs[i], s.Rhs[i])
 		}
@@ -792,15 +815,15 @@ func (w *flowWalker) assign(s *ast.AssignStmt) {
 		w.tupleInto(s.Lhs, s.Rhs[0])
 		if tuple, ok := w.info().TypeOf(s.Rhs[0]).(*types.Tuple); ok {
 			for i := range min(tuple.Len(), len(s.Lhs)) {
-				w.publish(s.Lhs[i], tuple.At(i).Type())
+				w.publish(s.Lhs[i], boxSite{expr: s.Rhs[0], index: i, pkg: w.p})
 			}
 		}
 	}
 }
 
-// publish는 다른 모듈이 읽을 수 있는 공개 패키지 변수(나 그 필드·원소)에 타입 t의 값을 넣는 대입에서, 그 안의 라우터를
+// publish는 다른 모듈이 읽을 수 있는 공개 패키지 변수(나 그 필드·원소)에 값을 넣는 대입에서, 그 안의 라우터를
 // 빠져나간 것으로 적는다. 바깥에서 어느 접두사에 마운트할지 모른다.
-func (w *flowWalker) publish(lhs ast.Expr, t types.Type) {
+func (w *flowWalker) publish(lhs ast.Expr, value boxSite) {
 	if !w.exportedRoot(lhs) {
 		return
 	}
@@ -808,13 +831,12 @@ func (w *flowWalker) publish(lhs ast.Expr, t types.Type) {
 		w.f.escapes = append(w.f.escapes, flowSite{cell: w.f.cell(obj)})
 		return
 	}
-	w.escapeHeld(t)
-	for _, cell := range w.f.routerFields(t) {
-		w.f.escapes = append(w.f.escapes, flowSite{cell: cell})
-	}
+	value.published = true
+	w.f.boxes = append(w.f.boxes, value)
 }
 
-// exportedRoot는 대입 대상이 공개 패키지 변수이거나 그 안의 자리(`Exported.M`, `Registry["a"]`, `*Exported`)인지 본다.
+// exportedRoot는 대입 대상이 공개 패키지 변수이거나 바깥에서 닿는 그 안의 자리(`Exported.M`, `Registry["a"]`,
+// `*Exported`)인지 본다. 임베드하지 않은 비공개 필드를 지나면 바깥에서 고를 수 없다.
 func (w *flowWalker) exportedRoot(expr ast.Expr) bool {
 	for {
 		switch e := expr.(type) {
@@ -828,6 +850,9 @@ func (w *flowWalker) exportedRoot(expr ast.Expr) bool {
 			if w.info().Selections[e] == nil {
 				expr = e.Sel // 패키지 한정 변수
 				continue
+			}
+			if field, ok := w.info().Uses[e.Sel].(*types.Var); ok && !field.Exported() && !field.Embedded() {
+				return false
 			}
 			expr = e.X
 		case *ast.Ident:
@@ -846,7 +871,7 @@ func (w *flowWalker) valueSpec(s *ast.ValueSpec) {
 			w.flowInto(s.Names[i], s.Values[i])
 			// 공개 라우터 변수의 선언 자체는 모듈 안의 등록·서빙으로 읽는다. 라우터를 담은 struct만 본다.
 			if t := w.info().TypeOf(s.Values[i]); !isRouterType(t) {
-				w.publish(s.Names[i], t)
+				w.publish(s.Names[i], w.boxOf(s.Values[i]))
 			}
 		}
 		return
@@ -857,6 +882,13 @@ func (w *flowWalker) valueSpec(s *ast.ValueSpec) {
 			lhs[i] = name
 		}
 		w.tupleInto(lhs, s.Values[0])
+		if tuple, ok := w.info().TypeOf(s.Values[0]).(*types.Tuple); ok {
+			for i := range min(tuple.Len(), len(lhs)) {
+				if !isRouterType(tuple.At(i).Type()) {
+					w.publish(lhs[i], boxSite{expr: s.Values[0], index: i, pkg: w.p})
+				}
+			}
+		}
 	}
 }
 
@@ -876,7 +908,7 @@ func (w *flowWalker) ret(s *ast.ReturnStmt) {
 				continue
 			}
 			w.escape(expr)
-			w.returnsContents(w.info().TypeOf(expr))
+			w.returnsContents(w.boxOf(expr))
 		}
 	case len(s.Results) == 0:
 		for i := 0; i < results.Len(); i++ {
@@ -885,7 +917,7 @@ func (w *flowWalker) ret(s *ast.ReturnStmt) {
 				continue
 			}
 			w.escapeHeld(results.At(i).Type())
-			w.returnsContents(results.At(i).Type())
+			w.returnsContents(boxSite{obj: results.At(i), index: -1, pkg: w.p})
 		}
 	case len(s.Results) == 1:
 		cells := make([]*flowCell, results.Len())
@@ -895,17 +927,15 @@ func (w *flowWalker) ret(s *ast.ReturnStmt) {
 				continue
 			}
 			w.escapeHeld(results.At(i).Type())
-			w.returnsContents(results.At(i).Type())
+			w.returnsContents(boxSite{expr: s.Results[0], index: i, pkg: w.p})
 		}
 		w.tupleCells(cells, s.Results[0])
 	}
 }
 
-// returnsContents는 지금 함수가 돌려주는 값의 타입 안에 있는 라우터 필드를 적는다.
-func (w *flowWalker) returnsContents(t types.Type) {
-	if cells := w.f.routerFields(t); len(cells) > 0 {
-		w.f.returned = append(w.f.returned, returnedRouters{key: w.enclosing(), cells: cells})
-	}
+// returnsContents는 지금 함수가 돌려주는, 안에 라우터를 담을 수 있는 값을 적는다.
+func (w *flowWalker) returnsContents(value boxSite) {
+	w.f.returned = append(w.f.returned, returnedRouters{key: w.enclosing(), box: value})
 }
 
 // escapeHeld는 라우터에 요청을 넘기는 모듈 핸들러 타입의 값이 식 없이(이름 있는 결과, 튜플) 나갈 때, 그 핸들러가 담은
@@ -977,7 +1007,7 @@ func (w *flowWalker) intoVar(v *types.Var, value ast.Expr) {
 		w.serve(value)
 	case isRouterType(v.Type()) && (v.Pkg() == nil || w.f.module[v.Pkg()]):
 		w.addFlow(v, value)
-	case w.f.idx.tracksFuncVar(v) && w.f.forwards(w.info(), value):
+	case w.f.idx.tracksFuncVar(v) && w.f.forwards(w.info(), value) && !w.f.rewraps(v.Type()):
 		// 라우터의 ServeHTTP를 한 번만 담은 변수는 eval이 따라간다 — 그 변수의 쓰임이 대신 세어진다.
 	case v.IsField():
 		w.intoUntracked(v.Type(), value)
@@ -1028,7 +1058,9 @@ func (w *flowWalker) flowInto(lhs, rhs ast.Expr) {
 	}
 	v, ok := w.targetObject(lhs).(*types.Var)
 	if !ok {
-		w.escape(rhs)
+		if t := w.info().TypeOf(lhs); t != nil {
+			w.intoUntracked(t, rhs)
+		}
 		return
 	}
 	w.intoVar(v, rhs)
@@ -1053,6 +1085,20 @@ func (w *flowWalker) tupleInto(lhs []ast.Expr, rhs ast.Expr) {
 		}
 	}
 	w.tupleCells(cells, rhs)
+	tuple, ok := w.info().TypeOf(rhs).(*types.Tuple)
+	if !ok {
+		return
+	}
+	w.escapeTuple(rhs, func(i int) bool {
+		if i >= len(lhs) || cells[i] != nil {
+			return true
+		}
+		if id, ok := unparen(lhs[i]).(*ast.Ident); ok && (id.Name == "_" || !isRouterType(tuple.At(i).Type())) {
+			return true // 변수에 담긴 컨테이너는 그 변수의 쓰임에서 본다
+		}
+		t := w.info().TypeOf(lhs[i])
+		return !isRouterType(tuple.At(i).Type()) && (t == nil || !types.IsInterface(t))
+	})
 }
 
 // tupleCells는 결과 번호마다 칸을 잇는다(nil은 라우터가 아닌 자리). 풀지 못한 호출은 모르는 값이다.
@@ -1103,6 +1149,10 @@ func (w *flowWalker) targetObject(expr ast.Expr) types.Object {
 func (w *flowWalker) call(call *ast.CallExpr) {
 	info := w.info()
 	if tv, ok := info.Types[call.Fun]; ok && tv.IsType() {
+		if len(call.Args) == 1 && !w.f.keepsHandler(tv.Type, info.TypeOf(call.Args[0])) {
+			// 새 타입의 ServeHTTP가 요청 경로를 고칠 수 있다. 그 값이 놓이는 자리는 안의 라우터로 이어지지 않는다.
+			w.escape(call.Args[0])
+		}
 		return
 	}
 	target := w.f.idx.resolveCall(info, call)
@@ -1119,6 +1169,11 @@ func (w *flowWalker) call(call *ast.CallExpr) {
 	}
 	if sel, ok := unparen(call.Fun).(*ast.SelectorExpr); ok && sel.Sel.Name == "ServeHTTP" {
 		w.serveCall(call, sel.X)
+		return
+	}
+	if len(call.Args) == 2 && w.f.forwards(info, call.Fun) {
+		// 라우터의 ServeHTTP를 담은 함수 값을 바로 부르는 것(`f := http.HandlerFunc(m.ServeHTTP); f(w, r)`)도 같다.
+		w.serveCall(call, call.Fun)
 		return
 	}
 	if kind, ok := restySetters[key]; ok && len(target.args) > 0 {
@@ -1442,7 +1497,7 @@ func (f *routeFlow) eval(info *types.Info, p *packages.Package, expr ast.Expr) n
 		inner := f.passThrough(info, expr)
 		if inner == nil {
 			next, ok := f.idx.funcVarValue(info, expr)
-			if !ok || !f.forwards(info, expr) {
+			if !ok || f.rewraps(info.TypeOf(expr)) || !f.forwards(info, expr) {
 				break
 			}
 			inner, info, p = next.expr, next.pkg.TypesInfo, next.pkg
@@ -1507,6 +1562,9 @@ func (f *routeFlow) passThrough(info *types.Info, expr ast.Expr) ast.Expr {
 		}
 	case *ast.CallExpr:
 		if tv, ok := info.Types[e.Fun]; ok && tv.IsType() && len(e.Args) == 1 {
+			if !f.keepsHandler(tv.Type, info.TypeOf(e.Args[0])) {
+				return nil
+			}
 			return e.Args[0]
 		}
 		target := f.idx.resolveCall(info, e)
@@ -1642,11 +1700,11 @@ func (f *routeFlow) resolveParents() {
 	}
 	for _, r := range f.returned {
 		if len(f.sites[r.key]) == 0 {
-			for _, cell := range r.cells {
-				f.escapes = append(f.escapes, flowSite{cell: cell})
-			}
+			f.boxes = append(f.boxes, r.box)
 		}
 	}
+	f.publishAccessors()
+	f.openBoxes()
 	for _, n := range f.siteNodes(f.serves) {
 		n.served = true
 	}
