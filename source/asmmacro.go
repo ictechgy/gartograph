@@ -37,10 +37,12 @@ var asmHeaders = map[string]bool{"textflag.h": true, "funcdata.h": true, "go_asm
 	"asm_amd64.h": true, "asm_ppc64x.h": true, "asm_riscv64.h": true}
 
 // maxAsmExpansion은 문장 하나를 펴는 상한이다. 서로를 부르는 매크로와 지수로 커지는 본문을 끊는다. maxAsmHeaders는 파일
-// 하나가 헤더를 읽는 횟수의 상한이다 — 같은 헤더를 여러 번 읽을 수 있어 겹친 #include는 지수로 는다.
+// 하나가 헤더를 읽는 횟수, maxAsmDepth는 헤더가 헤더를 읽는 깊이의 상한이다 — 같은 헤더를 여러 번 읽을 수 있어 겹친
+// #include는 지수로 는다.
 const (
 	maxAsmExpansion = 4096
 	maxAsmHeaders   = 4096
+	maxAsmDepth     = 200
 )
 
 // asmMacro는 매크로 정의 하나다. params가 nil이면 인자를 받지 않는 매크로다.
@@ -59,6 +61,11 @@ type asmDefs struct {
 // defined는 정의됐을 수 있는지다.
 func (d asmDefs) defined() bool { return d.external || len(d.macros) > 0 }
 
+// same은 두 정의가 같은지다. 매크로는 내용이 같으면 한 포인터다(asmFile.finish).
+func (d asmDefs) same(other asmDefs) bool {
+	return d.undefined == other.undefined && d.external == other.external && slices.Equal(d.macros, other.macros)
+}
+
 // asmState는 지금 줄의 매크로 이름표다. 없는 이름은 아직 아무것도 모르는 이름이다.
 type asmState map[string]asmDefs
 
@@ -68,6 +75,21 @@ func (s asmState) of(name string) asmDefs {
 		return d
 	}
 	return asmDefs{undefined: true, external: true}
+}
+
+// same은 두 이름표에서 모든 이름의 정의가 같은지다.
+func (s asmState) same(other asmState) bool {
+	for name, d := range s {
+		if !d.same(other.of(name)) {
+			return false
+		}
+	}
+	for name, d := range other {
+		if !d.same(s.of(name)) {
+			return false
+		}
+	}
+	return true
 }
 
 // assume은 이름이 정의됐다고(또는 아니라고) 본 상태의 사본이다. 그럴 수 없으면 거짓이다.
@@ -130,13 +152,17 @@ type asmFile struct {
 	labels     map[string]bool
 	defs       asmState
 	branches   []asmBranch
-	// unread는 읽지 못한 헤더 수다. 그 헤더의 매크로 이름은 모르고, 명령처럼 쓴 매크로는 명령과 가릴 수 없다.
+	// macros는 내용으로 찾는 매크로 정의다. 같은 헤더를 다시 읽어도 정의가 같은지 포인터로 견준다.
+	macros map[string]*asmMacro
+	// unread는 읽지 못했거나 끝없이 겹쳐 그만 읽은 헤더 수다. 그 헤더의 매크로 이름은 모르고, 명령처럼 쓴 매크로는 명령과 가릴 수 없다.
 	unread int
 }
 
 // asmSource는 읽는 중인 원문 하나다. line은 헤더면 처음 #include한 줄로 고정한다 — 위치는 늘 .s 파일의 줄이다.
+// entry는 읽기 시작할 때의 매크로다.
 type asmSource struct {
 	path  string
+	entry asmState
 	lines []string
 	next  int
 	line  int
@@ -176,16 +202,37 @@ func newAsmSource(path, text string, line int) *asmSource {
 	return &asmSource{path: path, lines: strings.Split(out.String(), "\n"), line: line}
 }
 
+// recurses는 읽는 중인 헤더를 같은 매크로로 다시 읽으려는지 본다. 어셈블러도 끝내지 못하는 되읽기다. 매크로가 달라졌으면
+// (`#ifdef FIRST`를 `#undef FIRST`하고 다시 읽는 헤더) 다른 갈래를 읽으므로 이어서 읽는다.
+func (file *asmFile) recurses(stack []*asmSource, header string) bool {
+	return slices.ContainsFunc(stack, func(s *asmSource) bool { return s.path == header && s.entry.same(file.defs) })
+}
+
+// finish는 본문을 다 읽은 매크로를 내용이 같은 앞의 정의로 바꾼다.
+func (file *asmFile) finish(name string, macro *asmMacro) {
+	key := strings.Join([]string{strconv.FormatBool(macro.params == nil), strings.Join(macro.params, ","), strings.Join(macro.body, "\n")}, "\x00")
+	if known, ok := file.macros[key]; ok {
+		file.defs[name] = asmDefs{macros: []*asmMacro{known}}
+		return
+	}
+	file.macros[key] = macro
+}
+
 // parseAssembly는 원문과 그 원문이 #include한 헤더를 문장으로 나누고, 문장마다 그 줄에 살아 있는 매크로로 편다. 라벨은 뒤에서
 // 정의한 것으로도 분기하므로 파일을 다 읽은 뒤에 본다.
 func parseAssembly(path, text string) *asmFile {
-	file := &asmFile{labels: map[string]bool{}, defs: asmState{}}
+	file := &asmFile{labels: map[string]bool{}, defs: asmState{}, macros: map[string]*asmMacro{}}
 	budget, headers := int64(maxAssemblyBytes), 0
 	var defining *asmMacro
+	var defined string
 	stack := []*asmSource{newAsmSource(path, text, 0)}
+	stack[0].entry = asmState{}
 	for len(stack) > 0 {
 		src := stack[len(stack)-1]
 		if src.next == len(src.lines) {
+			if defining != nil {
+				file.finish(defined, defining) // 이어진다는 표시로 끝난 헤더
+			}
 			stack, defining = stack[:len(stack)-1], nil
 			continue
 		}
@@ -204,13 +251,14 @@ func parseAssembly(path, text string) *asmFile {
 				headers++
 				header, data, err := openAsmHeader(path, src.path, m[2], budget)
 				switch {
-				case errors.Is(err, errAsmToolHeader) || slices.ContainsFunc(stack, func(s *asmSource) bool { return s.path == header }):
-					// 도구가 주는 헤더이거나, 자기를 다시 읽는 헤더(어셈블러는 조립하지 않는다)다.
-				case err != nil || headers > maxAsmHeaders:
+				case errors.Is(err, errAsmToolHeader):
+				case err != nil || headers > maxAsmHeaders || len(stack) > maxAsmDepth || file.recurses(stack, header):
 					file.unread++
 				default:
 					budget -= int64(len(data))
-					stack = append(stack, newAsmSource(header, data, at))
+					next := newAsmSource(header, data, at)
+					next.entry = maps.Clone(file.defs)
+					stack = append(stack, next)
 				}
 				continue
 			}
@@ -218,7 +266,7 @@ func parseAssembly(path, text string) *asmFile {
 			if head == nil {
 				continue
 			}
-			defining = &asmMacro{}
+			defining, defined = &asmMacro{}, head[1]
 			if head[2] != "" {
 				defining.params = asmArguments(head[2])
 			}
@@ -236,7 +284,8 @@ func parseAssembly(path, text string) *asmFile {
 				defining.body = append(defining.body, text)
 			}
 		}
-		if !continues {
+		if !continues && defining != nil {
+			file.finish(defined, defining)
 			defining = nil
 		}
 	}
