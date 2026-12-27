@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/ictechgy/gartograph/graph"
@@ -25,17 +26,23 @@ const maxAssemblyBytes = 16 << 20
 // 토큰 사이 공백은 asmFile.statement가 먼저 지운다.
 var asmSymbol = regexp.MustCompile(`((?:[\pL\pN_./∕\-~%]|·)*)·([\pL_][\pL\pN_]*)(<\w*>)?(?:[+-][\w()*+\-]+)?\(SB\)`)
 
-// asmComment는 어셈블리의 줄·블록 주석이다.
-var asmComment = regexp.MustCompile(`(?s)/\*.*?\*/|//[^\n]*`)
+// asmIdent는 어셈블러가 낱말로 읽는 글자들이다. 매크로를 정의하는 이름과 부르는 이름이 같은 규칙이어야 `CALL·GO`나
+// `·INVOKE`라는 매크로를 찾는다.
+const asmIdent = `[\pL_·∕][\pL\p{Nd}_·∕]*`
+
+// asmOpaque는 문장으로 읽지 않는 글이다: 줄·블록 주석과 문자열·문자 리터럴. 한 번에 왼쪽부터 찾아야 문자열 안의 `//`와
+// 주석 안의 따옴표를 가린다. #include의 파일 이름은 따로 잡아 남긴다.
+var asmOpaque = regexp.MustCompile("(?s)(#[ \\t]*include[ \\t]*\"[^\"\\n]*\")|/\\*.*?\\*/|//[^\\n]*|" +
+	"(\"(?:\\\\.|[^\"\\\\\\n])*\"|'(?:\\\\.|[^'\\\\\\n])*'|`[^`]*`)")
 
 // asmSpace는 구두점 둘레의 공백이다. 어셈블러는 토큰 사이 공백을 무시하므로 `·helper (SB)`도 `·helper(SB)`다.
 var asmSpace = regexp.MustCompile(`[ \t]*([()<>+\-*,])[ \t]*`)
 
 // asmLabel은 문장 앞의 라벨이다.
-var asmLabel = regexp.MustCompile(`^([\pL_][\pL\pN_]*)[ \t]*:[ \t]*`)
+var asmLabel = regexp.MustCompile(`^(` + asmIdent + `)[ \t]*:[ \t]*`)
 
 // asmDefine은 매크로 정의의 머리다(이름과 파라미터 목록). 뒤에 남는 것이 본문의 첫 문장이다.
-var asmDefine = regexp.MustCompile(`^#[ \t]*define[ \t]+([\pL_][\pL\pN_]*)(\([^)]*\))?[ \t]*`)
+var asmDefine = regexp.MustCompile(`^#[ \t]*define[ \t]+(` + asmIdent + `)(\([^)]*\))?[ \t]*`)
 
 // asmInclude는 헤더를 읽는 줄이다. asmHeaders는 부를 이름을 매크로로 만들지 않는 Go 도구의 헤더다 — 패키지에 같은 이름의
 // 파일이 없을 때만 건너뛴다.
@@ -46,7 +53,7 @@ var (
 )
 
 // asmName은 어셈블러가 한 낱말로 읽는 이름이다. 가운뎃점도 이름의 일부라 `·name`의 name은 매크로 파라미터가 아니다.
-var asmName = regexp.MustCompile(`[\pL_·∕][\pL\pN_·∕]*`)
+var asmName = regexp.MustCompile(asmIdent)
 
 // asmDirect는 호출 대상이 심볼 하나로 풀리는 피연산자다: Go 심볼, 또는 Go 이름이 아닌(가운뎃점 없는) 어셈블리 심볼.
 var asmDirect = regexp.MustCompile(`^(?:` + asmSymbol.String() + `|([\pL_][\pL\pN_]*)(?:<\w*>)?(?:[+-]\w+)?\(SB\))$`)
@@ -162,10 +169,26 @@ type asmSource struct {
 	line  int
 }
 
-// newAsmSource는 주석을 줄 수를 유지한 채 지운 원문이다.
+// newAsmSource는 주석을 지우고 리터럴의 내용을 비운 원문이다. 어셈블러는 리터럴을 토큰 하나로 읽어 그 안의 낱말을 매크로로
+// 펴지 않고 심볼로도 보지 않는다. 줄 수는 그대로 둔다.
 func newAsmSource(path, text string, line int) *asmSource {
-	text = asmComment.ReplaceAllStringFunc(text, func(c string) string { return strings.Repeat("\n", strings.Count(c, "\n")) + " " })
-	return &asmSource{path: path, lines: strings.Split(text, "\n"), line: line}
+	var out strings.Builder
+	last := 0
+	for _, m := range asmOpaque.FindAllStringSubmatchIndex(text, -1) {
+		if m[2] >= 0 {
+			continue // #include 줄이다
+		}
+		out.WriteString(text[last:m[0]])
+		if m[4] >= 0 {
+			out.WriteString(`""`)
+		} else {
+			out.WriteString(" ")
+		}
+		out.WriteString(strings.Repeat("\n", strings.Count(text[m[0]:m[1]], "\n")))
+		last = m[1]
+	}
+	out.WriteString(text[last:])
+	return &asmSource{path: path, lines: strings.Split(out.String(), "\n"), line: line}
 }
 
 // parseAssembly는 원문과 그 원문이 #include한 헤더를 문장으로 나누고, 라벨과 매크로를 모은다. 헤더는 어셈블러처럼 놓인
@@ -345,14 +368,20 @@ func (file *asmFile) expand(s asmStatement) ([]asmStatement, bool) {
 	return out, complete
 }
 
-// invocation은 글에서 처음 나오는 매크로 이름의 범위다(없으면 -1). 숫자에 붙은 글자(`0x1F`)는 이름이 아니다.
+// asmNames는 글에 나오는 이름들의 범위다. 숫자에 붙은 글자(`0x1F`)는 이름이 아니다.
+func asmNames(text string) [][]int {
+	return slices.DeleteFunc(asmName.FindAllStringIndex(text, -1), func(at []int) bool {
+		return at[0] > 0 && text[at[0]-1] >= '0' && text[at[0]-1] <= '9'
+	})
+}
+
+// invocation은 글에서 처음 나오는 매크로 이름의 범위다(없으면 -1).
 func (file *asmFile) invocation(text string) (int, int) {
 	if len(file.macros) == 0 {
 		return -1, -1
 	}
-	for _, at := range asmName.FindAllStringIndex(text, -1) {
-		glued := at[0] > 0 && text[at[0]-1] >= '0' && text[at[0]-1] <= '9'
-		if !glued && len(file.macros[text[at[0]:at[1]]]) > 0 {
+	for _, at := range asmNames(text) {
+		if len(file.macros[text[at[0]:at[1]]]) > 0 {
 			return at[0], at[1]
 		}
 	}
@@ -364,7 +393,8 @@ func (file *asmFile) reachable(text string) []string {
 	out := []string{text}
 	seen := map[string]bool{}
 	for i := 0; i < len(out); i++ {
-		for _, name := range asmName.FindAllString(out[i], -1) {
+		for _, at := range asmNames(out[i]) {
+			name := out[i][at[0]:at[1]]
 			if seen[name] {
 				continue
 			}
@@ -378,7 +408,8 @@ func (file *asmFile) reachable(text string) []string {
 }
 
 // apply는 매크로 본문의 파라미터를 피연산자의 인자로 바꾼 문장들이다. 매크로가 쓰지 않은 나머지 피연산자는 마지막 문장에
-// 붙는다(`#define C CALL` 뒤의 `C ·f(SB)`).
+// 붙는다(`#define C CALL` 뒤의 `C ·f(SB)`). 빈 인자는 어셈블러가 바꾸지 않는다 — 파라미터 이름이 본문에 남아, 같은 이름의
+// 매크로가 있으면 그것을 부른다.
 func (m *asmMacro) apply(operands string) ([]string, bool) {
 	values := map[string]string{}
 	if m.params != nil {
@@ -397,18 +428,15 @@ func (m *asmMacro) apply(operands string) ([]string, bool) {
 			return nil, false
 		}
 		for i, param := range m.params {
-			values[param] = args[i]
+			if args[i] != "" {
+				values[param] = args[i]
+			}
 		}
 		operands = strings.TrimSpace(operands[end:])
 	}
 	out := make([]string, len(m.body), len(m.body)+1)
 	for i, text := range m.body {
-		out[i] = asmName.ReplaceAllStringFunc(text, func(name string) string {
-			if value, ok := values[name]; ok {
-				return value
-			}
-			return name
-		})
+		out[i] = substituteAsm(text, values)
 	}
 	switch {
 	case operands == "":
@@ -418,6 +446,19 @@ func (m *asmMacro) apply(operands string) ([]string, bool) {
 		out[len(out)-1] += " " + operands
 	}
 	return out, true
+}
+
+// substituteAsm은 글의 이름을 값으로 바꾼다. 바꾼 글은 다시 바꾸지 않는다.
+func substituteAsm(text string, values map[string]string) string {
+	var out strings.Builder
+	last := 0
+	for _, at := range asmNames(text) {
+		if value, ok := values[text[at[0]:at[1]]]; ok {
+			out.WriteString(text[last:at[0]] + value)
+			last = at[1]
+		}
+	}
+	return out.String() + text[last:]
 }
 
 // resolved는 문장이 호출·분기가 아니거나, 그 대상을 심볼·라벨·상대 위치 하나로 풀었는지 본다. 레지스터·메모리에 담긴
