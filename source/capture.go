@@ -1,29 +1,26 @@
 package source
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
-	"os"
 	"path/filepath"
 
+	"github.com/ictechgy/gartograph/graph"
 	"golang.org/x/mod/modfile"
 )
 
 // ReadCaptureFile은 캡처 중 파일 종류가 바뀌어도 FIFO에서 멈추거나 장치를 읽지 않는다.
 func ReadCaptureFile(path string, maxBytes int64) ([]byte, error) {
-	f, err := os.OpenFile(path, readFlags, 0)
+	f, _, err := graph.OpenRegular(path)
+	if errors.Is(err, graph.ErrNotRegular) {
+		return nil, fmt.Errorf("cannot capture non-regular source %s", path)
+	}
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("cannot capture non-regular source %s", path)
-	}
 	return io.ReadAll(io.LimitReader(f, maxBytes+1))
 }
 
@@ -40,7 +37,7 @@ func ValidateCapture(root string) error {
 		if entry.Name() != "go.mod" && entry.Name() != "go.work" {
 			return nil
 		}
-		data, err := os.ReadFile(path)
+		data, err := graph.ReadRegularFile(path, maxModuleFile)
 		if err != nil {
 			return err
 		}

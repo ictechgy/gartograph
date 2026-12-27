@@ -103,7 +103,7 @@ var abbreviationPattern = regexp.MustCompile(`…sha256:[0-9a-f]{64}$`)
 // maxAbbreviationBytes는 축약 표기 하나의 최대 길이다(앞부분 + 표지 + 해시).
 const maxAbbreviationBytes = abbreviationPrefixBytes + len(graph.SpellingDigestMarker) + 64
 
-// aliasChain은 별칭 struct 사슬(A0 = leaf, Ai = struct{ a, b A(i-1) })을 go/types API로 직접 만들고
+// aliasChain은 별칭 struct 사슬(A0 = leaf, Ai = struct{ A, B A(i-1) })을 go/types API로 직접 만들고
 // 마지막 별칭을 돌려준다. 타입 검사기는 이 사슬의 검증에서 깊이마다 두 배로 느려져(깊이 28에서 약
 // 2초) 소스 fixture로는 수확기 비용만 잴 수 없다. 정규 표기는 깊이마다 두 배다(별칭은 이름 경계가
 // 아니라 펼쳐진다).
@@ -112,8 +112,8 @@ func aliasChain(leaf types.Type, depth int) types.Type {
 	prev := types.Type(types.NewAlias(types.NewTypeName(token.NoPos, pkg, "A0", nil), leaf))
 	for i := 1; i <= depth; i++ {
 		st := types.NewStruct([]*types.Var{
-			types.NewField(token.NoPos, pkg, "a", prev, false),
-			types.NewField(token.NoPos, pkg, "b", prev, false),
+			types.NewField(token.NoPos, pkg, "A", prev, false),
+			types.NewField(token.NoPos, pkg, "B", prev, false),
 		}, nil)
 		prev = types.NewAlias(types.NewTypeName(token.NoPos, pkg, fmt.Sprintf("A%d", i), nil), st)
 	}
@@ -125,7 +125,7 @@ func aliasChain(leaf types.Type, depth int) types.Type {
 func aliasChainSpelling(leaf string, depth int) string {
 	s := leaf
 	for i := 0; i < depth; i++ {
-		s = "struct{a " + s + "; b " + s + "}"
+		s = "struct{A " + s + "; B " + s + "}"
 	}
 	return s
 }
@@ -135,7 +135,7 @@ func aliasChainSpelling(leaf string, depth int) string {
 func aliasChainPrefix(leaf string, depth int) string {
 	s := leaf
 	for i := 0; i < depth; i++ {
-		s = "struct{a " + s + "; b " + s + "}"
+		s = "struct{A " + s + "; B " + s + "}"
 		s = s[:min(len(s), abbreviationPrefixBytes)]
 	}
 	return s
@@ -181,17 +181,17 @@ func TestSpellingCapBoundsAliasChains(t *testing.T) {
 }
 
 // TestSpellingCapBoundary는 상한이 표기 바이트 수에 정확히 걸리는지 확인한다 — maxSpellingBytes
-// 바이트는 그대로, 한 바이트 더 길면 축약이다. 길이는 struct 태그로 맞춘다("struct{a int "태그"}"는
+// 바이트는 그대로, 한 바이트 더 길면 축약이다. 길이는 struct 태그로 맞춘다("struct{A int "태그"}"는
 // 태그보다 16바이트 길다).
 func TestSpellingCapBoundary(t *testing.T) {
 	pkg := types.NewPackage("example.com/edge", "edge")
 	tagged := func(total int) types.Type {
 		tag := strings.Repeat("x", total-16)
-		return types.NewStruct([]*types.Var{types.NewField(token.NoPos, pkg, "a", types.Typ[types.Int], false)},
+		return types.NewStruct([]*types.Var{types.NewField(token.NoPos, pkg, "A", types.Typ[types.Int], false)},
 			[]string{tag})
 	}
 	whole, abbreviated := newTypeSpeller().canonicalType(tagged(maxSpellingBytes))
-	if abbreviated || len(whole) != maxSpellingBytes || whole != "struct{a int "+strconv.Quote(strings.Repeat("x", maxSpellingBytes-16))+"}" {
+	if abbreviated || len(whole) != maxSpellingBytes || whole != "struct{A int "+strconv.Quote(strings.Repeat("x", maxSpellingBytes-16))+"}" {
 		t.Fatalf("a spelling of exactly %d bytes must stay whole, got abbreviated=%v len=%d", maxSpellingBytes, abbreviated, len(whole))
 	}
 	over, abbreviated := newTypeSpeller().canonicalType(tagged(maxSpellingBytes + 1))
@@ -227,7 +227,7 @@ func TestAbbreviationIdentity(t *testing.T) {
 	pkg := types.NewPackage("example.com/chain", "chain")
 	inner := aliasChain(types.Typ[types.Int], 29)
 	renamed := types.NewStruct([]*types.Var{
-		types.NewField(token.NoPos, pkg, "a", inner, false),
+		types.NewField(token.NoPos, pkg, "A", inner, false),
 		types.NewField(token.NoPos, pkg, "c", inner, false),
 	}, nil)
 	prefix := base[:abbreviationPrefixBytes]
@@ -310,7 +310,7 @@ func TestMentionsUnnameableIsLinear(t *testing.T) {
 }
 
 // chainSource는 별칭 사슬 선언 소스다 — name0 = int, nameI = shape(name(I-1)). shape는 "%[1]s"로 앞
-// 별칭을 두 번 쓴다(예: "struct{ a, b %[1]s }", "func(%[1]s, %[1]s)").
+// 별칭을 두 번 쓴다(예: "struct{ A, B %[1]s }", "func(%[1]s, %[1]s)").
 func chainSource(name, shape string, depth int) string {
 	lines := []string{fmt.Sprintf("type %s0 = int", name)}
 	for i := 1; i <= depth; i++ {
@@ -325,7 +325,7 @@ func chainSource(name, shape string, depth int) string {
 // 패키지의 _test.go를 더해 테스트 변형이 같은 선언을 다시 훑게 한다.
 func abbreviationFixture(t *testing.T, tests bool) string {
 	t.Helper()
-	const pair = "struct{ a, b %[1]s }"
+	const pair = "struct{ A, B %[1]s }"
 	files := map[string]string{
 		"go.mod": "module example.com/abbrfix\n\ngo 1.27\n\n" +
 			"require example.com/dep v0.0.0\n\nreplace example.com/dep => ./dep\n",
@@ -368,7 +368,7 @@ func (Taker) Take(dep.A14) {}
 func abbreviatedEntries(doc *graph.Document) int {
 	n := 0
 	for _, v := range doc.Vertices {
-		for _, list := range [][]string{v.Fields, v.Methods, v.TypeSet, v.Satisfies} {
+		for _, list := range [][]string{v.Fields, v.Methods, v.TypeSet, v.Promoted, v.MethodSet, v.PointeeMethods, v.Satisfies, {v.Signature, v.Underlying, v.Pointee}} {
 			for _, entry := range list {
 				if strings.Contains(entry, graph.SpellingDigestMarker) {
 					n++
@@ -381,7 +381,7 @@ func abbreviatedEntries(doc *graph.Document) int {
 
 // abbreviationLimitation은 축약 항목 수 limitation 문구다.
 func abbreviationLimitation(n int) string {
-	return fmt.Sprintf("%d fields/methods/typeSet/satisfies entries abbreviate a type spelling over 65536 bytes "+
+	return fmt.Sprintf("%d fields/methods/typeSet/promoted/methodSet/satisfies/signature/underlying/pointee entries abbreviate a type spelling over 65536 bytes "+
 		"as its first 256 bytes followed by …sha256: and a structural hash", n)
 }
 
@@ -422,8 +422,8 @@ func TestAbbreviatedFacts(t *testing.T) {
 			t.Fatalf("tests=%v: the anonymous interface name must abbreviate as one spelling, got %.400q",
 				tests, take.Satisfies)
 		}
-		if got := abbreviatedEntries(doc); got != 5 || !slices.Contains(doc.Limitations, abbreviationLimitation(got)) {
-			t.Fatalf("tests=%v: the limitation must count the %d abbreviated entries (want 5), got %q", tests, got, doc.Limitations)
+		if got := abbreviatedEntries(doc); got != 15 || !slices.Contains(doc.Limitations, abbreviationLimitation(got)) {
+			t.Fatalf("tests=%v: the limitation must count the %d abbreviated entries (want 15), got %q", tests, got, doc.Limitations)
 		}
 		again, err := Load(Options{Dir: dir, Level: graph.LevelSymbol, Tests: tests})
 		if err != nil {
@@ -434,7 +434,7 @@ func TestAbbreviatedFacts(t *testing.T) {
 		}
 	}
 	quiet := loadSymbol(t, testutil.WriteModule(t, map[string]string{"a/a.go": "package a\n\n" +
-		"type B0 = int\ntype B1 = struct{ a, b B0 }\n\ntype Root struct{ S B1 }\n"}))
+		"type B0 = int\ntype B1 = struct{ A, B B0 }\n\ntype Root struct{ S B1 }\n"}))
 	if slices.ContainsFunc(quiet.Limitations, func(l string) bool { return strings.Contains(l, "abbreviate") }) {
 		t.Fatalf("nothing was abbreviated, so no limitation may appear: %q", quiet.Limitations)
 	}
@@ -483,18 +483,19 @@ func (Taker) Take(dep.F` + top + `) {}
 				t.Fatalf("depth %d: every entry must be abbreviated and bounded, got len=%d %.300q", depth, len(entry), entry)
 			}
 		}
-		if !slices.Contains(doc.Limitations, abbreviationLimitation(3)) {
-			t.Fatalf("depth %d: the limitation must count the 3 abbreviated entries, got %q", depth, doc.Limitations)
+		if !slices.Contains(doc.Limitations, abbreviationLimitation(abbreviatedEntries(doc))) {
+			t.Fatalf("depth %d: the limitation must count the %d abbreviated entries, got %q", depth,
+				abbreviatedEntries(doc), doc.Limitations)
 		}
 	}
 }
 
-// taggedStruct는 정규 표기가 정확히 total바이트인 struct 타입이다("struct{a int "태그"}"는 태그보다 16바이트
+// taggedStruct는 정규 표기가 정확히 total바이트인 struct 타입이다("struct{A int "태그"}"는 태그보다 16바이트
 // 길다). last는 태그의 마지막 글자다 — 길이가 같고 구조만 다른 타입을 만든다.
 func taggedStruct(total int, last byte) types.Type {
 	pkg := types.NewPackage("example.com/edge", "edge")
 	tag := strings.Repeat("x", total-17) + string(last)
-	return types.NewStruct([]*types.Var{types.NewField(token.NoPos, pkg, "a", types.Typ[types.Int], false)},
+	return types.NewStruct([]*types.Var{types.NewField(token.NoPos, pkg, "A", types.Typ[types.Int], false)},
 		[]string{tag})
 }
 
@@ -579,7 +580,7 @@ func TestUnionEntryAbbreviationIsCheap(t *testing.T) {
 		runtime.ReadMemStats(&before)
 		text, abbreviated := newTypeSpeller().unionEntry(u)
 		runtime.ReadMemStats(&after)
-		if !abbreviated || len(text) > maxAbbreviationBytes || !strings.HasPrefix(text, "[100]struct{a struct{") {
+		if !abbreviated || len(text) > maxAbbreviationBytes || !strings.HasPrefix(text, "[100]struct{A struct{") {
 			t.Fatalf("depth %d: a 100-term union over the cap must abbreviate, got abbreviated=%v %.300q",
 				depth, abbreviated, text)
 		}
@@ -595,7 +596,7 @@ func TestUnionEntryAbbreviationIsCheap(t *testing.T) {
 // satisfies 이름이다. 수정 전에는 항목 하나가 항·메서드 수만큼 길어졌고, satisfies 이름은 구현 메서드마다
 // 실려 문서가 메서드 수의 제곱으로 커졌다. 축약 항목은 limitation이 센다.
 func TestJoinedSpellingsAreCapped(t *testing.T) {
-	const pair = "struct{ a, b %[1]s }"
+	const pair = "struct{ A, B %[1]s }"
 	doc := loadSymbol(t, testutil.WriteModule(t, map[string]string{
 		"go.mod": "module example.com/joinfix\n\ngo 1.27\n\n" +
 			"require example.com/dep v0.0.0\n\nreplace example.com/dep => ./dep\n",

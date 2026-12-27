@@ -56,7 +56,7 @@ before 쪽에 그대로 보입니다. 스냅숏 내용 해시는 토폴로지만
 `depthLimited`와 `outputLimited`는 제한을 구분하고, patch의 `truncated`는 둘의 합집합입니다. `--max`는
 보고하는 후보(seed 포함)의 상한이지 그래프 수확이나 순회 작업의 상한이 아닙니다. `preparationMillis`는 소스
 획득을, `analysisMillis`는 실체화와 양쪽 수확·순회를 잽니다. 소스 캡처는 한쪽당 20,000개 파일·128 MiB로
-제한되고 넘으면 오류입니다. 수확 시간·메모리 예산은 없습니다. 심볼릭 링크, submodule, 외부 로컬 모듈
+제한되고 넘으면 오류입니다. 패키지 로드는 15분에 멈추고 메모리 예산은 없습니다. 심볼릭 링크, submodule, 외부 로컬 모듈
 replace는 명시적인 소스 준비가 필요하고 오류가 됩니다. patch 로딩은 `GOENV=off`, 빈 `GOFLAGS`,
 `GO111MODULE=on`, `GOPACKAGESDRIVER=off`로 고정하며, 상속되거나 저장된 overlay·modfile·기타 빌드 플래그는
 무시합니다. 빌드 범위는 `--tags`·`--goos`·`--goarch`로 명시하세요. 각 쪽은 캡처 안에서 가장 가까운
@@ -398,7 +398,9 @@ SARIF 로그에는 결과만 실립니다 — `limitations`(패턴 오류를 포
 인코딩한 값(RFC 3986)이고 `"uriBaseId": "%SRCROOT%"`를 답니다.
 `run.originalUriBaseIds`는 `%SRCROOT%`를 절대 경로 없이 설명만 하므로, 업로드한
 로그에 로컬 경로가 남지 않습니다. 파일이 모듈 루트 밖에 있는 결과는
-`physicalLocation` 없이 그 사실을 메시지에 적습니다. GitHub code scanning은 상대
+`physicalLocation` 없이 그 사실을 메시지에 적습니다. `startColumn`은 UTF-16 코드 단위로
+셉니다(SARIF 기본값). 다른 기기에서 저장한 문서처럼 소스를 읽을 수 없으면 그래프
+문서의 바이트 열을 그대로 씁니다. GitHub code scanning은 상대
 URI를 저장소 루트 기준으로 읽습니다. 그래서 `go.mod`가 하위 디렉터리에 있으면
 업로드 전에 URI 앞에 그 디렉터리를 붙이세요.
 
@@ -410,11 +412,22 @@ gartograph rules --dir svc --format sarif |
 
 ## 보안
 
-gartograph가 실행하는 외부 프로그램은 둘입니다. 수확마다 패키지를 읽으려고
-`golang.org/x/tools/go/packages`를 거쳐 `go` 명령을 실행하고, `git`은
-`impact --since`(`git diff`)와 `--revision`·`--graph` 없는 순회 문서(`reach`,
-`impact --format language-traversal`)의 `revision`(`git ls-files`, `git status`,
-`git rev-parse`)에만 씁니다. `PATH`에서 처음 찾은 `git`을 실행합니다.
+gartograph가 실행하는 외부 프로그램은 둘입니다. `go` 명령은 수확마다 패키지를 읽으려고
+`golang.org/x/tools/go/packages`를 거쳐 실행하고, `unused-deps`에서는 `go env`로도 실행합니다(분석 대상
+디렉터리에서 `go env GOWORK`, 시스템 임시 디렉터리에서 `go env GOMODCACHE`). `git`은 다음에만 씁니다.
+
+- `impact --since`: `git diff`, 그리고 부분 clone에서 실패한 이유를 알리려는 `git config`
+- `impact --base/--head`(MCP의 `base`·`head` 인자 포함): `git rev-parse`, `git ls-tree`,
+  `git cat-file --batch`, `git ls-files`, `git config`
+- `--revision`·`--graph` 없는 순회 문서(`reach`, `impact --format language-traversal`)의 `revision`:
+  `git ls-files`, `git status`, `git rev-parse`
+
+`PATH`에서 처음 찾은 `git`을 실행합니다. 5분을 넘긴 git 명령, 1분을 넘긴 `go env`, 15분을 넘긴 패키지
+로드는 멈추고(SIGTERM 뒤 강제 종료), `git`·`go env`·`go list`(128 MiB)의 출력에는 상한이 있습니다. 둘 다
+오류이며 일부만 읽은 답을 내지 않습니다. `go/packages`가 `go list`를 직접 읽고 상한을 받지 않으므로, 같은
+`go list` 질의들을 먼저 실행해 출력 크기만 잽니다. `go list` 상한과 패키지 로드 기한은 명령 하나가 아니라 적재
+전체에 걸립니다. `GOPACKAGESDRIVER`는 늘 `off`입니다 — 환경 변수나 `PATH`의
+드라이버를 실행하지 않습니다.
 
 이 git 호출은 모두 분석 대상 저장소의 git 설정이 명령을 실행하지 못하게 합니다.
 
@@ -430,15 +443,22 @@ gartograph가 실행하는 외부 프로그램은 둘입니다. 수확마다 패
 - 서브모듈 안에서는 git을 띄우지 않습니다. `git diff`에는 `--ignore-submodules=dirty`를
   주고, index에 서브모듈이 있으면 `git status`를 아예 실행하지 않습니다(없으면
   `--ignore-submodules=all`).
-- git이 아무것도 받아 오지 못하게 합니다(`GIT_NO_LAZY_FETCH=1`, 빈 `GIT_ALLOW_PROTOCOL`).
+- git이 아무것도 받아 오지 못하게 합니다(`GIT_NO_LAZY_FETCH=1`, 빈 `GIT_ALLOW_PROTOCOL`,
+  `-c protocol.allow=never`).
   부분 clone에서 호출에 필요한 객체가 없으면 git은 그 객체를 받으려고 `git fetch`를 띄우고,
   그 fetch는 저장소 설정의 전송 명령(`remote.<이름>.uploadpack`, `core.sshCommand`, 자격 증명
   도우미)을 실행합니다. 빈 프로토콜 목록은 `GIT_NO_LAZY_FETCH`를 모르는 2.44 미만 git에서도
   모든 전송을 막습니다.
+- 물려받은 `GIT_*` 환경 변수를 모두 지웁니다. git이 훅에 넘기는 `GIT_DIR`·`GIT_WORK_TREE`·
+  `GIT_INDEX_FILE`은 `--dir`보다 우선해 다른 저장소나 다른 index로 답하게 합니다. `GIT_CONFIG_COUNT`·
+  `GIT_CONFIG_PARAMETERS`·`GIT_CONFIG_GLOBAL`로 준 설정도 함께 지워지므로, 필요한 `safe.directory`는 자신의
+  git 설정 파일에 둡니다.
+- `impact --base/--head`는 `include`·`includeIf`가 표준 입력·장치·파이프를 가리키는 git 설정을 거부합니다.
+  gartograph가 `git cat-file --batch`에 넘기는 객체 ID를 그 설정이 읽어 삼키기 때문입니다.
 - 드라이버를 모으지 못하거나 이름에 `=`·제어 문자가 든 드라이버가 있으면(git의 `-c`는
   첫 `=`에서 나누므로 그 드라이버를 덮을 수 없습니다) 다른 git 명령을 실행하지 않습니다.
-  `impact --since`는 원인과 `--files` 안내를 담아 종료 코드 2로 끝나고, 순회 문서는
-  `revision`을 생략합니다(드라이버 이름 때문이면 `revision-unverified:` 한계로 알립니다).
+  `impact --since`는 원인과 `--files` 안내를 담아 종료 코드 2로, `impact --base/--head`도 2로 끝나고,
+  순회 문서는 `revision`을 생략합니다(드라이버 이름 때문이면 `revision-unverified:` 한계로 알립니다).
 
 그래서 달라지는 것:
 
@@ -471,13 +491,14 @@ gartograph가 실행하는 외부 프로그램은 둘입니다. 수확마다 패
 - 설치된 Go보다 새 `toolchain` 줄은 더는 툴체인을 바꾸지 않습니다. 설치된 Go가 패키지를 읽습니다.
 - 환경 변수로 준 `GOTOOLCHAIN`(`auto`, `local`, `go1.N.M` 등)은 그대로 넘깁니다.
   `go env -w GOTOOLCHAIN=…`로 저장한 값은 쓰이지 않습니다. gartograph가 넣는 환경 변수가 그 값보다
-  우선하고, gartograph는 그 값을 읽으려고 분석 대상 모듈에서 `go env`를 실행하지 않습니다.
+  우선하고, gartograph는 그 값을 읽으려고 `go env`를 실행하지 않습니다(`unused-deps`는 분석 대상 디렉터리에서
+  `go env GOWORK`를 실행하며, 같은 `GOTOOLCHAIN=local` 기본값을 씁니다).
 
 모듈 다운로드는 그대로입니다. go 명령은 분석 대상 `go.mod`가 require하는데 모듈 캐시에 없는 모듈을
 여전히 `GOPROXY`에서 받아 `go.sum`으로 확인합니다. 수확을 오프라인으로 두려면 `GOPROXY=off`를
 줍니다.
 
-수확 전체에는 시간·메모리 예산이 없습니다. 앞 선언을 두 번씩 쓰는 선언 사슬 — 중첩 별칭
+패키지 로드(15분)를 뺀 수확 전체에는 시간·메모리 예산이 없습니다. 앞 선언을 두 번씩 쓰는 선언 사슬 — 중첩 별칭
 (`type A1 = struct{ a, b A0 }`, `type F1 = func(F0, F0)`)과 유니언 제약
 (`type U1 interface{ U0 | U0 }`) — 은 더는 gartograph 자신의 표기 작업·메모리·출력을
 지수적으로 키우지 않습니다. 타입마다 표기 길이를 메모하고, 표기 하나(타입 하나, 메서드
@@ -489,6 +510,12 @@ gartograph가 실행하는 외부 프로그램은 둘입니다. 수확마다 패
 항목 하나는 필드·메서드 이름 말고 64KiB까지 표기를 담고, 문서 전체를 묶는 것은 없습니다 —
 그러려면 문서 단위 표기 예산이 필요한데 gartograph에는 없습니다. 신뢰하지 않는 저장소는
 외부 제한(타임아웃, `ulimit`, 컨테이너) 아래에서 분석합니다.
+
+인자나 분석 대상이 고르는 파일(`--graph`, `--baseline`, `--wrappers`, `--roots-from FILE`, `diff`의 두 문서,
+`go.mod`)은 일반 파일이거나 그런 파일을 가리키는 링크여야 합니다. 장치, 이름 있는 파이프, 셸의 프로세스
+치환(`--graph <(…)`)은 끝없이 읽지 않고 오류로 끝납니다. 임시 파일로 저장해 넘기거나, 표준 입력이면
+`--roots-from -`를 씁니다. 그래프 문서는 512 MiB, 나머지는 16 MiB까지 읽습니다. `bridges`는 프로젝트 밖을
+가리키는 `.go` 링크, 일반 파일이 아닌 것, 16 MiB를 넘는 파일을 읽지 않고 `unparsed-sources:`로 셉니다.
 
 ## 출력 계약(에이전트용)
 
@@ -562,10 +589,19 @@ gartograph가 실행하는 외부 프로그램은 둘입니다. 수확마다 패
 - 그래프 밖에서 코드를 부르는 컴파일러 지시문도 루트입니다: cgo `//export Name`
   함수와 `//go:wasmexport name` 함수(내보내는 이름은 함수 이름과 달라도 됩니다).
   `//go:linkname local importpath.name`의 양쪽이 모두 모듈의 패키지 수준 심볼이면
-  양방향 후보 `references` 간선으로 잇고, 본문 있는 함수 쪽을 루트로 둡니다(RTA는
+  본문 없는 선언에서 링커가 잇는 본문으로 가는 후보 `references` 간선 하나로 잇고(본문은 선언에
+  의존하지 않습니다), 본문 있는 함수 쪽을 루트로 둡니다(RTA는
   본문 없는 선언에서 멈춥니다). 인자 하나짜리 `//go:linkname name`과 모듈 밖 이름으로
   밀어 넣는 함수 본문도 루트입니다. 모듈의 패키지 수준 심볼로 잇지 못한 지시문(메서드
   대상, 없는 이름)만 `limitations`에 셉니다.
+- 수확한 패키지의 Go 어셈블리 파일(`.s`)이 이름 부른 모듈 함수·변수도 살아 있다고 봅니다 — Go 코드에는 그
+  사용이 보이지 않습니다. 읽지 못한 어셈블리 파일과, 대상이 심볼 하나가 아닌 호출·분기(레지스터,
+  메모리 `CALL (R0)`, 모르는 이름)는 `limitations`에 셉니다. 파일이나 패키지에서 include한 헤더(도구가 주는 이름이어도
+  패키지 디렉터리를 먼저 봅니다)가 정의한 매크로는 쓰는 자리에서 펴서 읽으므로 쓰지 않는 매크로는 아무것도 살리지
+  않습니다. 펴지 못한 매크로와, 읽지 못했거나 끝없이 자기를 되읽는 헤더도 같이 셉니다. 어셈블러처럼 위에서 아래로 읽어 매크로는
+  `#define`부터 `#undef`까지만 살아 있고, 헤더는 include한 자리에서 읽으며, 파일만으로 정해지지 않는 `#ifdef`는 두
+  갈래를 다 봅니다. 이름은 어셈블러의 규칙대로 읽고(`·`와 `∕`도 글자이고, 빈
+  매크로 인자는 파라미터 이름을 그대로 둡니다) 문자열 리터럴 안의 글은 이름으로 보지 않습니다.
 - `limitations`는 매 실행에서 실제로 세어 만듭니다(생략한 외부 참조 수,
   `reflect` 사용, 해석하지 못한 `//go:linkname`) — 없으면 키가 빠집니다. 생략한 참조는 출발 정점·간선
   종류·지점마다 한 번 셉니다: 호출은 `call`과 `references` 두 사실이고, `var a, b = …`는 초기화식 전체를
@@ -679,7 +715,7 @@ struct tag가 붙은 field 정점은 `tagKeys`를 답니다 — `reflect.StructT
 짧지만(실측한 x/tools·pgx·Kubernetes 모듈·이 저장소의 가장 긴 표기도 400바이트 미만), 앞
 선언을 두 번씩 쓰는 선언은 깊이마다 표기를 두 배로 키웁니다
 (`type A1 = struct{ a, b A0 }`, `type A2 = struct{ a, b A1 }`, …). 상한을 넘으면
-`fields`·`methods`·`typeSet`·`satisfies` 항목은 그 표기를 처음 256바이트, `…sha256:`, 구조의
+`fields`·`methods`·`typeSet`·`promoted`·`methodSet`·`pointeeMethods`·`satisfies`·`signature` 항목은 그 표기를 처음 256바이트, `…sha256:`, 구조의
 SHA-256(hex)으로 적습니다 — 같은 타입은 같은 항목, 다른 타입은 다른 항목이라 `diff`는
 지금처럼 비교합니다. 필드 이름(`name:`)과 메서드 이름은 앞에 남습니다. 유니언 원소와 이름 없는
 인터페이스 이름은 항·메서드 하나하나가 상한 아래여도 이은 전체가 상한을 넘으면 통째로
@@ -702,6 +738,35 @@ SHA-256(hex)으로 적습니다 — 같은 타입은 같은 항목, 다른 타�
 `contains`·`implements`·모듈 간선처럼 단일 지점이 없는 관계는 생략합니다.
 `dead --algo rta`는 수확한 CHA 간선 대신 SSA 기반 RTA를 씁니다 —
 더 좁지만 소스가 필요하고 과소 근사이므로 그 사실이 `limitations`에 실립니다.
+
+문서 표시 다섯은 "수확했는데 없다"와 "기록하지 않은 옛 문서다"를 가릅니다.
+
+- `apiShapes: true`: type 정점이 `struct`(빈 struct는 `fields`로 알 수 없습니다)와 `embedded`(`fields` 중 임베드
+  필드), `promoted`(임베드 필드에서 승격한 공개 필드·메서드, `*T`에만 있는 메서드에는 `(*) `)를, 인터페이스가 아닌
+  type 정점이 `methodSet`(선언했든 승격했든 가리지 않은 공개 메서드 집합, 같은 표기)을, 메서드가
+  `pointerReceiver`를, 선언이 `signature`(파라미터 이름을 뺀 정규 타입)를 답니다. `diff`는 이것으로 `func F(int)` →
+  `func F(string)`, 임베드 해제(`struct{ Base }` → `struct{ Base Base }`), 타입이 잃은 공개 메서드와 승격
+  필드(`struct{ error }` → `struct{}`, 임베드한 메서드를 `*T`의 선언이 가린 경우. 같은 메서드를 직접 선언으로 바꾸면 타입
+  레벨에서도 호환입니다), 값 리시버가 포인터 리시버로 바뀐 메서드, 빈 struct의 변경을 breaking으로 봅니다.
+  타입 표기 안에서 이름 없는 struct의 임베드 필드에는 `(embedded) `를, 비공개 필드에는 `(package m/p) x int`처럼 패키지를
+  붙입니다. 같은 이름이라도 패키지가 다르면 다른 필드이기 때문입니다.
+  두 문서 중 하나에만 표시가 있으면 비교하지 못한 것을 안내로 적습니다.
+- `aliasShapes: true`: 별칭 정점이 `alias: true`와 가리키는 타입의 형태(`struct`와 `fields`, `interface`와 `methods`·`typeSet`,
+  또는 `[]int` 같은 `underlying`)를 답니다. 이름 있는 struct의 포인터(`type T = *inner`)는 `underlying: "*struct"`와 그
+  값에서 고를 수 있는 공개 필드(`promoted`)를 답니다. `type T = inner`에서 비공개 `inner`가 공개 필드를 잃거나 struct에서
+  인터페이스로 바뀌면 `T`를 쓰는 코드가 깨지므로 `diff`가 breaking으로 봅니다. 두 문서 중 하나에만 표시가 있으면
+  양쪽이 다 형태를 적은 정점만 견주고(표시가 없는 문서도 인터페이스의 별칭은 적었을 수 있습니다) 나머지는 빼고 안내로
+  적습니다.
+- `pointeeShapes: true`: 포인터 타입의 정점이 표기만으로 드러나지 않는 가리키는 타입을 `pointee`로 답니다. 별칭 뒤의
+  포인터(`type T = inner`, `type inner *struct{ X int }`)의 표기와, 이름 있는 인터페이스를 가리킬 때 그 메서드·타입
+  원소입니다. 옛 문서에 없으면 `diff`가 모르는 것으로 봅니다. 정의한 포인터 타입(`type T *elem`과 그 별칭)은
+  `(*t).M()`으로 부를 수 있는 메서드도 `methodSet`과 같은 표기의 `pointeeMethods`로 답니다. 메서드가 없으면 `[]`이므로,
+  이 필드가 없으면 적지 않던 문서입니다.
+- `fieldTypeRefs: true`: field 정점이 선언에서 이름 부른 모듈 타입을 `typeRefs`로 답니다(배열 길이
+  `[len(Row{})]byte`가 쓰는 심볼 포함). `--type-edges members`가
+  이것을 따라가고, 옛 문서에서는 `fields`의 표기로 짐작하며 `field-types-inferred:` 한계로 알립니다.
+- `packageOwnership: true`: `external`이 빠짐없는 사실입니다. 그래서 규칙은 외부 중첩 모듈의 경로가 문서
+  `module`로 시작해도 전체 import 경로로 맞춥니다.
 
 `moduleDir`는 `module`의 `go.mod`가 있는 디렉터리이고, 주 모듈 밖의 패키지 정점(`--deps` 의존, 중첩 모듈)은
 `external: true`를 답니다. 둘 이상의 워크스페이스 모듈 패키지를 수확한 go.work 문서는 `workspaceModules`(모듈마다
@@ -735,7 +800,11 @@ created_at)`·`TRIM`·`SUBSTRING`. 그 안의 하위 질의는 그대로 셉니�
 자리표시자(`%s`·`{}`·`?`·`$1`·`:name`·`@name`)도 관계가 아닙니다 — 그 리터럴은 `dynamic` 사실
 하나가 되고, 수는 테이블 값 함수 피연산자와 따로 `unjoined-dynamic-relations:` limitation으로
 셉니다. 인용 식별자 안이나 이름 접두 뒤의 자리표시자는 알아보지 못합니다 — `"%s"`는 관계
-`%s`로, `log_%s`는 `log_`로 읽힙니다.
+`%s`로, `log_%s`는 `log_`로 읽힙니다. 역슬래시가 따옴표를 이스케이프하는지는 데이터베이스마다 다릅니다 —
+두 해석이 갈리는 리터럴은 공통 관계만 내고 그 수를 한계로 셉니다.
+
+`schema`도 수확 명령처럼 `--tags`·`--goos`·`--goarch`를 받고, 빌드 제약으로 빠진 파일을 `unparsed-sources:`로
+셉니다.
 
 `reach`(`dependencies`)와 `impact --format language-traversal`(`dependents`)은
 `impact`와 같은 의존 간선 위에서 isthmus
@@ -767,7 +836,8 @@ created_at)`·`TRIM`·`SUBSTRING`. 그 안의 하위 질의는 그대로 셉니�
 
 그래프 문서의 `dispatchEvidence: true`(symbol 레벨 수확)는 간선의 `candidate: true`
 (컴파일러가 확정한 지점이 없는 관계 — 모든 지점이 CHA 팬아웃이거나, 본문 없는 선언에서 링커가 잇는
-본문으로 가는 `//go:linkname` 묶음. 묶음은 한 방향뿐이고 본문은 선언에 의존하지 않습니다)를 수확했다는
+본문으로 가는 `//go:linkname` 묶음이거나, 타입 인자에 따라 구현 여부가 갈리는 제네릭 타입처럼 구현일 수만 있는
+관계. 묶음은 한 방향뿐이고 본문은 선언에 의존하지 않습니다)를 수확했다는
 표시입니다. 표시 없는 옛 저장 문서로 순회하면
 등급을 싣지 않고 `evidence-unassessed:` 한계를 답니다.
 
@@ -775,8 +845,8 @@ created_at)`·`TRIM`·`SUBSTRING`. 그 안의 하위 질의는 그대로 셉니�
 struct의 필드 타입 참조를 타입 정점에서 긋기 때문에, `all`에서는 공유 `Handler` struct의 모든 메서드가
 리시버를 거쳐 모든 필드 뒤의 행 타입에 닿았고(`/api/health` → `users` 컬럼), 역방향에서는 필드 타입이
 컨테이너의 모든 메서드로 퍼졌습니다. `members`는 필드 선언에서 나온 간선 `T → X`(타입 파라미터 머리가 아닌 references·signature)를 타입의 필드
-목록(`fields`, 정규 타입)에서 `X`를 담는 필드들(`a, b *X`, `m map[K]X`, `Box[X]`, `struct{ x X }`; 표기 상한을
-넘어 축약된 필드 타입은 어떤 `X`든 담는다고 봅니다)의 정점으로 옮깁니다(`T.f → X`).
+목록에서 `X`를 이름 부른 필드들(`typeRefs`: `a, b *X`, `m map[K]X`, `Box[X]`, `struct{ x X }`; `fieldTypeRefs`가
+없는 문서는 `fields`의 표기로 찾고, 상한을 넘어 축약된 타입은 어떤 `X`든 담는다고 봅니다)의 정점으로 옮깁니다(`T.f → X`).
 `T`에 닿아도 `X`에는 닿지 않고, `f`를 읽는 코드는 여전히 닿습니다. 닿지 않은 struct의
 필드를 읽는 코드는 이제 그 필드 타입에 닿습니다(`all`은 놓쳤습니다). 두 방향 모두 평범한 그래프 하나라 계약의 `depth = via depth + 1`과
 roots 포함 규칙이 그대로 성립합니다. `members`가 포기하는 것: 필드 이름 없이 struct 값 전체를
@@ -910,8 +980,9 @@ base 결합은 isthmus `http-wrappers`의 결합 방식
 꼬리입니다. host가 동적인 문자열 URL(`"https://" + host + "/v1"`)은 그 값이 경로를 담을 수 있어 `base`이고,
 net/http의 경로만 있는 URL도 `base`지만 base 식을 잇지 않았으므로 unresolved base로 세지 않습니다. resty
 path param은 수신 클라이언트마다 따로 풉니다: 그 클라이언트나 그 요청의 `SetPathParam(s)`가 설정한
-`{name}`은 `{}`(resty가 값을 path escape해 한 세그먼트. `parseRequestURL`처럼 escape 키가 raw 키를 이김),
-raw param(`SetRawPathParam(s)`)은 `/`를 담을 수 있어 dynamic, path param이 하나도 없는 클라이언트는
+`{name}`은 `{}`(resty가 값을 path escape해 한 세그먼트),
+raw param(`SetRawPathParam(s)`)은 `/`를 담을 수 있어 dynamic(같은 키에 escape 설정이 함께 있어도 같습니다 —
+호출 순서를 보지 않으므로 덜 단정하는 쪽을 따릅니다), path param이 하나도 없는 클라이언트는
 `{name}`을 그대로 보내고(`%7Bname%7D`), 추적하지 못한 클라이언트는 `{}`로 둡니다(원문으로 두면 거짓
 `route-call-without-decl` error가 될 수 있음). 한 클라이언트의 base URL이 여럿이면 base마다 사실 하나입니다.
 동사는 API마다 고정이고, `NewRequest`·`Execute`는 계약 동사로 풀리는 문자열이어야 합니다(`""`은
@@ -937,7 +1008,7 @@ resty v1/v3, fasthttp, req, retryablehttp 등 — 와 URL 인자 없이 만든 �
 `URL`·`Method` 대입), `http-wrapper-unresolved:`, `http-wrapper-undeclared:`(파라미터를 URL 머리나
 동사로 넘기는 함수), `missing-route-usrs:`. `limitationScopes`는 내지 않습니다.
 
-공유 `url-compose` 벡터(isthmus 3a45450)에서 이 생산자 대상 63건(그중 `producer:gartograph` Go 결합 22건)을
+공유 `url-compose` 벡터(isthmus c76e105, `conformance.lock`)에서 이 생산자 대상 63건(그중 `producer:gartograph` Go 결합 22건)을
 모두 통과합니다(`dio-concat`은 단순 연결로 실행 — 그 사례들은 dio의 `//`·점 세그먼트 처리를 쓰지 않음.
 Spring·Rust·Python 사례는 다른 생산자 전용). `experiments/client-oracle`
 (별도 모듈, `run.sh`가 proxy.golang.org에서 resty v2.17.2를 받음)은 합성 호출 32개를 127.0.0.1의
@@ -963,6 +1034,10 @@ isthmus는 3a45450(#133)부터 go `route-call`을 받습니다. 그 빌드로 `c
 `gartograph_rules`는 패키지 레벨 문서에 `rules --graph`를 돌릴 때와 같은 `signature checks skipped`
 limitation을 답니다. 서버에는 baseline이 없어 `baselined`·`staleBaseline`은 나오지 않습니다. 형식이 틀린
 인자(`{"retainPublic": "true"}`)는 기본값으로 답하지 않고, 그 인자를 밝힌 `isError` 결과가 됩니다.
+
+8 MiB를 넘은 요청 줄에는 `-32600` 오류로 답하고 다음 줄을 계속 읽습니다. stdout에 더 쓸 수 없으면 2로
+끝납니다. `initialize`는 규격 버전 2025-11-25·2025-06-18·2025-03-26·2024-11-05를 받고, 그 밖의 버전에는 그중
+가장 새 버전으로 답합니다.
 
 `--config FILE`은 `gartograph_rules`·`gartograph_metrics`·`gartograph_mapping`이 쓰는 규칙 파일이고, 그 파일의
 `exclude`가 수확 범위를 정합니다(규칙 설정 절). 수확할 때는 기동하며 그 파일을 읽으므로, 없거나 깨진 파일은

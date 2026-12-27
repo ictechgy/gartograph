@@ -87,12 +87,29 @@ func shortestPath(d *graph.Document, adj map[string][]string, from, to string) *
 	slices.Reverse(ids)
 	res.Found = true
 	res.Hops = make([]PathHop, len(ids))
-	res.Hops[0] = PathHop{ID: ids[0]}
-	for i := 1; i < len(ids); i++ {
-		res.Hops[i] = PathHop{
-			ID:    ids[i],
-			Kinds: dependencyKinds(d, ids[i-1], ids[i]),
-		}
+	for i, id := range ids {
+		res.Hops[i] = PathHop{ID: id}
 	}
+	fillHopKinds(d, res.Hops)
 	return res
+}
+
+// fillHopKinds는 경로의 홉마다 앞 정점과의 의존 관계 종류를 정렬해 싣는다. 간선 목록을 한 번만 훑는다 — 홉마다
+// 훑으면 긴 사슬에서 비용이 경로 길이 × 간선 수가 된다. 최단 경로라 같은 정점이 두 번 나오지 않으므로 도착
+// 정점이 홉을 정한다. contains는 소유 관계라 뺀다.
+func fillHopKinds(d *graph.Document, hops []PathHop) {
+	position := make(map[string]int, len(hops))
+	for i, hop := range hops {
+		position[hop.ID] = i
+	}
+	for _, e := range d.Edges {
+		i, ok := position[e.To]
+		if !ok || i == 0 || hops[i-1].ID != e.From || e.Kind == graph.EdgeContains {
+			continue
+		}
+		hops[i].Kinds = append(hops[i].Kinds, e.Kind)
+	}
+	for i := range hops {
+		slices.Sort(hops[i].Kinds)
+	}
 }

@@ -77,9 +77,8 @@ var restyConstructors = map[string]bool{
 	restyPath + "..NewWithLocalAddr": true,
 }
 
-// restyValueTypes는 흐름 분석이 추적하는 resty 값 타입이다. Request는 만든 Client와 같은 노드로
-// 본다(R()·NewRequest()와 체인 메서드는 수신 클라이언트를 그대로 넘긴다) — base URL과 path param이
-// 클라이언트에서 오기 때문이다.
+// restyValueTypes는 흐름 분석이 추적하는 resty 값 타입이다. Request는 만든 Client의 하위 노드다 — base URL과
+// 클라이언트 path param은 물려받지만 요청에 한 설정은 그 요청에만 남는다.
 var restyValueTypes = map[string]bool{
 	restyPath + ".Client":  true,
 	restyPath + ".Request": true,

@@ -1,16 +1,15 @@
 package source
 
 import (
-	"bytes"
 	"fmt"
 	"go/build"
 	"go/version"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 
+	"github.com/ictechgy/gartograph/graph"
 	"golang.org/x/mod/modfile"
 	"golang.org/x/mod/module"
 	"golang.org/x/tools/go/packages"
@@ -245,16 +244,12 @@ func trimCacheRoot(prefix string) string {
 // 디렉터리에서 GOTOOLCHAIN=local(환경 변수가 없을 때)로 돌린다 — 분석 대상의 go.mod·go.work가 툴체인을 바꾸게 두지 않는다
 // (loaderEnv와 같은 이유). go를 찾지 못하면 GOMODCACHE 환경 변수, 그다음 GOPATH의 첫 항목/pkg/mod다.
 func goEnvModCache() string {
-	cmd := exec.Command("go", "env", "GOMODCACHE")
-	cmd.Dir = os.TempDir()
-	cmd.Env = os.Environ()
+	env := os.Environ()
 	if os.Getenv("GOTOOLCHAIN") == "" {
-		cmd.Env = append(cmd.Env, "GOTOOLCHAIN=local")
+		env = append(env, "GOTOOLCHAIN=local")
 	}
-	if out, err := cmd.Output(); err == nil {
-		if dir := string(bytes.TrimSpace(out)); dir != "" {
-			return dir
-		}
+	if dir, err := goEnv("GOMODCACHE", os.TempDir(), env); err == nil && dir != "" {
+		return dir
 	}
 	if dir := os.Getenv("GOMODCACHE"); dir != "" {
 		return dir
@@ -282,7 +277,7 @@ func prunedGoVersion(v string) bool {
 // dependencyGoMod는 의존 모듈 go.mod를 읽는다. 모르는 지시문은 무시한다(ParseLax) — 의존 모듈의 go.mod는 더 새 Go의
 // 지시문을 쓸 수 있고, replace·exclude는 주 모듈의 것만 효력이 있어 쓰지 않는다.
 func dependencyGoMod(path string) (*modfile.File, error) {
-	data, err := os.ReadFile(path)
+	data, err := graph.ReadRegularFile(path, maxModuleFile)
 	if err != nil {
 		return nil, fmt.Errorf("reading %s: %w", path, err)
 	}

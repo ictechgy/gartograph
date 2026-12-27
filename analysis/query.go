@@ -142,21 +142,6 @@ func distinctRunKinds(run []graph.Neighbor) []graph.EdgeKind {
 	return kinds
 }
 
-// dependencyKinds는 from→to의 의존 관계 종류를 모두 돌려준다.
-// contains는 소유 관계라 제외한다 — 소유를 의존으로 섞으면
-// dependsOn이 "아무것도 의존하지 않는다"가 아니라 "잘못 채워진다"가 된다.
-// 문서 전체 간선을 훑으므로 경로의 홉처럼 몇 번만 묻는 곳에서만 쓴다 — 이웃마다
-// 묻는 질의는 종류 포함 이웃 목록(graph.KindedAdjacency)을 쓴다.
-func dependencyKinds(d *graph.Document, from, to string) []graph.EdgeKind {
-	var kinds []graph.EdgeKind
-	for _, k := range graph.EdgeKinds(d, from, to) {
-		if k != graph.EdgeContains {
-			kinds = append(kinds, k)
-		}
-	}
-	return kinds
-}
-
 // mergeKinds는 두 간선 종류 목록의 합집합을 정렬해 돌려준다.
 // 멀티 루트 영향 분석에서 같은 의존자가 여러 루트에 다른 종류로 닿을 때
 // 사실을 유실하지 않기 위한 병합이다.

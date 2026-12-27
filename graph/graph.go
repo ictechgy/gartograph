@@ -121,12 +121,57 @@ type Vertex struct {
 	// Interface는 type 정점이 인터페이스 타입이라는 표시다 —
 	// implements 간선이 없어도(모듈 안 구현체가 없어도) 알 수 있어야
 	// "인터페이스에 메서드가 추가됐다"는 breaking 신호를 diff가 잡는다.
+	// 인터페이스를 가리키는 별칭(`type T = inner`)도 표시하고 Methods·TypeSet을 함께 담는다 — 가리키는 타입이 비공개면
+	// 그 계약은 별칭으로만 바깥에 보인다.
 	Interface bool `json:"interface,omitempty"`
+	// Alias는 type 정점이 별칭 선언(`type T = inner`)이라는 표시다. 별칭의 Struct·Interface와 그 형태는 가리키는 타입의
+	// 것이다. 부재의 뜻은 문서의 AliasShapes가 가른다.
+	Alias bool `json:"alias,omitempty"`
+	// Underlying은 Signature가 이름만 적은 밑 타입이다: 별칭이 가리키는 이름 있는 타입의 밑 타입(`[]int`)과, 포인터 타입이
+	// 가리키는 이름 있는 타입의 밑 종류(`*struct`)다. struct·인터페이스를 바로 가리키면 Struct·Interface가 말하므로 비운다.
+	// 부재의 뜻은 문서의 AliasShapes가 가른다.
+	Underlying string `json:"underlying,omitempty"`
+	// Pointee는 Signature와 Underlying이 말하지 않는, 포인터가 가리키는 타입이다: 이름 있는 포인터 타입의 별칭이면 그 밑
+	// 타입의 표기(`*struct{X int}`)이고, 가리키는 것이 이름 있는 인터페이스면 `*interface{…}`에 그 메서드와 타입 원소를 적는다.
+	// 부재의 뜻은 문서의 PointeeShapes가 가른다.
+	Pointee string `json:"pointee,omitempty"`
+	// PointeeMethods는 정의한 포인터 타입(`type T *elem`과 그 별칭)을 역참조한 값의 공개 메서드 집합이다(정렬, MethodSet과 같은
+	// 표기). T에는 메서드가 없지만 `(*t).M()`은 부를 수 있어 elem이 메서드를 잃으면 깨진다. 이름 있는 구체 타입을 가리킬 때만
+	// 싣고, 메서드가 없으면 빈 목록이다 — 그런 정점에 이 필드가 없으면 적지 않던 문서라 "몰랐다"다.
+	PointeeMethods []string `json:"pointeeMethods,omitzero"`
 	// Fields는 struct 타입 정점의 필드 목록을 "name:Type" 형태로 선언
 	// 순서대로 담는다 — unkeyed composite literal의 컴파일 계약은 필드
 	// 목록·순서·타입이기 때문에 diff의 breaking 판정 재료다.
 	// struct가 아닌 타입이나 필드를 수확하지 않은 옛 문서는 nil이다.
 	Fields []string `json:"fields,omitempty"`
+	// Struct는 type 정점의 밑 타입이 struct라는 표시다 — 빈 struct는 Fields가 omitempty로 빠져 struct가 아닌
+	// 타입과 구분되지 않는다. 부재의 뜻은 문서의 APIShapes가 가른다.
+	Struct bool `json:"struct,omitempty"`
+	// Embedded는 Fields 중 임베드 필드의 이름이다(선언 순서). `struct{ Base }`와 `struct{ Base Base }`는
+	// Fields가 같지만 승격 필드·메서드가 다르다. 부재의 뜻은 문서의 APIShapes가 가른다.
+	Embedded []string `json:"embedded,omitempty"`
+	// Promoted는 struct 타입 정점이 임베드 필드에서 승격해 내보내는 공개 멤버다(정렬). 필드는 "Name:Type", 메서드는
+	// "Name(params) results"이고, 포인터 메서드 집합에만 있는 메서드는 앞에 PointerMethodMark가 붙는다. 임베드 필드의 이름이
+	// 비공개여도(`struct{ error }`) 사라지면 소비자의 컴파일이 깨진다. 이름 있는 struct의 포인터
+	// 타입(`type T = *inner`)이면 그 값에서 바로 고를 수 있는 공개 필드다. 부재의 뜻은 문서의 APIShapes가, 별칭과 포인터
+	// 타입에서는 AliasShapes가 가른다.
+	Promoted []string `json:"promoted,omitempty"`
+	// MethodSet은 인터페이스가 아닌 type 정점의 공개 메서드 집합이다(정렬). 선언한 메서드와 임베드에서 승격한 메서드를 가리지
+	// 않고 "Name(params) results"로 적으며, *T에만 있는 메서드는 앞에 PointerMethodMark가 붙는다. 같은 메서드를 임베드로
+	// 내놓든 선언하든 소비자에게는 같은 계약이고, 선언이 승격을 가리면 집합이 달라진다. 부재의 뜻은 문서의 APIShapes가 가른다.
+	MethodSet []string `json:"methodSet,omitempty"`
+	// PointerReceiver는 method 정점의 리시버가 포인터라는 표시다 — ID는 (T).M으로 같아도 값 T의 메서드 집합에는 없다.
+	// 부재의 뜻은 문서의 APIShapes가 가른다.
+	PointerReceiver bool `json:"pointerReceiver,omitempty"`
+	// Signature는 선언의 정규 타입 표기다 — func·method는 "[제약](params) results"(파라미터 이름 없음), var·const는
+	// 타입, type은 타입 파라미터 제약과 struct·인터페이스가 아닌 밑 타입(별칭이면 실체 타입)이다. signature 간선은
+	// 모듈 안 타입만 가리켜 `func F(int)`가 `func F(string)`이 된 변경이 보이지 않는다. 메서드는 선언(제네릭
+	// 원형)의 서명이다. 부재의 뜻은 문서의 APIShapes가 가른다.
+	Signature string `json:"signature,omitempty"`
+	// TypeRefs는 field 정점의 선언 타입이 직접 이름 부른 모듈 심볼(타입, 배열 길이 식의 상수 등) 정점 ID다(정렬). 별칭은 별칭에서 멈추고 이름
+	// 없는 struct·함수 타입 안의 이름과 배열 길이 식이 쓰는 심볼은 담으며 태그 문자열은 담지 않는다. Fields의 표기는 별칭을 풀고 태그를
+	// 담아서 문자열로 찾으면 실제 참조를 잃거나 지어낸다. 부재의 뜻은 문서의 FieldTypeRefs가 가른다.
+	TypeRefs []string `json:"typeRefs,omitempty"`
 	// TagKeys는 field 정점의 struct tag 키를 정렬해 담는다(`json:"a" yaml:"b"`면 json·yaml).
 	// 태그는 reflection으로만 읽히므로 키가 있는 필드는 인코더·ORM·검증기처럼 그래프가 못 보는
 	// 접근 경로를 가진다는 수확 사실이다 — 판정(보존 여부)은 analysis·소비자가 한다. 값이 정확히
@@ -244,6 +289,23 @@ type Document struct {
 	// 없는 옛 문서에서는 그런 선택적 인터페이스 관용구로만 불리는 메서드가 거짓으로 dead일 수
 	// 있다 — dead가 재수확을 권하는 근거다.
 	ModuleLocalDispatch bool `json:"moduleLocalDispatch,omitempty"`
+	// APIShapes는 정점의 Struct·Embedded·Promoted·MethodSet·PointerReceiver·Signature를 수확했다는 표시다 — 없는 옛 문서에서 그 필드의 부재는
+	// "몰랐다"이고, diff는 필드·간선 사실로 증명되는 차이만 판정한다.
+	APIShapes bool `json:"apiShapes,omitempty"`
+	// AliasShapes는 별칭과 포인터 타입의 정점에 가리키는 타입의 형태(Alias·Underlying과, 별칭의 Struct·Fields·Interface·
+	// Methods 등)를 실었다는 표시다. APIShapes만 있는 옛 문서에서 별칭의 Interface가 없는 것은 "인터페이스가 아니다"가 아니라
+	// "몰랐다"다.
+	AliasShapes bool `json:"aliasShapes,omitempty"`
+	// PointeeShapes는 정점의 Pointee를 실었다는 표시다. AliasShapes만 있는 옛 문서에서 Pointee의 부재는 "몰랐다"다.
+	// PointeeMethods는 정점마다 있고 없음으로 가른다.
+	PointeeShapes bool `json:"pointeeShapes,omitempty"`
+	// FieldTypeRefs는 field 정점의 TypeRefs를 수확했다는 표시다 — 없는 옛 문서에서는 members 순회가 필드 표기의
+	// 문자열로 필드의 타입을 짐작한다.
+	FieldTypeRefs bool `json:"fieldTypeRefs,omitempty"`
+	// PackageOwnership은 패키지 정점의 External이 빠짐없는 수확 사실이라는 표시다 — 있으면 External 패키지는
+	// 경로가 문서 Module로 시작해도(중첩 모듈) 전체 import 경로로 패턴에 맞춘다. 없는 옛 문서는 예전처럼
+	// 접두사를 벗긴다.
+	PackageOwnership bool `json:"packageOwnership,omitempty"`
 }
 
 // WorkspaceModule은 워크스페이스 주 모듈 하나의 경로와 go.mod 디렉터리(Dir, 절대 경로)다.

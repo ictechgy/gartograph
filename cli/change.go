@@ -1,10 +1,10 @@
 package cli
 
 import (
-	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -166,9 +166,12 @@ func captureRevision(repo, rev string) (*capturedSource, error) {
 	}
 	var names, ids []string
 	modes := map[string]string{}
-	for _, entry := range strings.Split(tree, "\x00") {
+	for entry := range strings.SplitSeq(tree, "\x00") {
 		if entry == "" {
 			continue
+		}
+		if len(names) >= changeCaptureFiles {
+			return nil, fmt.Errorf("source capture exceeds %d files", changeCaptureFiles)
 		}
 		meta, name, ok := strings.Cut(entry, "\t")
 		fields := strings.Fields(meta)
@@ -185,63 +188,46 @@ func captureRevision(repo, rev string) (*capturedSource, error) {
 		ids = append(ids, fields[2])
 		modes[name] = fields[0]
 	}
-	if len(names) > changeCaptureFiles {
-		return nil, fmt.Errorf("source capture exceeds %d files", changeCaptureFiles)
+	if len(names) == 0 {
+		return captured(map[string][]byte{}, modes, "git-commit", commit), nil
 	}
-	cmd, err := gitCommand(repo, "cat-file", "--batch")
+	blobs, err := gitOutput(repo, strings.NewReader(strings.Join(ids, "\n")+"\n"), "cat-file", "--batch")
+	if errors.Is(err, source.ErrProcessOutput) {
+		return nil, fmt.Errorf("source capture exceeds %d bytes", changeCaptureBytes)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read Git blobs: %s", gitFailure(err))
+	}
+	files, err := parseBlobs(blobs, names, ids)
 	if err != nil {
 		return nil, err
 	}
-	cmd.Stdin = strings.NewReader(strings.Join(ids, "\n") + "\n")
-	pipe, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, err
-	}
-	var errs bytes.Buffer
-	cmd.Stderr = &errs
-	if err = cmd.Start(); err != nil {
-		return nil, err
-	}
-	finished := false
-	defer func() {
-		if !finished {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-		}
-	}()
-	reader := bufio.NewReader(pipe)
-	files := map[string][]byte{}
+	return captured(files, modes, "git-commit", commit), nil
+}
+
+// parseBlobs는 `cat-file --batch` 출력을 이름별 내용으로 나눈다. 요청한 순서와 ID 그대로여야 한다 — 어긋난 출력을
+// 받아들이면 다른 파일의 내용을 그 이름으로 분석한다.
+func parseBlobs(out []byte, names, ids []string) (map[string][]byte, error) {
+	files := make(map[string][]byte, len(names))
 	total := 0
 	for i, name := range names {
-		header, readErr := reader.ReadString('\n')
-		if readErr != nil {
-			return nil, fmt.Errorf("read Git blob header: %w", readErr)
-		}
-		fields := strings.Fields(header)
-		if len(fields) != 3 || fields[0] != ids[i] || fields[1] != "blob" {
+		header, rest, ok := bytes.Cut(out, []byte("\n"))
+		fields := strings.Fields(string(header))
+		if !ok || len(fields) != 3 || fields[0] != ids[i] || fields[1] != "blob" {
 			return nil, fmt.Errorf("missing or invalid Git blob for %s", name)
 		}
-		size, parseErr := strconv.Atoi(fields[2])
-		if parseErr != nil || size < 0 || size > changeCaptureBytes-total {
+		size, err := strconv.Atoi(fields[2])
+		if err != nil || size < 0 || size > changeCaptureBytes-total {
 			return nil, fmt.Errorf("source capture exceeds %d bytes", changeCaptureBytes)
 		}
-		data := make([]byte, size)
-		if _, err = io.ReadFull(reader, data); err != nil {
-			return nil, err
+		if len(rest) <= size || rest[size] != '\n' {
+			return nil, fmt.Errorf("truncated Git blob for %s", name)
 		}
-		term, readErr := reader.ReadByte()
-		if readErr != nil || term != '\n' {
-			return nil, fmt.Errorf("invalid Git blob terminator")
-		}
-		files[name] = data
+		files[name] = rest[:size:size]
+		out = rest[size+1:]
 		total += size
 	}
-	if err = cmd.Wait(); err != nil {
-		finished = true
-		return nil, fmt.Errorf("read Git blobs: %w: %s", err, errs.String())
-	}
-	finished = true
-	return captured(files, modes, "git-commit", commit), nil
+	return files, nil
 }
 
 func captureWorkingTree(repo string) (*capturedSource, error) {
@@ -271,7 +257,7 @@ func readWorkingFiles(repo string) (*capturedSource, error) {
 	files := map[string][]byte{}
 	modes := map[string]string{}
 	total := 0
-	for _, name := range strings.Split(listed, "\x00") {
+	for name := range strings.SplitSeq(listed, "\x00") {
 		if name == "" {
 			continue
 		}
@@ -342,7 +328,7 @@ func workingFileModes(repo string) (map[string]string, bool, error) {
 		return nil, false, fmt.Errorf("read index file modes: %w", err)
 	}
 	modes := map[string]string{}
-	for _, entry := range strings.Split(entries, "\x00") {
+	for entry := range strings.SplitSeq(entries, "\x00") {
 		if entry == "" {
 			continue
 		}

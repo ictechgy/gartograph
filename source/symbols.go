@@ -20,6 +20,7 @@ import (
 
 	"github.com/ictechgy/gartograph/graph"
 	"golang.org/x/tools/go/packages"
+	"golang.org/x/tools/go/types/typeutil"
 )
 
 // harvester는 한 번의 심볼 수확 동안 공유되는 상태다.
@@ -38,6 +39,11 @@ type harvester struct {
 	linkname int // 모듈 심볼로 해석하지 못한 //go:linkname 지시문 수
 	// linknameUnmodeled는 함수·변수 정점이 없는 레벨(type 등)이라 잇지 않은 //go:linkname 지시문 수다.
 	linknameUnmodeled int
+	// asmFiles는 이미 읽은 어셈블리 파일이고 asmUnread는 읽지 못한 수다(assemblyEdges).
+	asmFiles  map[string]bool
+	asmUnread int
+	// asmUnresolved는 어셈블리에서 대상을 풀지 못한 호출·분기 수다.
+	asmUnresolved int
 	// moduleRefs는 정점이 없는 모듈 심볼 참조 수다 — type 레벨의 함수·메서드·변수·상수·필드, --pattern 밖이거나
 	// exclude에 걸린 모듈 패키지의 심볼. 모듈 밖 참조와 섞어 세면 "outside the module"이 거짓 문장이 된다.
 	moduleRefs int
@@ -56,10 +62,11 @@ type harvester struct {
 	// disambiguate가 접미사를 붙인다(h.id).
 	packageIDs map[string]bool
 	// concrete는 모듈의 구체 명명 타입과 그 포인터 메서드 집합이다 — 제네릭 인터페이스 인스턴스
-	// 호출의 구현자를 호출 지점에서 찾는 재료. instanceImpls는 그 결과 캐시(인스턴스 타입·메서드 →
-	// 구현 ID들).
+	// 호출의 구현자를 호출 지점에서 찾는 재료. 이름 없는 struct·함수 안 타입·제네릭 인스턴스(observedConcrete)도
+	// 담는다. instanceImpls는 그 결과 캐시(인터페이스 타입 → 메서드 Id → 구현 ID들)다. 열쇠는 철자가 아니라 타입
+	// 동일성이다 — 두 패키지의 interface{ M(); seal() }은 철자가 같아도 seal이 다른 메서드라 구현자가 다르다.
 	concrete      []concreteType
-	instanceImpls map[string][]string
+	instanceImpls typeutil.Map
 	// initRoots는 초기화 루트 정점 ID → doc.Vertices 인덱스다(위치 갱신용).
 	initRoots      map[string]int
 	generatedFiles map[string]bool // 파일 → 생성 파일 여부 캐시
@@ -96,8 +103,7 @@ func harvestSymbols(doc *graph.Document, internal []*packages.Package, level gra
 		impls:    make(map[string][]string),
 		fieldIDs: make(map[types.Object][]string),
 
-		packageIDs:    make(map[string]bool),
-		instanceImpls: make(map[string][]string),
+		packageIDs: make(map[string]bool),
 
 		initRoots:      make(map[string]int),
 		generatedFiles: make(map[string]bool),
@@ -109,6 +115,7 @@ func harvestSymbols(doc *graph.Document, internal []*packages.Package, level gra
 		modulePkgs:     packagePathSet(internal),
 		mainPkgs:       mainModulePackages(internal),
 		moduleTypes:    moduleTypesByPath(internal),
+		asmFiles:       make(map[string]bool),
 	}
 	for _, v := range doc.Vertices {
 		h.vertices[v.ID] = true
@@ -123,8 +130,15 @@ func harvestSymbols(doc *graph.Document, internal []*packages.Package, level gra
 	doc.DispatchEvidence = wantSymbols // CHA 팬아웃(candidateEdge)은 심볼 레벨에서만 생긴다
 	// 정점 없는 모듈 인터페이스 메서드의 팬아웃(unnamedModuleMethod)도 심볼 레벨 몸체 순회에서 생긴다.
 	doc.ModuleLocalDispatch = wantSymbols
+	doc.AliasShapes = true          // fillUnderlyingShape가 채운다
+	doc.PointeeShapes = true        // fillPointerShape가 채운다
+	doc.APIShapes = true            // fillTypeShape·addSymbolVertices·methodVertex가 채운다
+	doc.FieldTypeRefs = wantSymbols // 필드 정점은 심볼 레벨에만 있다
 
 	h.addSymbolVertices(internal, wantSymbols)
+	if wantSymbols {
+		h.fillFieldTypeRefs(internal)
+	}
 	// 구조 간선(embeds·implements, 구체 타입 × 인터페이스 판정)과 외부 디스패치 사실(satisfies)은 정점을 만들지 않는다.
 	if !vertexOnly {
 		h.addStructuralEdges(internal)
@@ -158,13 +172,21 @@ func harvestSymbols(doc *graph.Document, internal []*packages.Package, level gra
 			"%d //go:linkname directives could not be tied to package-level module symbols "+
 				"(method targets, unknown names); their targets may appear unreachable", h.linkname))
 	}
+	if h.asmUnread > 0 {
+		doc.Limitation(fmt.Sprintf("%d Go assembly files could not be read; functions called only from them "+
+			"may appear unreachable", h.asmUnread))
+	}
+	if h.asmUnresolved > 0 {
+		doc.Limitation(fmt.Sprintf("%d Go assembly calls or jumps have targets that could not be resolved (registers, memory, macros, unreadable or endlessly nested headers); "+
+			"functions reached only that way may appear unreachable", h.asmUnresolved))
+	}
 	if h.linknameUnmodeled > 0 {
 		doc.Limitation(fmt.Sprintf(
 			"%d //go:linkname directives bind functions or variables, which are not vertices at %s level; "+
 				"harvest at symbol level to see those bindings", h.linknameUnmodeled, level))
 	}
 	if h.abbreviated > 0 {
-		doc.Limitation(fmt.Sprintf("%d fields/methods/typeSet/satisfies entries abbreviate a type spelling "+
+		doc.Limitation(fmt.Sprintf("%d fields/methods/typeSet/promoted/methodSet/satisfies/signature/underlying/pointee entries abbreviate a type spelling "+
 			"over %d bytes as its first %d bytes followed by %s and a structural hash",
 			h.abbreviated, maxSpellingBytes, abbreviationPrefixBytes, graph.SpellingDigestMarker))
 	}
@@ -203,8 +225,11 @@ func (h *harvester) addSymbolVertices(internal []*packages.Package, wantSymbols 
 			}
 			// 이미 실린 정점(테스트 변형의 재방문)은 h.vertex가 버리므로 형태를 다시 펴지 않는다 —
 			// 축약 수도 문서에 실리는 항목만 센다.
-			if tn, isType := obj.(*types.TypeName); isType && !h.vertices[id] {
-				h.abbreviated += h.spell.fillTypeShape(&v, tn)
+			if !h.vertices[id] {
+				if tn, isType := obj.(*types.TypeName); isType {
+					h.abbreviated += h.spell.fillTypeShape(&v, tn)
+				}
+				h.sign(&v, obj)
 			}
 			if cn, isConst := obj.(*types.Const); isConst {
 				v.Value = cn.Val().ExactString()
@@ -229,11 +254,17 @@ func (h *harvester) addSymbolVertices(internal []*packages.Package, wantSymbols 
 // 모듈 안에 구현체가 없는 인터페이스도 표시해야 "메서드 추가 = 구현자
 // 파괴"를 소비자가 알 수 있다. 축약 표기가 든 항목 수를 돌려준다.
 func (s *typeSpeller) fillTypeShape(v *graph.Vertex, tn *types.TypeName) int {
-	named, ok := tn.Type().(*types.Named)
-	if !ok {
-		return 0
-	}
-	switch u := named.Underlying().(type) {
+	var methods int
+	v.MethodSet, methods = s.methodSet(tn)
+	return methods + s.fillUnderlyingShape(v, tn)
+}
+
+// fillUnderlyingShape는 밑 타입이 인터페이스나 struct일 때의 형태와, 표기가 이름만 적는 밑 타입을 채운다. 별칭에도 채운다 —
+// `type T = inner`의 필드와 메서드는 비공개 inner의 정점에서는 공개 계약으로 비교되지 않는다.
+func (s *typeSpeller) fillUnderlyingShape(v *graph.Vertex, tn *types.TypeName) int {
+	v.Alias = tn.IsAlias()
+	t := types.Unalias(tn.Type())
+	switch u := t.Underlying().(type) {
 	case *types.Interface:
 		var methods, elements int
 		v.Interface = true
@@ -241,11 +272,28 @@ func (s *typeSpeller) fillTypeShape(v *graph.Vertex, tn *types.TypeName) int {
 		v.TypeSet, elements = s.interfaceTypeSet(u)
 		return methods + elements
 	case *types.Struct:
-		var fields int
+		var fields, promoted int
+		v.Struct = true
 		v.Fields, fields = s.structFields(u)
-		return fields
+		for i := range u.NumFields() {
+			if f := u.Field(i); f.Embedded() {
+				v.Embedded = append(v.Embedded, f.Name())
+			}
+		}
+		v.Promoted, promoted = s.promotedMembers(t, u)
+		return fields + promoted
+	case *types.Pointer:
+		return s.fillPointerShape(v, t, u)
+	default:
+		if _, named := t.(*types.Named); !named || !v.Alias {
+			return 0 // 표기가 밑 타입을 이미 적었다
+		}
+		var abbr bool
+		if v.Underlying, abbr = s.canonicalType(u); abbr {
+			return 1
+		}
+		return 0
 	}
-	return 0
 }
 
 // interfaceMethods는 인터페이스의 전체 메서드 집합(임베드 포함)을 정렬된 항목으로
@@ -483,18 +531,29 @@ func (h *harvester) methodVertices(tn *types.TypeName, p *packages.Package) {
 // 승격 메서드는 선언한 타입 아래의 ID를 갖는다 — "pkg.(Embedded).M"이 진짜 선언이다.
 // 모듈 밖 타입의 메서드는 정점으로 만들지 않는다 — 외부 심볼은 정점이 없다.
 func (h *harvester) methodVertex(f *types.Func, fset *token.FileSet) {
-	if f.Pkg() == nil || !h.vertices[f.Pkg().Path()] {
+	// 패키지 정점이 있는지가 아니라 수확한 모듈 패키지인지로 가른다 — --deps는 외부 패키지에도 정점을 만들어,
+	// 임베드한 sync.Mutex의 TryLock이 정리할 수 없는 dead 후보가 된다.
+	if f.Pkg() == nil || !h.modulePkgs[f.Pkg().Path()] {
 		return
 	}
 	id := h.id(f)
-	h.vertex(graph.Vertex{
-		ID:       id,
-		Kind:     graph.KindMethod,
-		Name:     f.Name(),
-		Package:  f.Pkg().Path(),
-		Position: positionAt(fset, f.Pos()),
-		Exported: f.Exported(),
-	})
+	if !h.vertices[id] {
+		v := graph.Vertex{
+			ID:       id,
+			Kind:     graph.KindMethod,
+			Name:     f.Name(),
+			Package:  f.Pkg().Path(),
+			Position: positionAt(fset, f.Pos()),
+			Exported: f.Exported(),
+		}
+		// 제네릭 인스턴스를 임베드하면 인스턴스 메서드가 온다 — 서명은 선언(원형)의 것이어야 임베드하는 쪽에
+		// 따라 달라지지 않는다.
+		h.sign(&v, f.Origin())
+		if recv := f.Signature().Recv(); recv != nil {
+			_, v.PointerReceiver = types.Unalias(recv.Type()).(*types.Pointer)
+		}
+		h.vertex(v)
+	}
 	h.edge(f.Pkg().Path(), id, graph.EdgeContains, nil)
 }
 
@@ -605,27 +664,15 @@ func (h *harvester) addStructuralEdges(internal []*packages.Package) {
 			if _, isIface := named.Underlying().(*types.Interface); isIface {
 				ifaces = append(ifaces, named)
 			} else {
-				concrete = append(concrete, concreteType{named: named})
+				concrete = append(concrete, newConcreteType(named))
 			}
 			h.revisit = h.revisits(p, tn.Pos())
 			h.embedEdges(tn, named, p.Fset)
 		}
 	}
 	h.revisit = false
-	for i := range concrete {
-		concrete[i].mset = types.NewMethodSet(types.NewPointer(concrete[i].named))
-	}
-	h.concrete = concrete
-	h.implementsEdges(concrete, ifaces)
-}
-
-// concreteType은 모듈의 구체 명명 타입과 그 포인터 메서드 집합이다. 메서드 집합은 타입마다 한 번만
-// 만든다 — implementsEdges(이름 사전 필터·느슨한 판정·구현 메서드 조회)와 instanceImplementers(호출
-// 지점의 인스턴스 판정)가 같은 집합을 다시 쓴다. 포인터 메서드 집합은 값 메서드 집합을 품으므로
-// T·*T 어느 쪽 판정의 이름 사전 필터로도 쓸 수 있다.
-type concreteType struct {
-	named *types.Named
-	mset  *types.MethodSet
+	h.concrete = append(concrete, observedConcrete(internal)...)
+	h.implementsEdges(h.concrete, ifaces)
 }
 
 // embedEdges는 구조체 임베드 필드와 인터페이스 임베드에서 embeds 간선을 긋는다.
@@ -668,29 +715,24 @@ func (h *harvester) implementsEdges(concrete []concreteType, ifaces []*types.Nam
 	recorded := make(map[implPair]bool)
 	for _, t := range concrete {
 		have := methodNameSet(t.mset)
-		anything := implementsAnything(t.named)
+		anything := implementsAnything(t.typ)
 		for _, i := range targets {
 			if !anything && !hasAllNames(have, i.names) {
 				continue
 			}
-			if !implementsLoosely(t.named, t.mset, i.iface, i.named) {
+			match := t.match(i)
+			if match == implNone {
 				continue
 			}
 			// implements는 선언 위치가 아니라 타입 집합 계산의 산물이다 —
-			// 지어낸 위치를 싣지 않는다.
-			h.edge(h.id(t.named.Obj()), h.id(i.named.Obj()), graph.EdgeImplements, nil)
+			// 지어낸 위치를 싣지 않는다. 후보는 후보로 적는다 — 확정으로 적으면 cycles가 없는 순환을 본다.
+			if t.vertex != nil {
+				h.addEdge(h.id(t.vertex), h.id(i.typ.(*types.Named).Obj()), graph.EdgeImplements, nil, match == implCandidate, false)
+			}
 			h.recordImpls(t.mset, i.iface, recorded)
 			h.interfacePromotions(t.mset, i.iface)
 		}
 	}
-}
-
-// implTarget은 implements 판정 대상인 모듈 인터페이스와 사전 필터용 메서드 이름이다 — 이름은
-// 구체 타입마다 다시 만들지 않도록 루프 밖에서 한 번 만든다.
-type implTarget struct {
-	named *types.Named
-	iface *types.Interface
-	names []string
 }
 
 // implTargets는 메서드가 있는 모듈 인터페이스를 판정 대상으로 모은다. 메서드가 없는 인터페이스는
@@ -698,11 +740,9 @@ type implTarget struct {
 func implTargets(ifaces []*types.Named) []implTarget {
 	out := make([]implTarget, 0, len(ifaces))
 	for _, i := range ifaces {
-		iface, ok := i.Underlying().(*types.Interface)
-		if !ok || iface.NumMethods() == 0 {
-			continue
+		if target, ok := newImplTarget(i); ok {
+			out = append(out, target)
 		}
-		out = append(out, implTarget{named: i, iface: iface, names: methodNames(iface)})
 	}
 	return out
 }
@@ -711,7 +751,7 @@ func implTargets(ifaces []*types.Named) []implTarget {
 // 본다. 밑 타입이 invalid(타입 오류 — type Bad undefined)이거나 invalid를 가리키는 포인터면
 // Implements는 후속 오류를 막으려고 참을 준다. 이름 사전 필터는 이런 타입을 거르지 않는다 — 거르면
 // 지금까지 긋던 implements·impls가 바뀐다. 그 간선을 없앨지는 출력 계약의 별도 결정이다.
-func implementsAnything(t *types.Named) bool {
+func implementsAnything(t types.Type) bool {
 	u := t.Underlying()
 	if p, ok := u.(*types.Pointer); ok {
 		u = p.Elem().Underlying()
@@ -776,6 +816,11 @@ func (h *harvester) addBodyEdges(internal []*packages.Package, wantSymbols bool)
 		}
 	}
 	h.revisit = false
+	if wantSymbols {
+		for _, p := range internal {
+			h.assemblyEdges(p)
+		}
+	}
 }
 
 // revisits는 테스트 변형("p [p.test]")이 원 패키지가 이미 훑은 파일을 다시 훑는 중인지 본다.
@@ -875,8 +920,9 @@ func (h *harvester) declEdges(p *packages.Package, decl ast.Decl, wantSymbols bo
 			return
 		}
 		from := h.id(obj)
-		// init은 스코프에 없어 정점이 아직 없다 — 여기서 만들고 루트로 둔다.
-		if d.Name.Name == "init" {
+		// init은 스코프에 없어 정점이 아직 없다 — 여기서 만들고 루트로 둔다. 이름이 init인 메서드는 초기화
+		// 함수가 아니다.
+		if d.Recv == nil && d.Name.Name == "init" {
 			h.vertex(graph.Vertex{
 				ID:       from,
 				Kind:     graph.KindFunc,
@@ -1025,6 +1071,12 @@ func (h *harvester) specEdges(p *packages.Package, spec ast.Spec,
 		}
 		if wantSymbols {
 			h.keepStructFields(s, obj)
+		}
+		// 제약도 공개 계약이다 — type Box[T db.C]는 func F[T db.C]처럼 db를 드러낸다.
+		if s.TypeParams != nil {
+			for _, param := range s.TypeParams.List {
+				h.sigTypeEdges(p, param.Type, id)
+			}
 		}
 		h.sigTypeEdges(p, s.Type, id)
 		h.inspect(p, s, id)
@@ -1467,47 +1519,29 @@ func declaredInFunction(t types.Type) bool {
 	return obj.Pkg() != nil && obj.Parent() != nil && obj.Parent() != obj.Pkg().Scope()
 }
 
-// functionLocalTypeKey는 t가 언급하는 함수 안 명명 타입들의 선언 위치를 이어 붙인다. 함수 안 타입은
-// 철자(p.v)가 다른 함수의 같은 이름 타입과 같아 구현자 캐시 키를 철자만으로 만들면 서로의 결과를
-// 재사용한다 — 위치로 구분한다. 타입 파라미터는 느슨한 판정 결과가 같아 구분하지 않는다.
-func functionLocalTypeKey(root types.Type) string {
-	var key strings.Builder
-	seen := map[types.Type]bool{}
-	stack := []types.Type{root}
-	for len(stack) > 0 {
-		t := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		if seen[t] {
-			continue
-		}
-		seen[t] = true
-		if declaredInFunction(t) {
-			fmt.Fprintf(&key, "\x00%d", types.Unalias(t).(*types.Named).Obj().Pos())
-		}
-		stack = append(stack, typeComponents(t)...)
-	}
-	return key.String()
-}
-
 // instanceImplementers는 (인스턴스화된) 인터페이스 타입의 메서드 fn을 구현하는 모듈 구체
 // 타입의 메서드 ID들이다. 메서드는 이름이 아니라 인터페이스 메서드 객체로 찾는다 — 비공개
 // 메서드는 패키지까지 맞아야 찾힌다. 인터페이스 인스턴스에 타입 파라미터가 섞였거나(제네릭
-// 함수 안의 G[X]) 구체 타입이 제네릭 원형(Box[X])이면 Implements로 판정할 수 없어 같은
-// 메서드를 가진 것으로 과대 근사한다("살아 있다" 쪽). 결과는 캐시한다. 구현한다고 판정한 타입은
+// 함수 안의 G[X]) 구체 타입이 제네릭 원형(Box[X])이면 서명이 맞을 수 있는지로 과대 근사한다
+// (concreteType.match — "살아 있다" 쪽). 결과는 캐시한다. 구현한다고 판정한 타입은
 // 그 인터페이스의 모든 메서드에 쓰이는 임베드 필드를 승격 간선으로 잇는다(interfacePromotions) —
 // 이름 없는 모듈 인터페이스는 implementsEdges가 보지 않아, 호출 지점에서 처음 판정할 때 긋는다.
 func (h *harvester) instanceImplementers(iface types.Type, fn *types.Func) []string {
-	key := types.TypeString(iface, nil) + "\x00" + fn.Id() + functionLocalTypeKey(iface)
-	if out, ok := h.instanceImpls[key]; ok {
+	cache, _ := h.instanceImpls.At(iface).(map[string][]string)
+	if cache == nil {
+		cache = map[string][]string{}
+		h.instanceImpls.Set(iface, cache)
+	}
+	if out, ok := cache[fn.Id()]; ok {
 		return out
 	}
-	it, _ := iface.Underlying().(*types.Interface)
 	var out []string
+	target, ok := newImplTarget(iface)
 	for _, t := range h.concrete {
-		if it == nil || !implementsLoosely(t.named, t.mset, it, iface) {
+		if !ok || t.match(target) == implNone {
 			continue
 		}
-		h.interfacePromotions(t.mset, it)
+		h.interfacePromotions(t.mset, target.iface)
 		sel := t.mset.Lookup(fn.Pkg(), fn.Name())
 		if sel == nil {
 			continue
@@ -1516,45 +1550,10 @@ func (h *harvester) instanceImplementers(iface types.Type, fn *types.Func) []str
 			out = append(out, h.id(m))
 		}
 	}
-	h.instanceImpls[key] = out
+	sort.Strings(out)
+	out = slices.Compact(out)
+	cache[fn.Id()] = out
 	return out
-}
-
-// implementsLoosely는 구체 타입이 인터페이스를 만족하는지 본다. 어느 한쪽에 타입
-// 파라미터가 남아 있으면(제네릭 원형 Box[X], 제네릭 함수 안의 G[X]) Implements로 판정할 수
-// 없어, 인터페이스 메서드마다 같은 이름·패키지의 메서드가 있고 모양(파라미터·결과 개수,
-// 가변 여부)이 맞는지로 과대 근사한다 — "살아 있다" 쪽이되 이름만 같은 메서드는 거른다.
-// implementsEdges(미리 계산)와 instanceImplementers(호출 지점)가 같은 판정을 쓴다. tset은 t의
-// 포인터 메서드 집합이다 — 쌍마다 다시 만들지 않도록 타입마다 한 번 만든 것(concreteType)을 받는다.
-func implementsLoosely(t *types.Named, tset *types.MethodSet, it *types.Interface, iface types.Type) bool {
-	if t.TypeParams().Len() == 0 && !mentionsUnnameable(iface) && !isGenericOrigin(iface) {
-		return types.Implements(t, it) || types.Implements(types.NewPointer(t), it)
-	}
-	for i := 0; i < it.NumMethods(); i++ {
-		want := it.Method(i)
-		sel := tset.Lookup(want.Pkg(), want.Name())
-		if sel == nil {
-			return false
-		}
-		have, ok := sel.Obj().(*types.Func)
-		if !ok || !sameShape(have.Signature(), want.Signature()) {
-			return false
-		}
-	}
-	return true
-}
-
-// isGenericOrigin은 타입 파라미터를 가진 명명 타입의 원형(Gen[X]의 선언)인지 본다 — 원형에는
-// Implements를 물을 수 없다(메서드가 타입 파라미터를 쓴다).
-func isGenericOrigin(t types.Type) bool {
-	n, ok := t.(*types.Named)
-	return ok && n.TypeParams().Len() > 0 && n.TypeArgs().Len() == 0
-}
-
-// sameShape는 두 서명의 파라미터·결과 개수와 가변 여부가 같은지 본다(타입은 보지 않는다).
-func sameShape(a, b *types.Signature) bool {
-	return a.Params().Len() == b.Params().Len() && a.Results().Len() == b.Results().Len() &&
-		a.Variadic() == b.Variadic()
 }
 
 // sigTypeEdges는 선언의 타입 표현식 안 타입 참조를 signature 간선으로 긋는다.
@@ -1625,6 +1624,8 @@ func (h *harvester) promotedFields(s *types.Selection, from string, pos *graph.P
 	}
 	t := s.Recv()
 	for _, i := range idx[:len(idx)-1] {
+		// 포인터 별칭(type P = *S)도 포인터다 — 별칭을 먼저 풀지 않으면 경유 필드가 사라진다.
+		t = types.Unalias(t)
 		if ptr, ok := t.(*types.Pointer); ok {
 			t = ptr.Elem()
 		}

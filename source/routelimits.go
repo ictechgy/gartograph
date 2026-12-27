@@ -33,6 +33,7 @@ func (s *routeScan) limitations() ([]string, []LimitationScope) {
 	if len(s.unsupported) > 0 {
 		out = append(out, s.unsupportedLimitation())
 	}
+	out = append(out, s.flow.limitations()...)
 	var scopes []LimitationScope
 	elements := 0
 	for _, key := range sortedKeys(s.gaps) {
@@ -63,6 +64,26 @@ func (s *routeScan) limitations() ([]string, []LimitationScope) {
 			s.anonymous))
 	}
 	return out, scopes
+}
+
+// limitations는 흐름 분석이 끝까지 따라가지 못한 자리의 한계다(수확 전이면 없다).
+func (f *routeFlow) limitations() []string {
+	if f == nil {
+		return nil
+	}
+	var out []string
+	if n := len(f.valueUses); n > 0 {
+		out = append(out, fmt.Sprintf(
+			"route-coverage: %d use(s) of a route registration method as a function value that could not be followed to its calls; those registrations are not declared", n))
+	}
+	if n := len(f.tupleUses); n > 0 {
+		out = append(out, fmt.Sprintf(
+			"route-coverage: %d route registration call(s) take all their arguments from one multi-result call; those registrations are not declared", n))
+	}
+	if f.capped {
+		out = append(out, "route-coverage: router value propagation stopped at its step limit; routes on the unfinished routers carry pathAnchor \"base\"")
+	}
+	return out
 }
 
 // unsupportedLimitation은 수확하지 않는 라우터 import를 서버 측 공백으로 낸다.

@@ -7,6 +7,7 @@ package source
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -18,6 +19,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ictechgy/gartograph/graph"
 	"golang.org/x/tools/go/packages"
@@ -228,12 +230,46 @@ func load(opts Options) ([]*packages.Package, error) {
 		cfg.BuildFlags = []string{"-tags=" + opts.Tags}
 	}
 	cfg.Env = loaderEnv(opts)
-	pkgs, err := packages.Load(cfg, patterns...)
+	pkgs, err := loadPackages(cfg, patterns)
 	if err != nil {
 		return nil, loaderError("loading packages", err, "check go.mod and build tags")
 	}
 	return pkgs, nil
 }
+
+// loaderDeadline은 go/packages가 띄우는 go list의 기한이다. 모듈을 내려받는 첫 실행도 끝낼 만큼 길게 둔다 — 멈춘
+// 드라이브나 응답 없는 프록시에서 영원히 기다리지 않게 하는 방어다. 테스트가 줄인다.
+var loaderDeadline = 15 * time.Minute
+
+// loadPackages는 packages.Load에 기한과 출력 상한을 건다. go list를 띄우는 모든 호출(load·patternRoots)이 이 함수를
+// 지난다. 기한 하나를 출력 확인(checkLoaderOutput)과 적재의 모든 질의가 나눠 쓴다.
+func loadPackages(cfg *packages.Config, patterns []string) ([]*packages.Package, error) {
+	ctx, stop := context.WithTimeout(context.Background(), loaderDeadline)
+	defer stop()
+	cfg.Context = ctx
+	err := checkLoaderOutput(ctx, cfg, patterns)
+	var pkgs []*packages.Package
+	if err == nil {
+		pkgs, err = packages.Load(cfg, patterns...)
+	}
+	if ctx.Err() != nil && err != nil {
+		return nil, fmt.Errorf("go list did not finish within %s and was stopped: %w", loaderDeadline, ctx.Err())
+	}
+	return pkgs, err
+}
+
+// goEnv는 `go env <이름>`의 값이다. dir과 환경은 부르는 쪽이 정한다.
+func goEnv(name, dir string, env []string) (string, error) {
+	out, err := Process{Args: []string{"go", "env", name}, Dir: dir, Env: env,
+		Deadline: goEnvDeadline, MaxStdout: maxGoEnvOutput}.Run()
+	return strings.TrimSpace(string(out)), err
+}
+
+// goEnvDeadline·maxGoEnvOutput은 `go env` 한 번의 기한과 출력 상한이다 — 값 하나만 찍는 명령이다.
+const (
+	goEnvDeadline  = time.Minute
+	maxGoEnvOutput = 1 << 20
+)
 
 // loaderEnv는 go/packages가 띄우는 go 명령의 환경이다. go list를 띄우는 두 호출(load·patternRoots)이 함께 써서
 // 같은 플랫폼·툴체인 규칙으로 돈다 — dead --algo rta의 SSA도 load가 적재한 패키지로 만든다(LoadSession).
@@ -244,15 +280,18 @@ func load(opts Options) ([]*packages.Package, error) {
 // 사용자가 환경 변수로 준 값(auto 포함)은 그대로 둔다. `go env -w`로 저장한 값은 이 환경 변수에 덮인다 —
 // 그 값을 읽으려고 분석 대상 디렉터리에서 go env를 돌리면 그 실행이 툴체인 전환을 일으킬 수 있어 읽지 않는다.
 // 늘 os.Environ()에서 시작하고(Env가 nil일 때 go/packages가 쓰는 값과 같다), 같은 키는 뒤 값이 이긴다(os/exec).
+//
+// GOPACKAGESDRIVER는 늘 off다 — 물려받은 변수나 PATH의 gopackagesdriver가 go list를 대신하면 출력 상한과 툴체인 규칙을
+// 지나지 않는 임의 프로그램이 분석 대상을 읽는다.
 func loaderEnv(opts Options) []string {
-	env := os.Environ()
+	env := append(os.Environ(), "GOPACKAGESDRIVER=off")
 	if opts.Captured {
 		workspace := opts.CapturedWorkspace
 		if workspace == "" {
 			workspace = "off"
 		}
 		// 저장된 GOENV와 드라이버/플래그가 다른 소스 revision을 읽지 않게 한다.
-		env = append(env, "GOENV=off", "GOFLAGS=", "GO111MODULE=on", "GOPACKAGESDRIVER=off", "GOWORK="+workspace)
+		env = append(env, "GOENV=off", "GOFLAGS=", "GO111MODULE=on", "GOWORK="+workspace)
 	}
 	if opts.GOOS != "" {
 		env = append(env, "GOOS="+opts.GOOS)
@@ -332,6 +371,8 @@ func buildDocument(root string, reachable []*packages.Package, includeDeps bool,
 		Tool:    graph.Tool,
 		Level:   graph.LevelPackage,
 		Root:    root,
+		// keep·vertexFor가 모든 패키지 정점의 External을 적재 사실(Module.Main)로 정한다.
+		PackageOwnership: true,
 	}
 	kept := make(map[string]*packages.Package)
 	// 생략 수는 (패키지, 대상) 집합으로 센다 — 테스트 변형("p [p.test]")은 원 패키지의 import와
@@ -517,17 +558,14 @@ const maxGeneratedHeader = 1 << 20
 
 // isGeneratedFile은 파일의 패키지 절 이전에 생성 표지가 있는지 본다.
 // 정규 파일만 읽는다 — 쓰는 쪽이 없는 FIFO는 open에서 영원히 막히고 장치는 끝없이 읽히므로,
-// 막히지 않게 연 뒤(readFlags) 연 파일의 종류를 fstat로 본다. 경로를 Lstat하지 않는 이유는
+// 막히지 않게 연 뒤 연 파일의 종류를 fstat로 본다(graph.OpenRegular). 경로를 Lstat하지 않는 이유는
 // 링크를 따라간 정상 .go 파일의 판정을 그대로 두기 위해서다.
 func isGeneratedFile(path string) bool {
-	f, err := os.OpenFile(path, readFlags, 0)
+	f, _, err := graph.OpenRegular(path)
 	if err != nil {
 		return false
 	}
 	defer f.Close()
-	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
-		return false
-	}
 	sc := bufio.NewScanner(io.LimitReader(f, maxGeneratedHeader))
 	for sc.Scan() {
 		line := sc.Text()

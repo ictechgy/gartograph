@@ -6,6 +6,11 @@
 
 ### Added
 
+- `schema --tags`·`--goos`·`--goarch`: 다른 수확 명령과 같은 빌드 범위를 받는다. 빌드 제약으로 빠진 파일은
+  `unparsed-sources:`로 센다.
+- 그래프 문서: type 정점의 `struct`·`embedded`·`promoted`·`methodSet`, method 정점의 `pointerReceiver`, 선언의 `signature`(파라미터 이름을 뺀 정규 타입), field 정점의
+  `typeRefs`와 문서 표시 `apiShapes`·`fieldTypeRefs`·`packageOwnership`. 별칭·포인터 type 정점의 `alias`·`underlying`과
+  가리키는 타입의 형태, 포인터가 가리키는 타입의 `pointee`와 역참조해 부르는 메서드 `pointeeMethods`, 문서 표시 `aliasShapes`·`pointeeShapes`. 표시가 없는 옛 문서에서 부재는 "몰랐다"다.
 - `bridges`·`schema --generated-at TS`: bridge-facts 문서의 `generatedAt`(계약상 추출 시각, 기본 지금)을 고정한다.
   `routes`·`reach`와 같은 문법(RFC 3339, 문서에는 UTC 밀리초 `2026-09-30T00:00:00.000Z`)이고, 틀린 값은 스캔과
   `--out` 쓰기 전에 같은 문구(`--generated-at must be an RFC 3339 timestamp such as …`)의 종료 2다. 같은 입력과 같은
@@ -16,6 +21,62 @@
 
 ### Fixed
 
+- `routes --role server`: 라우터 값이 함수 값·반환·필드·`StripPrefix`·미들웨어로 흘러가 접두사를 증명할 수 없는데도
+  전체 경로를 확정하던 것. 이제 따라가거나, 따라가지 못하면 `pathAnchor: "base"`·dynamic으로 낮춘다. 요청 경로를
+  고치는 구조체 미들웨어, 요청의 얕은 복사(`WithContext`)로 고친 URL, struct·슬라이스·맵·채널·반환값에 담겨 나간
+  라우터도 같다. ServeHTTP를 새로 정의한 함수 타입으로의 변환은 받은 요청을 그대로 넘긴다고 증명될 때만 잇고, 공개
+  패키지 변수로는 바깥에서 닿는 필드·메서드의 라우터만 나간 것으로 본다. 다른 라우터 아래에 놓이면서 서버에도 바로 올린
+  라우터는 두 경로를 모두 낸다(`http.DefaultServeMux`도 같다). 서버를 시작하기 전에 `s.Handler`를 다른 값으로 덮어쓰면 옛
+  핸들러의 경로는 내지 않고, 조건부로 덮어써 가릴 수 없으면 한계로 센다. 덮어쓰기 전에 돌아가는 갈래와 `defer`로 시작하는
+  서버, 복사한 서버 값(`new(s)`), `copy`·`append`로 바뀐 슬라이스 원소의 옛 경로는 지우지 않는다. 같은 서버임이 증명될 때만
+  덮어쓴 것으로 보고, 메서드 값(`run := s.Serve`)은 부를 때 시작한 것으로 보며, 부르지 않는 함수 리터럴은 요청을
+  넘기는 증거로 쓰지 않는다. 공개 변수의 필드·원소를 거쳐 닿는 접근자
+  메서드의 라우터도 나간 것으로 본다. 인자 전부를 다중 결과 호출로 받은 등록(`m.HandleFunc(parts())`)은
+  `route-coverage:`로 센다.
+- `routes --role client`: 별칭이나 도우미 함수로 고친 `*url.URL`·바이트 슬라이스를 옛 경로로 확정하던 것, resty
+  설정이 다른 요청으로 새던 것, 분기 안에서만 정한 base URL을 유일한 base로 보던 것, `String()`이 있는 상수와
+  문자 변환을 원시 값으로 찍던 것. 역참조(`(*v).Path`)·승격 필드·`append`를 거친 URL 쓰기와 잘라 낸 슬라이스의 `append`·`Read`로 덮어쓴
+  바이트를 따라가고, 인터페이스에 담거나 임베드로 승격한 메서드가 고친 슬라이스도 잇되 문자열로 복사한 값
+  (`[]byte(string(b))`)과 출력 메서드가 없는 타입의 출력은 원래 경로를 지킨다. `fmt.Sscan` 계열이 부르는 `Scan`과 `encoding/json`이 부르는 직렬화
+  메서드는 철자가 아니라 타입으로 견줘, 별칭(`[]octet`)으로 적은 서명도 찾는다. 인터페이스로 돌려준 값은 실제로 든 타입의
+  메서드를 보고, 든 타입을 모르면 dynamic으로 둔다. 값으로 넘겨 부를 수 없는 포인터 리시버 메서드와 그 함수가 부르지 않는
+  메서드(`json.Marshal`의 `MarshalBinary`)는 쓰기로 보지 않되, `omitzero` 필드의 포인터 리시버 `IsZero`는 불린다고 본다.
+  `new(v)`로 복사한 슬라이스는 원래 배열과 잇는다. 저장해 둔 resty
+  요청은 설정을 공유하며, 다른 클라이언트나 조건부 도우미의 base 설정은 미설정 갈래를 지우지 않는다. 래퍼 선언은 이름 대신 타입 객체로 맞춘다.
+- `schema`: `FOR UPDATE`·`ON DUPLICATE KEY UPDATE`·트리거·외래 키의 UPDATE 뒤 단어, 준비된 문장의 바인드 값을 테이블로
+  내던 것. 겹친 인용 부호·달러 인용·역슬래시·배열 첨자를 어휘 단계에서 구분하고, 역슬래시 해석이 갈리면 공통
+  관계만 낸다. 승격·별칭·`DBTX` 인터페이스로 부른 SQL과 `AutoMigrate`의 둘째 이후 인자를 놓치지 않는다. 테이블은
+  이름이 아니라 타입 객체에 묶는다.
+- 심볼 레벨 수확·`dead`: 이름 없는 인터페이스의 구현자를 철자로 묶어 다른 타입의 구현자를 쓰던 것, 이름 없는
+  struct·함수 안 타입·제네릭 인스턴스의 구현을 놓치던 것, 별칭 포인터로 승격한 필드와 어셈블리(`.s`)만 부르는
+  함수를 unreachable로 내던 것, 타입 파라미터 제약의 의존이 빠지던 것. `--deps`가 외부 메서드를, `init`이라는
+  이름의 메서드가 초기화 루트를 만들지 않는다. 구현이 타입 인자에 달린 관계는 후보(`candidate`)로 싣고,
+  제약을 어기는 타입 인자로는 구현을 만들지 않는다. 어셈블리 `DATA` 표에만 적힌 함수, `·helper (SB)`처럼 공백을
+  둔 호출, 점이 든 패키지 경로(`example·com∕m·f`)도 살리고, 대상을 심볼 하나로 풀지 못한 어셈블리 호출·분기는 한계로
+  센다. 파일 안에 정의한 매크로(`INVOKE(CALL,·helper(SB))`)는 부르는 자리에서 펴서 읽고, 펴지 못한 매크로도 한계로 센다.
+  패키지에서 `#include`한 헤더의 매크로도 같고(도구 헤더와 이름이 같아도 패키지 파일을 먼저 읽는다), 읽지 못한 헤더는
+  한계로 센다. 부르지 않는 매크로가 적은 함수는 살리지 않는다. 가운뎃점·나눗셈 빗금이 든 매크로 이름(`CALL·GO`)과 빈
+  매크로 인자(`INVOKE()`)를 어셈블러처럼 읽고, 문자열 리터럴 안의 매크로 이름과 심볼은 읽지 않는다. 매크로는
+  `#define`과 `#undef` 사이에서만 펴고, 헤더는 `#include`한 자리에서 읽으며, 주석이 낀 `#include`도 읽는다.
+  매크로가 달라진 채 자기를 다시 읽는 헤더는 이어서 읽고, 끝나지 않는 되읽기는 한계로 센다.
+- `diff`: 이름 없는 struct 안의 임베드 해제(`var V struct{ Base }` → `var V struct{ Base Base }`)를 놓치던 것. 정규
+  표기가 임베드 필드를 `(embedded) `로, 비공개 필드를 `(package m/p) `로 표시한다 — 비공개 필드의 이름은 패키지마다
+  달라 `M(struct{ x int })`를 다른 패키지의 승격 메서드가 대신하지 못한다. 공개 메서드는 선언과 승격을 가리지 않고 타입의 메서드 집합으로 견준다 —
+  `struct{ error }`를 `Error()`의 직접 선언으로 바꾸면(반대도) 호환이고, 임베드가 그대로여도 `*T`의 선언이 승격 메서드를
+  가리면 breaking이다. 타입 레벨 문서도 같은 결론을 낸다. 인터페이스의 별칭 정점도 `interface`·`methods`·`typeSet`을 담아
+  `type T = inner`에서 비공개 inner의 메서드·타입 원소가 바뀐 것을 잡는다(`metrics`의 추상성도 그 별칭을 인터페이스로 센다).
+  struct의 별칭과 포인터 별칭(`type T = *inner`)이 잃은 공개 필드, 비공개 inner의 종류가 바뀐 것(struct → 인터페이스,
+  `[]int` → `map[int]int`)도 `T`의 breaking이다. 정의한 포인터 타입(`type T *elem`)을 역참조해 부르던 메서드가 사라진 것도 같다.
+- `reach`·`impact --format language-traversal`: `members`가 필드 표기 문자열에서 타입을 짐작해 태그나 같은 철자의
+  이름에 닿던 것. 이제 `typeRefs`(배열 길이 식의 심볼 포함)를 따라가고, 옛 문서면 `field-types-inferred:` 한계로 알린다.
+- `impact --files`: 심볼릭 링크를 거친 경로와 `--dir`을 맞추지 못하던 것, 경로로 만든 ID가 외부 패키지에 맞던 것.
+- `dead --algo rta --explain`: 클로저를 지나는 경로를 찾고, 도달했지만 경로를 댈 수 없는 경우를 미도달과 구분한다.
+- `path`: 최단 경로의 관계 종류를 간선 한 번 훑기로 싣는다(8,000개 사슬에서 약 114 ms → 1.75 ms).
+- SARIF: `startColumn`을 바이트가 아니라 UTF-16 코드 단위로 적는다.
+- `mcp`: 8 MiB를 넘은 줄에 `-32600`으로 답하고 계속한다. stdout에 쓰지 못하면 종료 2로 끝난다. 모르는 규격
+  버전에는 요청한 버전을 되풀이하지 않고 지원하는 가장 새 버전으로 답한다.
+- README의 `//go:linkname` 설명을 실제 동작(본문 없는 선언 → 본문, 한 방향)으로 고치고, 보안 절의 git·go 호출
+  목록과 적합성 벡터 커밋(`c76e105`)을 맞췄다.
 - 심볼 레벨 수확(`graph`, 그 문서를 읽는 `dead`(`--algo rta`·`--explain` 포함)·`query`·`impact`·`path`·`shared`·
   `reach`·MCP): struct가 인터페이스를 임베드 필드에서 승격한 메서드로 구현해도 그 임베드 필드를 아무도 참조하지 않아
   `dead`가 unreachable로 보고하던 것. 필드 참조는 이름 있는 접근(`x.F`, `T{F: v}`, 위치 리터럴, 승격 선택자)만
@@ -243,6 +304,17 @@
 
 ### Security
 
+- git에 물려받은 `GIT_*` 환경 변수를 모두 지운다. 훅 안에서 실행하면 `GIT_DIR`·`GIT_INDEX_FILE`이 `--dir`보다
+  우선해 다른 저장소의 변경 파일과 커밋이 오류 없이 실렸다.
+  - 영향: `GIT_CONFIG_COUNT`·`GIT_CONFIG_PARAMETERS`·`GIT_CONFIG_GLOBAL`로 준 설정도 쓰이지 않는다. 필요한
+    `safe.directory`는 자신의 git 설정 파일에 둔다.
+- 자식 프로세스에 기한(git 5분, `go env` 1분, 패키지 로드 15분)을, git·`go env`·`go list`(128 MiB)의 출력에 상한을
+  건다. `go list`는 `go/packages`가 직접 읽으므로 같은 질의를 먼저 실행해 크기만 잰다(메타데이터를 한 번 더 읽는다).
+  상한과 기한은 `file=` 패턴의 추가 질의까지 적재 전체가 나눠 쓴다.
+- git 호출에 `-c protocol.allow=never`를 더한다.
+- `impact --base/--head`: git 설정의 `include`가 표준 입력·장치·파이프를 가리키면 거부한다.
+- `bridges`: 프로젝트 밖을 가리키는 `.go` 링크, 일반 파일이 아닌 것, 16 MiB를 넘는 파일을 읽지 않고
+  `unparsed-sources:`로 센다.
 - stderr 오류 문구의 제어 문자를 텍스트 출력과 같은 규칙으로 이스케이프한다(C0·C1·DEL·U+2028/U+2029·잘못된 UTF-8 →
   `\xNN`·`\uNNNN`, 줄 첫머리 `::`와 `##[` 무력화). 전에는 `error: reading <경로>: open <경로>: …`, `vertex not found:
   <ID>`, `no .gartograph.yml found in <dir>`, 저장 문서의 `level`, 플래그 파싱 오류(`flag provided but not defined:
@@ -255,6 +327,21 @@
 
 ### Changed
 
+- **Breaking**: `diff`가 더 많은 변경을 breaking으로 본다 — 모듈 밖 타입만 바뀐 서명(`func F(int)` →
+  `func F(string)`), 임베드 해제, 타입이 잃은 공개 메서드와 승격 필드(`struct{ error }` → `struct{}`), 값
+  리시버가 포인터 리시버로 바뀐 메서드, 빈 struct의 변경. `diff --strict`가 전에 통과하던 변경에서 1로 끝날 수 있다.
+  별칭이 가리키는 비공개 타입의 종류·공개 필드 변경도 같다. 두 문서가 모두 `apiShapes`를 실어야
+  판정하고, 별칭과 포인터는 두 문서가 다 형태를 적은 정점만 견주며, 한쪽만 적은 것은 안내로 알린다.
+  - 마이그레이션: 비교 기준 문서를 이 판으로 다시 수확한다.
+- **Breaking**: `GOPACKAGESDRIVER`를 따르지 않는다(늘 `off`). 드라이버는 출력 상한과 툴체인 규칙을 지나지 않는 임의
+  프로그램이다.
+  - 마이그레이션: 드라이버가 필요한 빌드(Bazel 등)는 `go list`로 적재되는 모듈 배치를 마련해 그 디렉터리를 `--dir`로 준다.
+- **Breaking**: 단일 모듈 문서에서도 외부 중첩 모듈 패키지를 전체 import 경로로 규칙에 맞춘다. 전에는 문서 모듈의
+  접두사를 벗겨 모듈 안 패키지로 읽었다.
+  - 마이그레이션: 중첩 모듈을 상대 경로로 적은 컴포넌트 패턴을 전체 import 경로로 바꾼다.
+- **Breaking**: `--graph`·`--baseline`·`--wrappers`·`--roots-from FILE`과 `diff`의 두 문서는 일반 파일(또는 그 링크)만
+  받는다. 장치·이름 있는 파이프·프로세스 치환(`<(…)`)은 오류다. 그래프 문서는 512 MiB, 나머지는 16 MiB까지다.
+  - 마이그레이션: 임시 파일로 저장해 넘기거나, 표준 입력이면 `--roots-from -`를 쓴다.
 - **Breaking**: 규칙 파일(`.gartograph.yml`·`--config`): 모르는 키와 내용 있는 둘째 YAML 문서를 거부한다(종료 2,
   `line N: unknown key "forbiden" (known keys: …)`). yaml.v3가 구조체에 없는 키를 조용히 버려, `forbiden:` 오타 하나가
   forbidden 규칙을 통째로 끈 채 `rules --strict`가 "0 violations"로 0을 돌려줬고(철자를 고치면 위반 1건으로 1),

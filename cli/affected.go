@@ -27,7 +27,7 @@ func checkSinceRevision(rev string) error {
 // --end-of-options 뒤에 두고 끝에 --를 붙여, 검증을 지난 값도 옵션·경로로 읽히지 않게 한다
 // (git 2.24 이상 — 더 오래된 git은 이 옵션을 사용법 오류로 거부하므로 그 실패는 요구 버전을
 // 담아 알린다, sinceUsageError). 분석 대상 .git 설정의 명령이 이 읽기 전용 질의에서 실행되면 안 된다
-// (DECISIONS D1): gitCommand가 filter 드라이버를 빈 명령으로 덮고 fsmonitor 훅·선택 잠금을 끄며, 빠진
+// (DECISIONS D1): gitOutput가 filter 드라이버를 빈 명령으로 덮고 fsmonitor 훅·선택 잠금을 끄며, 빠진
 // 객체를 받는 fetch를 막는다 — 부분 clone에서 revision의 트리가 로컬에 없으면 실패한다(partialCloneHint).
 // 여기서는 외부 diff·textconv를 끄고(--no-ext-diff --no-textconv), 서브모듈 안에서 git을 띄우지 않는다
 // (--ignore-submodules=dirty — 서브모듈 HEAD가 기록과 다르면 그 경로는 여전히 바뀐 파일이다).
@@ -41,14 +41,14 @@ func changedFilesSince(dir, rev string) ([]string, error) {
 	if err := checkSinceRevision(rev); err != nil {
 		return nil, err
 	}
-	cmd, err := gitCommand(dir, "-c", "diff.autoRefreshIndex=false", "diff", "--name-only", "--relative",
+	out, err := gitOutput(dir, nil, "-c", "diff.autoRefreshIndex=false", "diff", "--name-only", "--relative",
 		"--no-renames", "-z", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty",
 		"--end-of-options", rev, "--")
-	if err != nil {
+	var blocked *gitIsolationError
+	if errors.As(err, &blocked) {
 		return nil, fmt.Errorf("impact --since %s did not run git diff: %w; pass the changed files with --files instead",
 			rev, err)
 	}
-	out, err := cmd.Output()
 	if err != nil {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) && ee.ExitCode() == gitUsageExitCode {
@@ -60,7 +60,7 @@ func changedFilesSince(dir, rev string) ([]string, error) {
 		return nil, fmt.Errorf("git diff %s: %w — is %s a git worktree?", rev, err, dir)
 	}
 	var files []string
-	for _, l := range strings.Split(string(out), "\x00") {
+	for l := range strings.SplitSeq(string(out), "\x00") {
 		if l != "" {
 			files = append(files, l)
 		}

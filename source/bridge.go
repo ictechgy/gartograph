@@ -9,15 +9,18 @@
 package source
 
 import (
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/ictechgy/gartograph/graph"
 )
 
 // BridgeFactsDocument는 isthmus bridge-facts v1 문서다.
@@ -110,7 +113,7 @@ func scanCgo(root string) (cgoScan, error) {
 		if !strings.HasSuffix(path, ".go") {
 			return nil
 		}
-		return scanGoFile(path, &scan)
+		return scanGoFile(root, path, &scan)
 	})
 	if err != nil {
 		return scan, fmt.Errorf("scanning %s: %w", root, err)
@@ -119,24 +122,37 @@ func scanCgo(root string) (cgoScan, error) {
 }
 
 // scanGoFile은 파일 하나의 import "C"와 //export 지시자를 관측한다.
-// 정규 파일만 읽는다 — 분석 대상이 .go 이름으로 FIFO나 /dev/zero 링크를 두면 파서가 open에서
-// 영원히 막히거나 끝없이 읽는다. 읽지 않은 파일은 unparsed로 세어 limitation에 남기고(조용히
-// 빼면 그 파일의 cgo 사용이 "없음"으로 읽힌다), 읽은 소스가 아니므로 latest에도 넣지 않는다.
-// os.Stat가 링크를 따라가므로 정규 파일을 가리키는 링크는 지금처럼 읽는다.
-func scanGoFile(path string, scan *cgoScan) error {
-	info, err := os.Stat(path)
-	if err != nil {
-		return fmt.Errorf("stat %s: %w", path, err)
+// 정규 파일만 상한까지 읽는다 — 분석 대상이 .go 이름으로 FIFO나 /dev/zero 링크를 두면 파서가 open에서
+// 영원히 막히거나 끝없이 읽는다. root 밖을 가리키는 링크도 읽지 않는다(프로젝트의 소스가 아니다). 읽지 않은
+// 파일은 unparsed로 세어 limitation에 남기고(조용히 빼면 그 파일의 cgo 사용이 "없음"으로 읽힌다), 읽은
+// 소스가 아니므로 latest에도 넣지 않는다. 한 번 연 파일의 mtime과 내용만 쓴다 — 경로를 다시 열면 그 사이 대상이
+// 바뀔 수 있다.
+func scanGoFile(root, path string, scan *cgoScan) error {
+	resolved, err := filepath.EvalSymlinks(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		scan.unparsed++ // 끊어진 링크
+		return nil
 	}
-	if !info.Mode().IsRegular() {
+	if err != nil {
+		return fmt.Errorf("resolving symlinks in %s: %w", path, err)
+	}
+	if rel, err := filepath.Rel(root, resolved); err != nil || !filepath.IsLocal(rel) {
 		scan.unparsed++
 		return nil
 	}
-	if info.ModTime().After(scan.latest) {
-		scan.latest = info.ModTime()
+	src, modified, err := readBridgeSource(resolved)
+	if errors.Is(err, graph.ErrNotRegular) || errors.Is(err, graph.ErrTooLarge) {
+		scan.unparsed++
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("reading %s: %w", path, err)
+	}
+	if modified.After(scan.latest) {
+		scan.latest = modified
 	}
 	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
+	f, err := parser.ParseFile(fset, path, src, parser.ImportsOnly)
 	if err != nil {
 		scan.unparsed++
 		return nil
@@ -145,8 +161,25 @@ func scanGoFile(path string, scan *cgoScan) error {
 		return nil
 	}
 	scan.files++
-	scan.exports += countExports(fset, path)
+	scan.exports += countExports(fset, path, src)
 	return nil
+}
+
+// maxBridgeSource는 bridges가 Go 파일 하나에서 읽는 상한이다.
+const maxBridgeSource = 16 << 20
+
+// readBridgeSource는 정규 파일을 한 번 열어 내용과 mtime을 함께 읽는다.
+func readBridgeSource(path string) ([]byte, time.Time, error) {
+	f, info, err := graph.OpenRegular(path)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	defer f.Close()
+	src, err := io.ReadAll(io.LimitReader(f, maxBridgeSource+1))
+	if err == nil && len(src) > maxBridgeSource {
+		err = graph.ErrTooLarge
+	}
+	return src, info.ModTime(), err
 }
 
 // importsC는 파일이 C pseudo-package를 import하는지 본다.
@@ -161,8 +194,8 @@ func importsC(f *ast.File) bool {
 
 // countExports는 파일 안의 //export 지시자 수를 센다.
 // ImportsOnly 파싱은 선두부 이후를 버리므로 주석까지 다시 읽는다.
-func countExports(fset *token.FileSet, path string) int {
-	f, err := parser.ParseFile(fset, path, nil, parser.ParseComments)
+func countExports(fset *token.FileSet, path string, src []byte) int {
+	f, err := parser.ParseFile(fset, path, src, parser.ParseComments)
 	if err != nil {
 		return 0
 	}

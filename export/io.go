@@ -5,7 +5,6 @@ package export
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 
 	"github.com/ictechgy/gartograph/graph"
 )
@@ -20,11 +19,14 @@ func SaveFile(d *graph.Document, path string) error {
 	return WriteFile(path, data)
 }
 
+// maxDocumentFile은 --graph 문서에서 읽는 상한이다. 큰 모노레포의 심볼 문서도 수십 MiB라 넉넉하다.
+const maxDocumentFile = 512 << 20
+
 // LoadFile은 JSON 파일에서 Document를 읽는다.
 // 더 새로운 버전의 문서는 거부한다 — 모르는 필드가 있는 문서를 읽으면
 // 조용히 정보를 잃어 오독된다.
 func LoadFile(path string) (*graph.Document, error) {
-	data, err := os.ReadFile(path)
+	data, err := graph.ReadRegularFile(path, maxDocumentFile)
 	if err != nil {
 		return nil, fmt.Errorf("reading %s: %w", path, err)
 	}

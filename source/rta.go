@@ -163,15 +163,23 @@ func (n rtaNamer) name(fn *ssa.Function) (string, bool) {
 	return "", false
 }
 
-// callees는 호출 그래프 노드의 피호출 정점 ID를 돌려준다.
+// callees는 호출 그래프 노드의 피호출 정점 ID를 돌려준다. 클로저는 정점이 없어 이름을 붙일 수 없다 — 버리면
+// 클로저 안에서만 불리는 함수를 판정은 살리고 explain은 "no path"라 하므로, 이름 없는 구간을 지나 처음 만나는
+// 이름 있는 함수까지 잇는다.
 func (n rtaNamer) callees(node *callgraph.Node) []string {
 	var out []string
-	for _, e := range node.Out {
-		if e.Callee == nil {
-			continue
-		}
-		if to, ok := n.name(e.Callee.Func); ok {
-			out = append(out, to)
+	seen := map[*callgraph.Node]bool{node: true}
+	for queue := []*callgraph.Node{node}; len(queue) > 0; queue = queue[1:] {
+		for _, e := range queue[0].Out {
+			if e.Callee == nil || seen[e.Callee] {
+				continue
+			}
+			seen[e.Callee] = true
+			if to, ok := n.name(e.Callee.Func); ok {
+				out = append(out, to)
+			} else {
+				queue = append(queue, e.Callee)
+			}
 		}
 	}
 	return out

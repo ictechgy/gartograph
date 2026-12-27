@@ -64,7 +64,7 @@ is their union. `--max` caps reported candidates (including seeds), not graph
 harvesting or traversal work. `preparationMillis` measures source acquisition;
 `analysisMillis` includes materialization and both harvests/traversals. Source
 capture is limited to 20,000 files and 128 MiB per side; exceeding it is an error.
-There is no harvest time or memory budget. Symlinks, submodules, external local
+Package loading stops after 15 minutes; there is no memory budget. Symlinks, submodules, external local
 module replacements require explicit source preparation and produce an error.
 Patch loading fixes `GOENV=off`, empty `GOFLAGS`, `GO111MODULE=on` and
 `GOPACKAGESDRIVER=off`; inherited or persisted overlays, modfiles and other build
@@ -486,7 +486,10 @@ of those alongside the SARIF upload. Each `artifactLocation.uri` is the file's p
 percent-encoded per segment (RFC 3986), with `"uriBaseId": "%SRCROOT%"`;
 `run.originalUriBaseIds` describes `%SRCROOT%` without an absolute path, so
 an uploaded log carries no local path. A result whose file is not under the
-module root has no `physicalLocation` and says so in its message. GitHub
+module root has no `physicalLocation` and says so in its message.
+`startColumn` counts UTF-16 code units (the SARIF default); when
+the source file cannot be read, as with a saved document on another machine, it
+stays the byte column of the graph document. GitHub
 code scanning reads relative URIs against the repository root, so when
 `go.mod` sits in a subdirectory, prefix the URIs before uploading:
 
@@ -499,11 +502,26 @@ gartograph rules --dir svc --format sarif |
 ## Security
 
 gartograph starts two external programs: the `go` command, through
-`golang.org/x/tools/go/packages`, to load packages for every harvest; and `git`,
-only for `impact --since` (`git diff`) and for the `revision` of a traversal
-document (`reach`, `impact --format language-traversal`) without `--revision`
-or `--graph` (`git ls-files`, `git status`, `git rev-parse`). It runs the first
-`git` on `PATH`.
+`golang.org/x/tools/go/packages`, to load packages for every harvest, and as
+`go env` in `unused-deps` (`go env GOWORK` in the analyzed directory, `go env
+GOMODCACHE` in the system temporary directory); and `git`, only for:
+
+- `impact --since`: `git diff`, and `git config` to explain a failure in a
+  partial clone;
+- `impact --base/--head` (and the MCP `base`/`head` arguments): `git rev-parse`,
+  `git ls-tree`, `git cat-file --batch`, `git ls-files`, and `git config`;
+- the `revision` of a traversal document (`reach`, `impact --format
+  language-traversal`) without `--revision` or `--graph`: `git ls-files`,
+  `git status`, `git rev-parse`.
+
+It runs the first `git` on `PATH`. A git command that runs longer than 5
+minutes, a `go env` longer than 1 minute, or a package load longer than 15
+minutes is stopped (SIGTERM first, then killed), and the output of `git`,
+`go env` and `go list` (128 MiB) is capped; both are errors, never a partial
+answer. The `go list` cap and the package load limit each cover the whole load,
+not one command. `go/packages` reads `go list` itself and offers no cap, so
+gartograph first runs the same `go list` queries only to measure their output.
+`GOPACKAGESDRIVER` is always `off`: a driver from the environment or `PATH` is not run.
 
 Every one of those git calls keeps the analyzed repository's git configuration
 from running commands:
@@ -521,16 +539,25 @@ from running commands:
 - It never starts git inside a submodule: `git diff` gets
   `--ignore-submodules=dirty`, and `git status` does not run at all when the
   index has a submodule (`--ignore-submodules=all` otherwise).
-- It lets git fetch nothing (`GIT_NO_LAZY_FETCH=1` and an empty
-  `GIT_ALLOW_PROTOCOL`). In a partial clone, git otherwise starts `git fetch`
+- It lets git fetch nothing (`GIT_NO_LAZY_FETCH=1`, an empty
+  `GIT_ALLOW_PROTOCOL`, and `-c protocol.allow=never`). In a partial clone, git otherwise starts `git fetch`
   for an object a call needs but the clone lacks, and that fetch runs the
   transport commands the repository configures (`remote.<name>.uploadpack`,
   `core.sshCommand`, credential helpers). The empty protocol list stops every
   transport, also on git older than 2.44, which ignores `GIT_NO_LAZY_FETCH`.
+- It drops every inherited `GIT_*` environment variable. `GIT_DIR`,
+  `GIT_WORK_TREE`, and `GIT_INDEX_FILE`, which git sets for hooks, would
+  otherwise win over `--dir` and answer from another repository or index. This
+  also drops configuration passed through `GIT_CONFIG_COUNT`,
+  `GIT_CONFIG_PARAMETERS`, or `GIT_CONFIG_GLOBAL`: put a needed
+  `safe.directory` in your own git configuration file.
+- `impact --base/--head` refuses a git configuration whose `include` or
+  `includeIf` path is standard input, a device, or a pipe: it would swallow the
+  object IDs gartograph sends to `git cat-file --batch`.
 - When the drivers cannot be listed, or a driver name contains `=` or a control
   character (git's `-c` splits at the first `=`, so such a driver cannot be
   overridden), no other git command runs: `impact --since` exits 2 with the
-  cause and points to `--files`; a traversal document omits `revision` (with a
+  cause and points to `--files`, and `impact --base/--head` exits 2; a traversal document omits `revision` (with a
   `revision-unverified:` limitation for the driver name).
 
 What this changes:
@@ -572,14 +599,26 @@ Go toolchain:
 - A `GOTOOLCHAIN` set in the environment (`auto`, `local`, `go1.N.M`, …) is
   passed through unchanged. A value saved with `go env -w GOTOOLCHAIN=…` does
   not apply: the environment variable gartograph sets takes precedence over it,
-  and gartograph does not run `go env` in the analyzed module to read it.
+  and gartograph does not run `go env` to read it. (`unused-deps` does run
+  `go env GOWORK` in the analyzed directory, under the same
+  `GOTOOLCHAIN=local` default.)
 
 Module downloads are unchanged: the go command still fetches the modules the
 analyzed `go.mod` requires that are missing from the module cache, through
 `GOPROXY`, and checks them against `go.sum`. Set `GOPROXY=off` to keep a harvest
 offline.
 
-A harvest has no overall time or memory budget. Declarations that each use the
+Files named by an argument or by the analyzed project — `--graph`,
+`--baseline`, `--wrappers`, `--roots-from FILE`, the documents of `diff`,
+`go.mod` — must be regular files, or symlinks to one. A device, a named pipe, or
+shell process substitution (`--graph <(…)`) is an error instead of an endless
+read; write a temporary file first, or use `--roots-from -` for standard input.
+Graph documents are read up to 512 MiB and the others up to 16 MiB. `bridges`
+does not read a `.go` link that leads outside the project, a non-regular file,
+or a file over 16 MiB; it counts them in `unparsed-sources:`.
+
+Apart from the 15-minute limit on package loading, a harvest has no overall time
+or memory budget. Declarations that each use the
 previous one twice — nested aliases (`type A1 = struct{ a, b A0 }`,
 `type F1 = func(F0, F0)`) and union constraints
 (`type U1 interface{ U0 | U0 }`) — no longer make gartograph's own spelling
@@ -696,12 +735,26 @@ timeout, `ulimit`, or a container.
   a cgo `//export Name` function and a `//go:wasmexport name` function (the
   export name may differ from the function name). A `//go:linkname local
   importpath.name` pair whose two sides are both package-level module
-  symbols is tied by candidate `references` edges in both directions, and
-  the side with a function body becomes a root (RTA stops at the bodyless
-  declaration). A one-argument `//go:linkname name` or a function body
+  symbols is tied by one candidate `references` edge, from the bodyless
+  declaration to the body the linker supplies (the body does not depend on the
+  declaration), and the side with a function body becomes a root (RTA stops at
+  the bodyless declaration). A one-argument `//go:linkname name` or a function body
   pushed to a name outside the module is a root as well. Only directives
   that cannot be tied to a package-level module symbol (method targets,
   unknown names) are counted in `limitations`.
+- Module functions and variables that a Go assembly file (`.s`) of a harvested
+  package names are kept alive too: no Go code shows that use. An assembly file
+  that cannot be read is counted in `limitations`, and so are assembly calls and
+  jumps whose target is not one symbol: a register, memory (`CALL (R0)`), or an
+  unknown name. A macro defined in the file, or in a header it includes from the
+  package (the package directory first, even for a name the toolchain also has),
+  is expanded where it is used, so a macro nobody uses keeps nothing alive; one
+  that cannot be expanded, and a header that cannot be read or that includes itself
+  without end, are counted the same
+  way. The file is read from top to bottom as the assembler does: a macro applies
+  from its `#define` to its `#undef`, a header is read where it is included, and
+  both branches of an `#ifdef` whose flag the file does not decide are kept. Names follow the assembler's rules (`·` and `∕` are letters, an empty macro
+  argument leaves the parameter name in place), and string literals name nothing.
 - `limitations` is counted per run (omitted external imports/references,
   `reflect` use, unresolved `//go:linkname`, packages without type info) — absent
   means nothing to report, not a boilerplate warning. Omitted references count
@@ -826,7 +879,7 @@ pgx, the Kubernetes modules we measured, and this repository is under 400
 bytes), but declarations that each use the previous one twice double a
 spelling at every level (`type A1 = struct{ a, b A0 }`,
 `type A2 = struct{ a, b A1 }`, …). Past the cap, a `fields`, `methods`,
-`typeSet`, or `satisfies` entry spells it as its first 256 bytes, `…sha256:`,
+`typeSet`, `promoted`, `methodSet`, `pointeeMethods`, `satisfies`, or `signature` entry spells it as its first 256 bytes, `…sha256:`,
 and a hex SHA-256 of its structure: equal types still give equal entries and
 different types different ones, so `diff` compares them as before. Field names
 (`name:`) and method names stay in front. A union element and an anonymous
@@ -836,11 +889,58 @@ entry counts the entries that carry an abbreviation, and
 `--type-edges members` treats an abbreviated field type as naming any type,
 since the rest may lie past the prefix.
 
+Five document markers tell "harvested, and absent" from "an older document that
+did not record it":
+
+- `apiShapes: true`: type vertices carry `struct` (an empty struct has no
+  `fields` to show it), `embedded` (which `fields` are embedded), and
+  `promoted` (the exported fields and methods its embedded fields promote;
+  `(*) ` marks a method only `*T` has), every type other than an interface
+  carries `methodSet` (its exported methods, declared or promoted, in the same
+  form), methods carry `pointerReceiver`, and
+  declarations carry `signature`, their canonical type without parameter names.
+  `diff` uses them to report `func F(int)` → `func F(string)`, an unembedded
+  field (`struct{ Base }` → `struct{ Base Base }`), exported methods and
+  promoted fields a type lost (`struct{ error }` → `struct{}`, or an embedded
+  method hidden by one declared on `*T`; an embedded method replaced by the same
+  declared one is compatible, at type level too), a value
+  receiver that became a pointer receiver, and changes of an empty struct as
+  breaking. Inside a type's text, an embedded field of an unnamed
+  struct is marked `(embedded) ` and an unexported field with its package,
+  `(package m/p) x int`, since the same name in two packages is two fields. When only one of the two documents has the marker, `diff`
+  says in a note what it could not compare.
+- `aliasShapes: true`: an alias vertex carries `alias: true` and the shape of the
+  type it names (`struct` with its `fields`, `interface` with its `methods` and
+  `typeSet`, or `underlying`, such as `[]int`), and a pointer to a named struct
+  (`type T = *inner`) carries `underlying: "*struct"` and the fields selectable
+  through it in `promoted`. With `type T = inner`, an unexported `inner` that loses
+  an exported field or turns from a struct into an interface breaks users of `T`,
+  and `diff` reports it. When only one document has the marker, `diff` compares the
+  vertices whose shape both documents recorded (documents without the marker may
+  still record an alias of an interface), leaves the others out, and says so in a note.
+- `pointeeShapes: true`: a vertex whose type is a pointer carries `pointee` when its
+  text does not say what it points to: the pointer behind an alias (`type T = inner`
+  with `type inner *struct{ X int }`) or the methods and type elements of a named
+  interface it points to. `diff` treats its absence in an older document as unknown.
+  A defined pointer type (`type T *elem`, or an alias of one) also carries
+  `pointeeMethods`, the methods callable as `(*t).M()` in the form of `methodSet`;
+  it is `[]` when there are none, so its absence means the document did not record it.
+- `fieldTypeRefs: true`: field vertices carry `typeRefs`, the module types their
+  declaration names, including the symbols an array length uses
+  (`[len(Row{})]byte`). `--type-edges members` follows these; for an older document
+  it infers them from the text of `fields` and says so in a
+  `field-types-inferred:` limitation.
+- `packageOwnership: true`: `external` is complete, so rules match an external
+  nested module by its full import path even when that path starts with the
+  document's `module`.
+
 `dispatchEvidence: true` (symbol-level harvests) marks documents whose edges
 carry `candidate: true` when no site of the relation is compiler-resolved: every
 site is an interface-dispatch (CHA) fan-out to a possible implementation, or a
 `//go:linkname` binding from a bodyless declaration to the body the linker
-supplies (one direction only — the body does not depend on the declaration). A
+supplies (one direction only — the body does not depend on the declaration), or
+a type that only may implement the interface (a generic type whose match depends
+on its type arguments). A
 relation with at least one compiler-resolved site stays unmarked. Traversal
 documents grade evidence from it; older saved documents lack the marker and are
 not graded.
@@ -979,7 +1079,12 @@ placeholder where a relation name belongs (`%s`, `{}`, `?`, `$1`, `:name`,
 and the count goes to its own `unjoined-dynamic-relations:` limitation next to
 the table-valued function operands. A placeholder inside a quoted identifier
 or after a name prefix is not recognized: `"%s"` is read as the relation
-`%s`, `log_%s` as `log_`.
+`%s`, `log_%s` as `log_`. Whether a backslash escapes a quote depends on the
+database; when the two readings of a literal differ, only the relations common
+to both are reported, and a limitation counts such literals.
+
+`schema` takes `--tags`, `--goos`, and `--goarch` like the harvest commands, and
+counts files that build constraints excluded in `unparsed-sources:`.
 
 `reach` (direction `dependencies`) and `impact --format language-traversal`
 (direction `dependents`) write an isthmus
@@ -1022,9 +1127,9 @@ row types behind every field through its receiver (`/api/health` → the `users`
 columns), and in reverse a field type spread to every method of its container.
 `members` moves each field-declaration edge `T → X` (references/signature, not
 from the type-parameter header) to the vertices of the fields whose type names
-`X` in the type's field list (`fields`, canonical types: `a, b *X`, `m map[K]X`,
-`Box[X]`, `struct{ x X }`; a field type abbreviated past the spelling cap counts
-as naming any `X`), so `T.f → X`: reaching `T` no longer reaches `X`;
+`X` (`typeRefs`: `a, b *X`, `m map[K]X`, `Box[X]`, `struct{ x X }`; in a document
+without `fieldTypeRefs`, the text of `fields`, where a type abbreviated past the
+spelling cap counts as naming any `X`), so `T.f → X`: reaching `T` no longer reaches `X`;
 code that reads `f` still does. Code that reads a field of an unreached struct
 now reaches the field's type, which `all` missed. Both directions stay
 one plain graph, so `depth = via depth + 1` and the roots-inclusion rule of the
@@ -1060,7 +1165,8 @@ recognized by type (package path, receiver type, name), not by name:
 Router values are followed flow-insensitively through variables, struct fields,
 function parameters/results and chi `Route`/`Group` callbacks. A registration
 whose router cannot be traced to a constructor (a `Register(g *gin.RouterGroup)`
-called only from outside the module) is emitted with `pathAnchor: "base"` and a
+called only from outside the module, or a router that escapes through a call
+gartograph does not model) is emitted with `pathAnchor: "base"` and a
 `templateSuffixes`-scoped `unresolved-route-prefix:` limitation. A non-constant
 path is a `dynamic` fact plus `route-coverage:`; a non-constant method (chi
 `Method`, gin/echo `Match`) emits no fact and a `route-coverage:` limitation
@@ -1204,8 +1310,9 @@ vector); `path.Join` cleans its arguments the same way and a leading value is a
 not counted as an unresolved base (no base expression was joined). resty path
 params are resolved per receiving client: `{name}` becomes `{}` when a
 `SetPathParam(s)` on that client or its requests sets it (resty path-escapes the
-value, one segment; an escaped key wins over raw keys, as in `parseRequestURL`),
-a raw param (`SetRawPathParam(s)`) may contain `/` and makes the call dynamic, a
+value, one segment), a raw param (`SetRawPathParam(s)`) may contain `/` and makes
+the call dynamic, also when the same key has an escaped setting (the analysis
+ignores call order, so it takes the reading that claims less), a
 client with no path params sends `{name}` literally (`%7Bname%7D`), and an
 untraceable client leaves `{name}` as `{}` (a literal would risk a false
 `route-call-without-decl` error). Several base URLs for one client give one fact
@@ -1242,7 +1349,7 @@ request's `URL`/`Method`), `http-wrapper-unresolved:`,
 `http-wrapper-undeclared:` (functions that pass a parameter as the URL head or
 method) and `missing-route-usrs:`. No `limitationScopes` are emitted.
 
-The shared `url-compose` vectors (isthmus 3a45450) pass 63/63 cases for this
+The shared `url-compose` vectors (isthmus c76e105, `conformance.lock`) pass 63/63 cases for this
 producer, 22 of them the `producer:gartograph` Go joins (`dio-concat` runs as
 plain concatenation — its cases do not use dio's `//` or dot handling; Spring,
 Rust and Python cases belong to other producers). `experiments/client-oracle` (a separate
@@ -1277,6 +1384,11 @@ same document — under `--level package`, `gartograph_rules` carries the same
 document. The server keeps no baseline, so `baselined` and `staleBaseline`
 never appear. A malformed argument (`{"retainPublic": "true"}`) is an
 `isError` result that names it, not an answer built from the default.
+
+A request line over 8 MiB is answered with a `-32600` error and the server goes
+on with the next line; when it can no longer write to stdout it exits 2.
+`initialize` accepts protocol versions 2025-11-25, 2025-06-18, 2025-03-26, and
+2024-11-05, and answers any other version with the newest of them.
 
 `--config FILE` names the rules file of `gartograph_rules`,
 `gartograph_metrics`, and `gartograph_mapping`, and its `exclude` sets the

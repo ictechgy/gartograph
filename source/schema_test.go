@@ -3,9 +3,6 @@
 package source
 
 import (
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"sort"
 	"strings"
 	"testing"
@@ -334,86 +331,6 @@ func TestStructTagGet(t *testing.T) {
 	}
 }
 
-// parseExpr는 타입 표현 테스트용으로 Go 식 하나를 파싱한다.
-func parseExpr(t *testing.T, src string) ast.Expr {
-	t.Helper()
-	expr, err := parser.ParseExpr(src)
-	if err != nil {
-		t.Fatalf("ParseExpr(%q): %v", src, err)
-	}
-	return expr
-}
-
-// TestModelTypeName은 모델 인자 포장 벗기기를 검증한다.
-func TestModelTypeName(t *testing.T) {
-	cases := []struct {
-		src  string
-		want string
-	}{
-		{"&T{}", "T"},
-		{"&[]T{}", "T"},
-		{"new(T)", "T"},
-		{"[]*T{}", "T"},
-		{"&pkg.T{}", ""}, // 다른 패키지 타입은 로컬 TableName과 묶이지 않는다
-		{"f(T)", ""},     // new가 아닌 호출
-		{"new()", ""},    // 인자 없음
-		{"*T{}", ""},     // 단항 포장만 벗긴다 — CompositeLit 안의 *T는 typeExprName이 읽는다
-		{"-x", ""},       // &가 아닌 단항
-		{"x", ""},        // 값 식별자는 모델이 아니다
-	}
-	for _, tc := range cases {
-		if got := modelTypeName(parseExpr(t, tc.src)); got != tc.want {
-			t.Fatalf("modelTypeName(%q) = %q, want %q", tc.src, got, tc.want)
-		}
-	}
-}
-
-// TestReceiverTypeName은 수신자 타입 이름 읽기를 검증한다.
-func TestReceiverTypeName(t *testing.T) {
-	if got := receiverTypeName(parseExpr(t, "*T")); got != "T" {
-		t.Fatalf("star receiver = %q, want T", got)
-	}
-	if got := receiverTypeName(parseExpr(t, "T")); got != "T" {
-		t.Fatalf("value receiver = %q, want T", got)
-	}
-	if got := receiverTypeName(parseExpr(t, "pkg.T")); got != "" {
-		t.Fatalf("qualified receiver = %q, want empty", got)
-	}
-}
-
-// TestSingleStringReturn은 리터럴 반환 몸체 판정을 검증한다.
-func TestSingleStringReturn(t *testing.T) {
-	parseBody := func(src string) *ast.BlockStmt {
-		t.Helper()
-		f, err := parser.ParseFile(token.NewFileSet(), "x.go",
-			"package x\nfunc f() string {"+src+"}", 0)
-		if err != nil {
-			t.Fatalf("parse: %v", err)
-		}
-		var body *ast.BlockStmt
-		ast.Inspect(f, func(n ast.Node) bool {
-			if decl, ok := n.(*ast.FuncDecl); ok {
-				body = decl.Body
-			}
-			return body == nil
-		})
-		return body
-	}
-	lit, ok := singleStringReturn(parseBody(`return "users"`))
-	if !ok || lit.Value != `"users"` {
-		t.Fatal("single string return must be detected")
-	}
-	if _, ok := singleStringReturn(parseBody(`return "a"; return "b"`)); ok {
-		t.Fatal("two statements must be rejected")
-	}
-	if _, ok := singleStringReturn(parseBody(`return 42`)); ok {
-		t.Fatal("non-string literal must be rejected")
-	}
-	if _, ok := singleStringReturn(parseBody(`return name`)); ok {
-		t.Fatal("non-literal return must be rejected")
-	}
-}
-
 // TestSchemaFactsTags는 struct 태그와 TableName 바인딩의 귀속을 검증한다.
 func TestSchemaFactsTags(t *testing.T) {
 	dir := testutil.WriteModule(t, map[string]string{
@@ -473,11 +390,13 @@ var db *sql.DB
 
 type store struct{}
 
+var orders = "orders"
+
 func (store) Query(q string) {} // DB가 아닌 같은 이름의 메서드
 
 func main() {
 	db.Query("SELECT * FROM users")
-	db.Query("SELECT * FROM " + "orders")
+	db.Query("SELECT * FROM " + orders)
 	var s store
 	s.Query("SELECT * FROM fake_table")
 }
@@ -504,7 +423,7 @@ func main() {
 	if !relations["fake_table"] {
 		t.Fatal("literal scan is receiver-independent")
 	}
-	// `"..." + "..."` 연결은 리터럴이 아니므로 동적 사실로 보존된다.
+	// 변수를 이어 붙인 문자열은 상수가 아니므로 동적 사실로 보존된다.
 	if len(dynamics) != 1 || !strings.Contains(dynamics[0], "+") {
 		t.Fatalf("dynamics = %v, want one concatenated expr", dynamics)
 	}

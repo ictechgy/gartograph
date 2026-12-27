@@ -42,15 +42,23 @@ type valueIndex struct {
 	// unknown은 값을 추적하지 않는 쓰기(주소 꺼냄, ++, +=, range, url.URL 필드 쓰기, 이름 있는 결과)가 있는 변수다.
 	unknown map[types.Object]bool
 	params  map[types.Object]bool
-	// fields는 모듈 struct 필드 → 정점 ID다(baseRef).
-	fields map[*types.Var]string
-	ids    symbolIDs
+	// fields는 모듈 struct 필드 → (소유 타입 → 정점 ID)다(baseRef). `type Z A`는 A와 필드 객체를 공유하므로 필드만으로는
+	// 어느 타입의 설정인지 알 수 없다.
+	fields map[*types.Var]map[*types.TypeName]string
+	// bodies는 모듈 함수의 본문이다(본문 없는 선언은 없다).
+	bodies map[*types.Func]funcBody
+	// curried는 함수 리터럴 하나만 돌려주는 모듈 함수와 그 리터럴이다.
+	curried map[*types.Func]assignedValue
+	// requestRewrites는 `req.URL`을 꺼낸 뒤 그 별칭이나 도우미로 고친 자리다.
+	requestRewrites map[token.Pos]bool
+	ids             symbolIDs
 }
 
 // newValueIndex는 패키지들의 대입을 색인한다.
 func newValueIndex(pkgs []*packages.Package, ids symbolIDs) *valueIndex {
 	idx := &valueIndex{assigns: map[types.Object][]assignedValue{}, unknown: map[types.Object]bool{},
-		params: map[types.Object]bool{}, fields: map[*types.Var]string{}, ids: ids}
+		params: map[types.Object]bool{}, fields: map[*types.Var]map[*types.TypeName]string{},
+		bodies: map[*types.Func]funcBody{}, curried: map[*types.Func]assignedValue{}, requestRewrites: map[token.Pos]bool{}, ids: ids}
 	for _, p := range pkgs {
 		if p.TypesInfo == nil {
 			continue
@@ -63,6 +71,7 @@ func newValueIndex(pkgs []*packages.Package, ids symbolIDs) *valueIndex {
 			})
 		}
 	}
+	idx.indexReferences(pkgs)
 	return idx
 }
 
@@ -71,7 +80,7 @@ func (idx *valueIndex) indexFields(p *packages.Package) {
 	scope := p.Types.Scope()
 	for _, name := range scope.Names() {
 		tn, ok := scope.Lookup(name).(*types.TypeName)
-		if !ok {
+		if !ok || tn.IsAlias() {
 			continue
 		}
 		st, ok := tn.Type().Underlying().(*types.Struct)
@@ -79,7 +88,12 @@ func (idx *valueIndex) indexFields(p *packages.Package) {
 			continue
 		}
 		for i := 0; i < st.NumFields(); i++ {
-			idx.fields[st.Field(i)] = fieldID(tn, st.Field(i))
+			owners := idx.fields[st.Field(i)]
+			if owners == nil {
+				owners = map[*types.TypeName]string{}
+				idx.fields[st.Field(i)] = owners
+			}
+			owners[tn] = fieldID(tn, st.Field(i))
 		}
 	}
 }
@@ -106,6 +120,14 @@ func (idx *valueIndex) observe(p *packages.Package, n ast.Node) {
 		idx.markParams(info, node.Results, false)
 	case *ast.FuncDecl:
 		idx.markParams(info, node.Recv, true)
+		if fn, ok := info.Defs[node.Name].(*types.Func); ok && node.Body != nil {
+			idx.bodies[fn] = funcBody{body: node.Body, pkg: p}
+			if returns := functionReturns(node.Body); len(returns) == 1 && len(returns[0].Results) == 1 {
+				if lit, ok := unparen(returns[0].Results[0]).(*ast.FuncLit); ok {
+					idx.curried[fn] = assignedValue{expr: lit, index: -1, pkg: p}
+				}
+			}
+		}
 	}
 }
 
@@ -441,13 +463,24 @@ func exportedPackageVar(v *types.Var) bool {
 	return v.Exported() && v.Pkg().Name() != "main"
 }
 
-// varRef는 패키지 변수·필드의 정점 ID다(지역 변수는 빈 문자열).
+// fieldRef는 필드 선택의 정점 ID다. 필드를 담은 struct의 실제 타입으로 찾고, 그 타입을 모르면 비운다 — 다른 클라이언트의
+// 설정을 가리키는 baseRef보다 없는 편이 낫다.
+func (idx *valueIndex) fieldRef(s *types.Selection, v *types.Var) string {
+	owner := types.Unalias(selectionFieldOwner(s))
+	if ptr, ok := owner.(*types.Pointer); ok {
+		owner = types.Unalias(ptr.Elem())
+	}
+	named, ok := owner.(*types.Named)
+	if !ok {
+		return ""
+	}
+	return idx.fields[v.Origin()][named.Origin().Obj()]
+}
+
+// varRef는 패키지 변수의 정점 ID다(지역 변수·필드는 빈 문자열 — 필드는 선택식의 소유 타입이 있어야 정해진다).
 func (idx *valueIndex) varRef(v *types.Var) string {
 	if v.IsField() {
-		if id, ok := idx.fields[v]; ok {
-			return id
-		}
-		return idx.fields[v.Origin()]
+		return ""
 	}
 	if v.Pkg() != nil && v.Parent() == v.Pkg().Scope() {
 		return idx.ids.objectVertexID(v)
@@ -460,7 +493,7 @@ func (e *urlEval) expandSelector(t evalTask, sel *ast.SelectorExpr) {
 	info := t.pkg.TypesInfo
 	if s := info.Selections[sel]; s != nil {
 		if v, ok := s.Obj().(*types.Var); ok && s.Kind() == types.FieldVal {
-			e.leaf(t.node, urlPart{kind: partValue, ref: e.idx.varRef(v)})
+			e.leaf(t.node, urlPart{kind: partValue, ref: e.idx.fieldRef(s, v)})
 			return
 		}
 		e.leaf(t.node, valuePart())
@@ -473,38 +506,43 @@ func (e *urlEval) expandSelector(t evalTask, sel *ast.SelectorExpr) {
 func (e *urlEval) expandCall(t evalTask, call *ast.CallExpr) {
 	info := t.pkg.TypesInfo
 	if tv, ok := info.Types[call.Fun]; ok && tv.IsType() && len(call.Args) == 1 && t.index < 0 {
+		if !keepsText(info.TypeOf(call.Args[0]), tv.Type) {
+			// `string(r)`은 문자 하나를 만든다 — 숫자 표기가 아니다.
+			e.leaf(t.node, valuePart())
+			return
+		}
 		e.children(t, opConcat, call.Args[0])
 		return
 	}
-	fn := calleeFunc(info, call)
-	if fn == nil || call.Ellipsis.IsValid() {
+	target := e.idx.resolveCall(info, call)
+	if target.fn == nil || target.tuple || call.Ellipsis.IsValid() {
 		e.leaf(t.node, valuePart())
 		return
 	}
-	key := funcKey(fn)
+	key := funcKey(target.fn)
 	if !tupleResultAllowed(key, t.index) {
 		e.leaf(t.node, valuePart())
 		return
 	}
-	recv := receiverExpr(call)
+	recv, args := target.recv, target.args
 	switch key {
 	case "fmt..Sprintf":
-		e.expandSprintf(t, call)
+		e.expandSprintf(t, args)
 	case "net/url..Parse", "net/url..ParseRequestURI":
-		e.children(t, opConcat, call.Args[0])
+		e.children(t, opConcat, args[0])
 	case "net/url.URL.String":
 		e.children(t, opConcat, recv)
 	case "net/url..JoinPath":
-		e.children(t, opJoinPath, call.Args...)
+		e.children(t, opJoinPath, args...)
 	case "net/url.URL.JoinPath":
-		e.children(t, opJoinPath, append([]ast.Expr{recv}, call.Args...)...)
+		e.children(t, opJoinPath, append([]ast.Expr{recv}, args...)...)
 	case "net/url.URL.ResolveReference", "net/url.URL.Parse":
-		e.children(t, opResolve, recv, call.Args[0])
+		e.children(t, opResolve, recv, args[0])
 	case "path..Join":
-		e.children(t, opPathJoin, call.Args...)
+		e.children(t, opPathJoin, args...)
 	case "strings..TrimSuffix", "strings..TrimRight":
-		if cut, ok := constantString(info, call.Args[1]); ok && cut == "/" {
-			e.children(t, opTrimSlash, call.Args[0])
+		if cut, ok := constantString(info, args[1]); ok && cut == "/" {
+			e.children(t, opTrimSlash, args[0])
 			e.nodes[t.node].trimAll = key == "strings..TrimRight"
 			return
 		}
@@ -527,12 +565,21 @@ func tupleResultAllowed(key string, index int) bool {
 	return false
 }
 
-// receiverExpr는 메서드 호출의 리시버 식이다(아니면 nil).
-func receiverExpr(call *ast.CallExpr) ast.Expr {
-	if sel, ok := unparen(call.Fun).(*ast.SelectorExpr); ok {
-		return sel.X
+// keepsText는 변환이 문자열의 내용을 그대로 두는지 본다: 문자열·[]byte·[]rune 사이의 변환과 밑 타입이 같은 변환이다.
+func keepsText(from, to types.Type) bool {
+	if from == nil || to == nil {
+		return false
 	}
-	return nil
+	return (isTextType(from) && isTextType(to)) || types.Identical(from.Underlying(), to.Underlying())
+}
+
+// isTextType은 문자열이나 문자열로 바꿀 수 있는 슬라이스인지 본다.
+func isTextType(t types.Type) bool {
+	if isStringType(t) {
+		return true
+	}
+	slice, ok := t.Underlying().(*types.Slice)
+	return ok && isTextUnit(slice.Elem())
 }
 
 // expandURLLiteral은 url.URL{Scheme, Host, Path} 리터럴을 펼친다. Opaque·RawPath는 풀지 않는다.
@@ -572,15 +619,15 @@ func (e *urlEval) expandURLLiteral(t evalTask, lit *ast.CompositeLit) {
 
 // expandSprintf는 상수 형식의 fmt.Sprintf를 조각으로 푼다. %s·%v는 인자를 펼치고, 그 밖의 동사와
 // 폭·정밀도가 붙은 동사는 값이다. 인자 번호 지정(%[1]s)·`*`는 풀지 않는다.
-func (e *urlEval) expandSprintf(t evalTask, call *ast.CallExpr) {
+func (e *urlEval) expandSprintf(t evalTask, args []ast.Expr) {
 	info := t.pkg.TypesInfo
-	format, ok := constantString(info, call.Args[0])
+	format, ok := constantString(info, args[0])
 	if !ok {
 		e.leaf(t.node, valuePart())
 		return
 	}
 	pieces, ok := parseFormat(format)
-	if !ok || countVerbs(pieces) != len(call.Args)-1 {
+	if !ok || countVerbs(pieces) != len(args)-1 {
 		e.leaf(t.node, valuePart())
 		return
 	}
@@ -594,7 +641,7 @@ func (e *urlEval) expandSprintf(t evalTask, call *ast.CallExpr) {
 			e.literal(id, piece.text, t.mode)
 			continue
 		}
-		e.formatArg(t, id, piece, call.Args[arg])
+		e.formatArg(t, id, piece, args[arg])
 		arg++
 	}
 	e.nodes[t.node].op = opConcat
@@ -604,6 +651,11 @@ func (e *urlEval) expandSprintf(t evalTask, call *ast.CallExpr) {
 // formatArg는 형식 동사 하나의 인자를 노드로 만든다.
 func (e *urlEval) formatArg(t evalTask, id int, piece formatPiece, arg ast.Expr) {
 	info := t.pkg.TypesInfo
+	if printsByMethod(info.TypeOf(arg), piece.letter) {
+		// fmt가 값 대신 메서드의 결과를 찍는다 — 상수여도 무엇이 나오는지 모른다.
+		e.leaf(id, urlPart{kind: partValue, param: e.isParamExpr(info, arg)})
+		return
+	}
 	if text, ok := constantText(info, arg); ok && piece.plain && verbPrintsConstant(piece.letter, info.Types[arg]) {
 		e.literal(id, text, t.mode)
 		return
@@ -613,6 +665,34 @@ func (e *urlEval) formatArg(t evalTask, id int, piece formatPiece, arg ast.Expr)
 		return
 	}
 	e.leaf(id, urlPart{kind: partValue, param: e.isParamExpr(info, arg)})
+}
+
+// printsByMethod는 fmt가 이 동사에서 타입의 메서드를 부르는지 본다: Format은 모든 동사에서, Error·String은 문자열 동사에서
+// 값 대신 불린다.
+func printsByMethod(t types.Type, verb rune) bool {
+	if t == nil {
+		return false
+	}
+	methods := types.NewMethodSet(t)
+	for i := 0; i < methods.Len(); i++ {
+		fn, ok := methods.At(i).Obj().(*types.Func)
+		if !ok || !fn.Exported() {
+			continue
+		}
+		sig := fn.Signature()
+		switch fn.Name() {
+		case "Format":
+			if sig.Params().Len() == 2 && sig.Results().Len() == 0 && typeKey(sig.Params().At(0).Type()) == "fmt.State" {
+				return true
+			}
+		case "Error", "String":
+			if strings.ContainsRune("svxXq", verb) && sig.Params().Len() == 0 && sig.Results().Len() == 1 &&
+				types.Identical(sig.Results().At(0).Type(), types.Typ[types.String]) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // verbPrintsConstant는 동사가 상수를 constantText 표기 그대로 찍는지 본다: 문자열은 %s·%v, 정수는 %d·%v,
@@ -787,6 +867,10 @@ func (e *urlEval) urlLiteralParts(n *evalNode) []urlPart {
 		return out
 	}
 	path := appendParts(nil, e.nodes[n.kids[1]].parts...)
+	if len(path) > 0 && path[0].kind == partValue {
+		// Path는 경로 전체라, 앞이 값이면 세그먼트가 몇 개인지 모른다(`/a/b/c`를 담을 수 있다).
+		path[0].multi = true
+	}
 	if hasHost && len(path) > 0 && (path[0].kind != partLiteral || !strings.HasPrefix(path[0].text, "/")) {
 		path = appendParts([]urlPart{literalPart("/")}, path...)
 	}

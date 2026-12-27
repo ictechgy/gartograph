@@ -630,3 +630,52 @@ func TestDiffConstraintTypeSet(t *testing.T) {
 		t.Fatalf("an emptied type set renders as unconstrained, not as an empty set: %q", d.Breaking)
 	}
 }
+
+// TestDiffPromotedMembers는 타입의 메서드 집합과 승격 필드에서 사라진 공개 멤버만 breaking으로 보는지 본다. 메서드를 선언했는지
+// 승격했는지는 가리지 않고, 메서드 정점이 있어 다른 규칙이 적은 메서드는 거듭 적지 않는다.
+func TestDiffPromotedMembers(t *testing.T) {
+	doc := func(v graph.Vertex, methods ...graph.Vertex) *graph.Document {
+		v.ID, v.Kind, v.Name, v.Exported, v.Struct = "m.T", graph.KindType, "T", true, true
+		return &graph.Document{Level: graph.LevelSymbol, APIShapes: true, Vertices: append([]graph.Vertex{v}, methods...)}
+	}
+	do := func(pointer bool) graph.Vertex {
+		return graph.Vertex{ID: "m.(T).Do", Kind: graph.KindMethod, Name: "Do", Exported: true, Signature: "()", PointerReceiver: pointer}
+	}
+	old := func(promoted ...string) *graph.Document {
+		v := graph.Vertex{Fields: []string{"base:m.base"}, Embedded: []string{"base"}, Promoted: promoted}
+		for _, member := range promoted {
+			if strings.Contains(member, "(") {
+				v.MethodSet = append(v.MethodSet, member)
+			}
+		}
+		return doc(v)
+	}
+	value, pointer := graph.Vertex{MethodSet: []string{"Do()"}}, graph.Vertex{MethodSet: []string{"(*) Do()"}}
+	for name, tc := range map[string]struct {
+		old, new *graph.Document
+		want     string
+	}{
+		"lost":                        {old("(*) Do()", "X:int"), doc(graph.Vertex{}), "promoted fields: (*) Do(), X:int"},
+		"nothing promoted":            {old(), doc(graph.Vertex{}), ""},
+		"declared field":              {old("X:int"), doc(graph.Vertex{Fields: []string{"X:int"}}), ""},
+		"field of another type":       {old("X:int"), doc(graph.Vertex{Fields: []string{"X:string"}}), "promoted fields: X:int"},
+		"declared method":             {old("Do()"), doc(value, do(false)), ""},
+		"value method for a pointer":  {old("(*) Do()"), doc(value, do(false)), ""},
+		"pointer method for a value":  {old("Do()"), doc(pointer, do(true)), "promoted fields: Do() (now only on the pointer type)"},
+		"promoted from another embed": {old("Do()"), doc(graph.Vertex{Fields: []string{"next:m.next"}, Embedded: []string{"next"}, Promoted: []string{"Do()"}, MethodSet: []string{"Do()"}}), ""},
+		"declared then promoted":      {doc(value, do(false)), doc(value), ""},
+		"declared then lost":          {doc(value, do(false)), doc(graph.Vertex{}), "exported vertex removed: m.(T).Do"},
+		"declared then on a pointer":  {doc(value, do(false)), doc(pointer), "exported vertex removed: m.(T).Do"},
+		"retyped embed":               {old("Do()"), doc(graph.Vertex{Fields: []string{"base:m.other"}, Embedded: []string{"base"}}), "may change"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := DiffDocuments(tc.old, tc.new).Breaking
+			if tc.want == "" && len(got) != 0 {
+				t.Fatalf("compatible change reported: %q", got)
+			}
+			if tc.want != "" && (len(got) != 1 || !strings.HasSuffix(got[0], tc.want)) {
+				t.Fatalf("want %q, got %q", tc.want, got)
+			}
+		})
+	}
+}
