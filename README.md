@@ -750,7 +750,9 @@ timeout, `ulimit`, or a container.
   package (the package directory first, even for a name the toolchain also has),
   is expanded where it is used, so a macro nobody uses keeps nothing alive; one
   that cannot be expanded, and a header that cannot be read, are counted the same
-  way. Names follow the assembler's rules (`·` and `∕` are letters, an empty macro
+  way. The file is read from top to bottom as the assembler does: a macro applies
+  from its `#define` to its `#undef`, a header is read where it is included, and
+  both branches of an `#ifdef` whose flag the file does not decide are kept. Names follow the assembler's rules (`·` and `∕` are letters, an empty macro
   argument leaves the parameter name in place), and string literals name nothing.
 - `limitations` is counted per run (omitted external imports/references,
   `reflect` use, unresolved `//go:linkname`, packages without type info) — absent
@@ -912,8 +914,13 @@ did not record it":
   (`type T = *inner`) carries `underlying: "*struct"` and the fields selectable
   through it in `promoted`. With `type T = inner`, an unexported `inner` that loses
   an exported field or turns from a struct into an interface breaks users of `T`,
-  and `diff` reports it. When only one document has the marker, `diff` leaves these
-  shapes out and says so in a note.
+  and `diff` reports it. When only one document has the marker, `diff` compares the
+  vertices whose shape both documents recorded (documents without the marker may
+  still record an alias of an interface), leaves the others out, and says so in a note.
+- `pointeeShapes: true`: a vertex whose type is a pointer carries `pointee` when its
+  text does not say what it points to: the pointer behind an alias (`type T = inner`
+  with `type inner *struct{ X int }`) or the methods and type elements of a named
+  interface it points to. `diff` treats its absence in an older document as unknown.
 - `fieldTypeRefs: true`: field vertices carry `typeRefs`, the module types their
   declaration names, including the symbols an array length uses
   (`[len(Row{})]byte`). `--type-edges members` follows these; for an older document
