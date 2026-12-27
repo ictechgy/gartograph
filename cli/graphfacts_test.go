@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -203,7 +204,7 @@ func TestAssemblyCallSpacing(t *testing.T) {
 		"register":                         {body: "\tCALL AX\n", dead: []string{fixMod + ".helper"}, unresolved: "1 Go"},
 		"memory and jump":                  {body: "\tCALL 8(AX)\n\tJMP (R0)\n\tJMP tbl<>(SB)(AX*8)\n", dead: []string{fixMod + ".helper"}, unresolved: "3 Go"},
 		"macro name":                       {body: "#define FN ·helper\n\tCALL FN(SB)\n", dead: []string{fixMod + ".helper"}, unresolved: "1 Go"},
-		"foreign header":                   {body: "#include \"names.h\"\n\tCALL FN(SB)\n", dead: []string{fixMod + ".helper"}, unresolved: "1 Go"},
+		"foreign header":                   {body: "#include \"names.h\"\n\tCALL FN(SB)\n", dead: []string{fixMod + ".helper"}, unresolved: "2 Go"},
 		"macro arguments":                  {body: "#define INVOKE(op,target) op target\n\tINVOKE(CALL,·helper(SB))\n"},
 		"macro arguments with spaces":      {body: "#define INVOKE(op, target) \\\n\tNOP; \\\n\top target\n\tINVOKE (CALL, ·helper(SB))\n"},
 		"macro register argument":          {body: "#define INVOKE(op,target) op target\n\tINVOKE(CALL,AX)\n", dead: []string{fixMod + ".helper"}, unresolved: "1 Go"},
@@ -212,7 +213,8 @@ func TestAssemblyCallSpacing(t *testing.T) {
 		"macros calling each other":        {body: "#define ONE(x) TWO(x)\n#define TWO(x) ONE(x)\n\tONE(·helper(SB))\n", unresolved: "1 Go"},
 		"wrong macro arity":                {body: "#define ONE(x, y) CALL x\n\tONE(·helper(SB))\n", unresolved: "1 Go"},
 		"macro from a header":              {body: "#include \"names.h\"\n\tINVOKE(CALL,·helper(SB))\n", unresolved: "1 Go"},
-		"known header macros":              {body: "#include \"names.h\"\n\tNO_LOCAL_POINTERS\n\tCALL ·helper(SB)\n"},
+		"bare macro from a missing header": {body: "#include \"names.h\"\n\tINVOKE\n", dead: []string{fixMod + ".helper"}, unresolved: "1 Go"},
+		"known header macros":              {body: "#include \"textflag.h\"\n\tNO_LOCAL_POINTERS\n\tCALL ·helper(SB)\n"},
 		"call without a space":             {body: "\tCALL(AX)\n", dead: []string{fixMod + ".helper"}, unresolved: "1 Go"},
 		"assembly symbol":                  {body: "\tCALL libc_f(SB)\n\tJMP local<>(SB)\n", dead: []string{fixMod + ".helper"}},
 	} {
@@ -229,6 +231,63 @@ func TestAssemblyCallSpacing(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestAssemblyHeaders는 패키지의 헤더에 정의한 매크로를 펴고, 정의만 하는 TEXT는 호출로 세지 않는지 본다.
+func TestAssemblyHeaders(t *testing.T) {
+	const head = "package main\n\nfunc entry()\nfunc unused()\n\nfunc helper() {}\n\nfunc main() { entry() }\n"
+	const text = "TEXT ·entry(SB), $0-0\n\tINVOKE\n\tRET\n"
+	const include = "#include \"textflag.h\"\n#include \"defs.h\"\n"
+	helper, unused := fixMod+".helper", fixMod+".unused"
+	for name, tc := range map[string]struct {
+		files map[string]string
+		dead  []string
+		count string
+	}{
+		"header":            {files: map[string]string{"asm.s": include + text, "defs.h": "#define INVOKE CALL ·helper(SB)\n"}, dead: []string{unused}},
+		"nested headers":    {files: map[string]string{"asm.s": include + text, "defs.h": "#include \"inc/more.h\"\n", "inc/more.h": "#include \"last.h\"\n#include \"../defs.h\"\n", "inc/last.h": "#define INVOKE CALL ·helper(SB)\n"}, dead: []string{unused}},
+		"register macro":    {files: map[string]string{"asm.s": include + text, "defs.h": "#define INVOKE CALL AX\n"}, dead: []string{helper, unused}, count: "1 Go assembly calls"},
+		"definition macro":  {files: map[string]string{"asm.s": "#define INVOKE CALL ·helper(SB)\n#define HEAD TEXT ·unused(SB), $0-0\n" + text + "HEAD\n\tRET\n"}, dead: []string{unused}},
+		"definition by arg": {files: map[string]string{"asm.s": "#define INVOKE CALL ·helper(SB)\n#define HEAD(f) TEXT f, $0-0\n" + text + "HEAD(·unused(SB))\n\tRET\n"}, dead: []string{unused}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			files := map[string]string{"main.go": head}
+			maps.Copy(files, tc.files)
+			dir := testutil.WriteModule(t, files)
+			for _, algo := range []string{"cha", "rta"} {
+				got, out := deadIDs(t, "--dir", dir, "--algo", algo)
+				if !slices.Equal(got, tc.dead) || strings.Contains(out, "Go assembly") != (tc.count != "") || !strings.Contains(out, tc.count) {
+					t.Errorf("%s: want %q and %q, got %q\n%s", algo, tc.dead, tc.count, got, out)
+				}
+			}
+		})
+	}
+}
+
+// TestDiffStrictSeparatesPackageFields는 이름 없는 struct의 비공개 필드를 패키지마다 다른 이름으로 견주고, 포인터 별칭의
+// 메서드 집합을 놓치지 않는지 두 레벨에서 본다.
+func TestDiffStrictSeparatesPackageFields(t *testing.T) {
+	const dep = "package dep\n\ntype Base struct{}\n\nfunc (Base) M(struct{ x int }) {}\n\nfunc (Base) N(struct{ X int }) {}\n"
+	const app = "package app\n\nimport \"example.com/fixture/dep\"\n\ntype T struct{ dep.Base }\n"
+	const pointer = "package app\n\ntype T = *inner\n\n"
+	for name, tc := range map[string]struct {
+		old, new string
+		breaking bool
+	}{
+		"unexported field of another package": {app + "\nfunc (T) M(struct{ x int }) {}\n", app, true},
+		"exported field":                      {app + "\nfunc (T) N(struct{ X int }) {}\n", app, false},
+		"pointer alias loses a method":        {pointer + "type inner struct{ error }\n", pointer + "type inner struct{}\n", true},
+		"pointer alias keeps a method":        {pointer + "type inner struct{ error }\n", pointer + "type inner struct{}\n\nfunc (*inner) Error() string { return \"\" }\n", false},
+	} {
+		for _, level := range []string{"type", "symbol"} {
+			t.Run(name+"/"+level, func(t *testing.T) {
+				code, d := diffModules(t, level, map[string]string{"dep/a.go": dep, "app/a.go": tc.old}, map[string]string{"dep/a.go": dep, "app/a.go": tc.new})
+				if (code == 1) != tc.breaking || (len(d.Breaking) > 0) != tc.breaking {
+					t.Fatalf("breaking = %v, want %v: %q", code, tc.breaking, d.Breaking)
+				}
+			})
+		}
 	}
 }
 
@@ -444,9 +503,15 @@ func TestImpactFilesResolveRealPaths(t *testing.T) {
 // diffSources는 두 원문을 level로 수확해 `diff --strict`로 견준 종료 코드와 결과다.
 func diffSources(t *testing.T, level, old, new string) (int, analysis.Diff) {
 	t.Helper()
+	return diffModules(t, level, map[string]string{"a.go": "package fixture\n\n" + old + "\n"}, map[string]string{"a.go": "package fixture\n\n" + new + "\n"})
+}
+
+// diffModules는 두 모듈을 level로 수확해 `diff --strict`로 견준 종료 코드와 결과다.
+func diffModules(t *testing.T, level string, old, new map[string]string) (int, analysis.Diff) {
+	t.Helper()
 	saved := make([]string, 2)
-	for i, src := range []string{old, new} {
-		dir := testutil.WriteModule(t, map[string]string{"a.go": "package fixture\n\n" + src + "\n"})
+	for i, files := range []map[string]string{old, new} {
+		dir := testutil.WriteModule(t, files)
 		saved[i] = filepath.Join(t.TempDir(), "g.json")
 		if code, _, errb := run(t, "graph", "--dir", dir, "--level", level, "--out", saved[i]); code != 0 {
 			t.Fatalf("graph: %s", errb)

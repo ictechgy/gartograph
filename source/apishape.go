@@ -86,11 +86,16 @@ type exportedMethod struct {
 	promoted, pointer bool
 }
 
-// exportedMethods는 *T의 메서드 집합에 있는 공개 메서드들이다. 가려졌거나 모호한 이름은 go/types의 규칙대로 빠진다.
+// exportedMethods는 T와 *T의 메서드 집합에 있는 공개 메서드들이다. 가려졌거나 모호한 이름은 go/types의 규칙대로 빠진다.
+// 포인터 타입(`type T = *inner`)은 자기 집합이 전부다 — 포인터를 한 단계 더 씌운 집합은 비어 있다.
 func exportedMethods(t types.Type) []exportedMethod {
 	var out []exportedMethod
 	value := types.NewMethodSet(t)
-	for sel := range types.NewMethodSet(types.NewPointer(t)).Methods() {
+	all := value
+	if _, isPointer := t.Underlying().(*types.Pointer); !isPointer {
+		all = types.NewMethodSet(types.NewPointer(t))
+	}
+	for sel := range all.Methods() {
 		if fn, ok := sel.Obj().(*types.Func); ok && fn.Exported() {
 			out = append(out, exportedMethod{fn: fn, promoted: len(sel.Index()) > 1, pointer: value.Lookup(fn.Pkg(), fn.Name()) == nil})
 		}

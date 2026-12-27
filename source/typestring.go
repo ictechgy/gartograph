@@ -465,6 +465,7 @@ func interfaceParts(t *types.Interface) []any {
 
 // structParts는 struct를 선언 순서의 "name type" 필드로 편다(태그·임베드 표시 포함 — 타입 동일성의 일부). 임베드를
 // 적지 않으면 `struct{ Base }`와 `struct{ Base Base }`가 같은 표기가 되어 승격 필드가 사라진 변경이 diff에 보이지 않는다.
+// 비공개 필드 이름은 패키지마다 다른 이름이라 패키지 경로를 붙인다 — 두 패키지의 `struct{ x int }`는 다른 타입이다.
 func structParts(t *types.Struct) []any {
 	out := []any{"struct{"}
 	for i := 0; i < t.NumFields(); i++ {
@@ -475,6 +476,9 @@ func structParts(t *types.Struct) []any {
 		mark := ""
 		if f.Embedded() {
 			mark = graph.EmbeddedFieldMark
+		}
+		if !f.Exported() && f.Pkg() != nil {
+			mark += graph.FieldPackageMark(f.Pkg().Path())
 		}
 		out = append(out, mark+f.Name()+" ", f.Type())
 		if tag := t.Tag(i); tag != "" {

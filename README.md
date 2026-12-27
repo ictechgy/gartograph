@@ -746,8 +746,9 @@ timeout, `ulimit`, or a container.
   package names are kept alive too: no Go code shows that use. An assembly file
   that cannot be read is counted in `limitations`, and so are assembly calls and
   jumps whose target is not one symbol: a register, memory (`CALL (R0)`), or a
-  macro name. A macro the file defines is expanded where it is used; one from an
-  included header, or one that cannot be expanded, is counted the same way.
+  macro name. A macro defined in the file, or in a header it includes from the
+  package, is expanded where it is used; one that cannot be expanded, and a
+  header that cannot be read, are counted the same way.
 - `limitations` is counted per run (omitted external imports/references,
   `reflect` use, unresolved `//go:linkname`, packages without type info) — absent
   means nothing to report, not a boilerplate warning. Omitted references count
@@ -899,7 +900,8 @@ did not record it":
   declared one is compatible, at type level too), a value
   receiver that became a pointer receiver, and changes of an empty struct as
   breaking. Inside a type's text, an embedded field of an unnamed
-  struct is marked `(embedded) `. When only one of the two documents has the marker, `diff`
+  struct is marked `(embedded) ` and an unexported field with its package,
+  `(package m/p) x int`, since the same name in two packages is two fields. When only one of the two documents has the marker, `diff`
   says in a note what it could not compare.
 - `fieldTypeRefs: true`: field vertices carry `typeRefs`, the module types their
   declaration names, including the symbols an array length uses

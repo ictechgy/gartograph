@@ -1,6 +1,9 @@
 package graph
 
-import "strings"
+import (
+	"regexp"
+	"strings"
+)
 
 // SpellingDigestMarker는 축약한 정규 타입 표기에서 앞부분과 구조 해시 사이의 표지다. fields·methods·
 // typeSet·satisfies의 타입 표기 하나가 수확 상한을 넘으면 "앞부분…sha256:<구조 해시 hex 64자>"가 된다.
@@ -31,7 +34,14 @@ const EmbeddedFieldMark = "(embedded) "
 // PointerMethodMark는 Vertex.Promoted·MethodSet에서 포인터 메서드 집합에만 있는 메서드 앞에 붙는 표지다.
 const PointerMethodMark = "(*) "
 
-// WithoutEmbeddedMarks는 표기에서 임베드 표지를 뗀다 — 표지를 적지 않던 옛 문서의 표기와 견줄 때 쓴다.
-func WithoutEmbeddedMarks(spelling string) string {
-	return strings.ReplaceAll(spelling, EmbeddedFieldMark, "")
+// fieldPackageMark는 FieldPackageMark가 붙인 표지다. package는 예약어라 표기의 다른 자리에 나오지 않는다.
+var fieldPackageMark = regexp.MustCompile(`\(package [^()]*\) `)
+
+// FieldPackageMark는 struct 표기 안에서 비공개 필드의 이름 앞에 붙는, 그 이름이 속한 패키지의 표지다. EmbeddedFieldMark와
+// 같이 문서 표시 APIShapes와 함께 생겼다.
+func FieldPackageMark(path string) string { return "(package " + path + ") " }
+
+// WithoutFieldMarks는 표기에서 임베드 표지와 패키지 표지를 뗀다 — 표지를 적지 않던 옛 문서의 표기와 견줄 때 쓴다.
+func WithoutFieldMarks(spelling string) string {
+	return fieldPackageMark.ReplaceAllString(strings.ReplaceAll(spelling, EmbeddedFieldMark, ""), "")
 }
