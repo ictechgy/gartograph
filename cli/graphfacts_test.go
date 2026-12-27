@@ -203,7 +203,15 @@ func TestAssemblyCallSpacing(t *testing.T) {
 		"macro body":                       {body: "#define DO(x) \\\n\tCALL ·helper (SB)\n\tDO(1)\n"},
 		"register":                         {body: "\tCALL AX\n", dead: []string{fixMod + ".helper"}, unresolved: "1 Go"},
 		"memory and jump":                  {body: "\tCALL 8(AX)\n\tJMP (R0)\n\tJMP tbl<>(SB)(AX*8)\n", dead: []string{fixMod + ".helper"}, unresolved: "3 Go"},
-		"macro name":                       {body: "#define FN ·helper\n\tCALL FN(SB)\n", dead: []string{fixMod + ".helper"}, unresolved: "1 Go"},
+		"macro name":                       {body: "#define FN ·helper\n\tCALL FN(SB)\n"},
+		"macro operand":                    {body: "#define TARGET ·helper(SB)\n\tCALL TARGET\n"},
+		"macro operand with arguments":     {body: "#define SYM(f) f(SB)\n\tMOVQ $SYM(·helper), AX\n"},
+		"macro operand for a register":     {body: "#define TMP AX\n\tCALL TMP\n", dead: []string{fixMod + ".helper"}, unresolved: "1 Go"},
+		"unused macro":                     {body: "#define NEVER CALL ·helper(SB)\n", dead: []string{fixMod + ".helper"}},
+		"unused macro in a condition":      {body: "#define NEVER CALL ·helper(SB)\n#ifdef NEVER\n\tNOP\n#endif\n", dead: []string{fixMod + ".helper"}},
+		"macro reached by an unused one":   {body: "#define INNER CALL ·helper(SB)\n#define NEVER INNER\n", dead: []string{fixMod + ".helper"}},
+		"macro body calling itself":        {body: "#define LOOP CALL ·helper(SB); LOOP\n\tLOOP\n", unresolved: "1 Go"},
+		"body of a macro that failed":      {body: "#define ONE(x) CALL ·helper(SB)\n\tONE\n", unresolved: "1 Go"},
 		"foreign header":                   {body: "#include \"names.h\"\n\tCALL FN(SB)\n", dead: []string{fixMod + ".helper"}, unresolved: "2 Go"},
 		"macro arguments":                  {body: "#define INVOKE(op,target) op target\n\tINVOKE(CALL,·helper(SB))\n"},
 		"macro arguments with spaces":      {body: "#define INVOKE(op, target) \\\n\tNOP; \\\n\top target\n\tINVOKE (CALL, ·helper(SB))\n"},
@@ -247,6 +255,11 @@ func TestAssemblyHeaders(t *testing.T) {
 	}{
 		"header":            {files: map[string]string{"asm.s": include + text, "defs.h": "#define INVOKE CALL ·helper(SB)\n"}, dead: []string{unused}},
 		"nested headers":    {files: map[string]string{"asm.s": include + text, "defs.h": "#include \"inc/more.h\"\n", "inc/more.h": "#include \"last.h\"\n#include \"../defs.h\"\n", "inc/last.h": "#define INVOKE CALL ·helper(SB)\n"}, dead: []string{unused}},
+		"toolchain name":    {files: map[string]string{"asm.s": "#include \"asm_amd64.h\"\n" + text, "asm_amd64.h": "#define INVOKE CALL ·helper(SB)\n"}, dead: []string{unused}},
+		"local textflag":    {files: map[string]string{"asm.s": "#include \"textflag.h\"\n" + text, "textflag.h": "#define INVOKE CALL ·helper(SB)\n"}, dead: []string{unused}},
+		"unused in header":  {files: map[string]string{"asm.s": include + text, "defs.h": "#define INVOKE CALL ·helper(SB)\n#define NEVER CALL ·unused(SB)\n"}, dead: []string{unused}},
+		"package dir first": {files: map[string]string{"asm.s": "#include \"inc/wrapper.h\"\n" + text, "inc/wrapper.h": "#include \"defs.h\"\n", "inc/defs.h": "#define INVOKE NOP\n", "defs.h": "#define INVOKE CALL ·helper(SB)\n"}, dead: []string{unused}},
+		"package dir only":  {files: map[string]string{"asm.s": "#include \"inc/wrapper.h\"\n" + text, "inc/wrapper.h": "#include \"defs.h\"\n", "inc/defs.h": "#define INVOKE CALL ·helper(SB)\n", "defs.h": "#define INVOKE NOP\n"}, dead: []string{helper, unused}},
 		"register macro":    {files: map[string]string{"asm.s": include + text, "defs.h": "#define INVOKE CALL AX\n"}, dead: []string{helper, unused}, count: "1 Go assembly calls"},
 		"definition macro":  {files: map[string]string{"asm.s": "#define INVOKE CALL ·helper(SB)\n#define HEAD TEXT ·unused(SB), $0-0\n" + text + "HEAD\n\tRET\n"}, dead: []string{unused}},
 		"definition by arg": {files: map[string]string{"asm.s": "#define INVOKE CALL ·helper(SB)\n#define HEAD(f) TEXT f, $0-0\n" + text + "HEAD(·unused(SB))\n\tRET\n"}, dead: []string{unused}},
@@ -271,6 +284,7 @@ func TestDiffStrictSeparatesPackageFields(t *testing.T) {
 	const dep = "package dep\n\ntype Base struct{}\n\nfunc (Base) M(struct{ x int }) {}\n\nfunc (Base) N(struct{ X int }) {}\n"
 	const app = "package app\n\nimport \"example.com/fixture/dep\"\n\ntype T struct{ dep.Base }\n"
 	const pointer = "package app\n\ntype T = *inner\n\n"
+	const alias = "package app\n\ntype T = inner\n\n"
 	for name, tc := range map[string]struct {
 		old, new string
 		breaking bool
@@ -278,6 +292,12 @@ func TestDiffStrictSeparatesPackageFields(t *testing.T) {
 		"unexported field of another package": {app + "\nfunc (T) M(struct{ x int }) {}\n", app, true},
 		"exported field":                      {app + "\nfunc (T) N(struct{ X int }) {}\n", app, false},
 		"pointer alias loses a method":        {pointer + "type inner struct{ error }\n", pointer + "type inner struct{}\n", true},
+		"interface alias loses a method":      {alias + "type inner interface{ error }\n", alias + "type inner interface{}\n", true},
+		"interface alias gains a method":      {alias + "type inner interface{ M() }\n", alias + "type inner interface{ M(); N() }\n", true},
+		"interface alias keeps its methods":   {alias + "type inner interface{ error }\n", alias + "type inner interface{ Error() string }\n", false},
+		"interface alias narrows its types":   {alias + "type inner interface{ ~int | ~string }\n", alias + "type inner interface{ ~int }\n", true},
+		"unexported interface alias":          {"package app\n\ntype t = inner\n\ntype inner interface{ error }\n", "package app\n\ntype t = inner\n\ntype inner interface{}\n", false},
+		"alias becomes a defined type":        {alias + "type inner interface{ error }\n", "package app\n\ntype T interface{ error }\n\ntype inner interface{ error }\n", true},
 		"pointer alias keeps a method":        {pointer + "type inner struct{ error }\n", pointer + "type inner struct{}\n\nfunc (*inner) Error() string { return \"\" }\n", false},
 	} {
 		for _, level := range []string{"type", "symbol"} {
@@ -287,6 +307,40 @@ func TestDiffStrictSeparatesPackageFields(t *testing.T) {
 					t.Fatalf("breaking = %v, want %v: %q", code, tc.breaking, d.Breaking)
 				}
 			})
+		}
+	}
+}
+
+// TestDiffStrictKeepsTagsAgainstLegacyDocuments는 형태 사실(apiShapes)이 없는 옛 문서와 견줄 때 임베드·패키지 표지만 떼고
+// 태그의 글자는 남기는지 본다.
+func TestDiffStrictKeepsTagsAgainstLegacyDocuments(t *testing.T) {
+	source := func(tag string) map[string]string {
+		return map[string]string{"a.go": "package fixture\n\ntype I interface{ M(struct{ A int `doc:\"" + tag + "\"` }) }\n"}
+	}
+	for _, level := range []string{"type", "symbol"} {
+		saved := make([]string, 2)
+		for i, tag := range []string{"(package p) title", "title"} {
+			saved[i] = filepath.Join(t.TempDir(), "g.json")
+			if code, _, errb := run(t, "graph", "--dir", testutil.WriteModule(t, source(tag)), "--level", level, "--out", saved[i]); code != 0 {
+				t.Fatalf("graph: %s", errb)
+			}
+		}
+		data, err := os.ReadFile(saved[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacy := strings.Replace(string(data), "\"apiShapes\": true", "\"apiShapes\": false", 1)
+		if legacy == string(data) {
+			t.Fatal("the document must carry apiShapes")
+		}
+		if err := os.WriteFile(saved[0], []byte(legacy), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if code, out, errb := run(t, "diff", saved[0], saved[1], "--strict"); code != 1 || !strings.Contains(out, "changed method M signature") {
+			t.Errorf("%s: a tag change must break implementers: %d %s%s", level, code, out, errb)
+		}
+		if code, out, errb := run(t, "diff", saved[0], saved[0], "--strict"); code != 0 {
+			t.Errorf("%s: the same document must not differ: %d %s%s", level, code, out, errb)
 		}
 	}
 }

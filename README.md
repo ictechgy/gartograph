@@ -745,10 +745,12 @@ timeout, `ulimit`, or a container.
 - Module functions and variables that a Go assembly file (`.s`) of a harvested
   package names are kept alive too: no Go code shows that use. An assembly file
   that cannot be read is counted in `limitations`, and so are assembly calls and
-  jumps whose target is not one symbol: a register, memory (`CALL (R0)`), or a
-  macro name. A macro defined in the file, or in a header it includes from the
-  package, is expanded where it is used; one that cannot be expanded, and a
-  header that cannot be read, are counted the same way.
+  jumps whose target is not one symbol: a register, memory (`CALL (R0)`), or an
+  unknown name. A macro defined in the file, or in a header it includes from the
+  package (the package directory first, even for a name the toolchain also has),
+  is expanded where it is used, so a macro nobody uses keeps nothing alive; one
+  that cannot be expanded, and a header that cannot be read, are counted the same
+  way.
 - `limitations` is counted per run (omitted external imports/references,
   `reflect` use, unresolved `//go:linkname`, packages without type info) — absent
   means nothing to report, not a boilerplate warning. Omitted references count
@@ -891,7 +893,8 @@ did not record it":
   `promoted` (the exported fields and methods its embedded fields promote;
   `(*) ` marks a method only `*T` has), every type other than an interface
   carries `methodSet` (its exported methods, declared or promoted, in the same
-  form), methods carry `pointerReceiver`, and
+  form), an alias of an interface carries that interface's `methods` and
+  `typeSet`, methods carry `pointerReceiver`, and
   declarations carry `signature`, their canonical type without parameter names.
   `diff` uses them to report `func F(int)` → `func F(string)`, an unembedded
   field (`struct{ Base }` → `struct{ Base Base }`), exported methods and

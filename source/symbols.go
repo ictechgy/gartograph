@@ -257,20 +257,21 @@ func (s *typeSpeller) fillTypeShape(v *graph.Vertex, tn *types.TypeName) int {
 	return methods + s.fillUnderlyingShape(v, tn)
 }
 
-// fillUnderlyingShape는 정의 타입의 밑 타입이 인터페이스나 struct일 때의 형태를 채운다.
+// fillUnderlyingShape는 정의 타입의 밑 타입이 인터페이스나 struct일 때의 형태를 채운다. 인터페이스는 별칭에도 채운다 —
+// `type T = inner`의 메서드 집합은 비공개 inner의 정점에서는 공개 계약으로 비교되지 않는다.
 func (s *typeSpeller) fillUnderlyingShape(v *graph.Vertex, tn *types.TypeName) int {
+	if iface, ok := tn.Type().Underlying().(*types.Interface); ok {
+		var methods, elements int
+		v.Interface = true
+		v.Methods, methods = s.interfaceMethods(iface)
+		v.TypeSet, elements = s.interfaceTypeSet(iface)
+		return methods + elements
+	}
 	named, ok := tn.Type().(*types.Named)
 	if !ok {
 		return 0
 	}
-	switch u := named.Underlying().(type) {
-	case *types.Interface:
-		var methods, elements int
-		v.Interface = true
-		v.Methods, methods = s.interfaceMethods(u)
-		v.TypeSet, elements = s.interfaceTypeSet(u)
-		return methods + elements
-	case *types.Struct:
+	if u, ok := named.Underlying().(*types.Struct); ok {
 		var fields int
 		v.Struct = true
 		v.Fields, fields = s.structFields(u)

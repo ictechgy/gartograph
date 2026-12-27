@@ -34,14 +34,21 @@ const EmbeddedFieldMark = "(embedded) "
 // PointerMethodMark는 Vertex.Promoted·MethodSet에서 포인터 메서드 집합에만 있는 메서드 앞에 붙는 표지다.
 const PointerMethodMark = "(*) "
 
-// fieldPackageMark는 FieldPackageMark가 붙인 표지다. package는 예약어라 표기의 다른 자리에 나오지 않는다.
-var fieldPackageMark = regexp.MustCompile(`\(package [^()]*\) `)
+// quotedOrMark는 표기 안의 문자열 리터럴(struct 태그)이나 표지 하나다. 왼쪽부터 찾으므로 리터럴 안의 표지 모양 글자는
+// 리터럴의 일부로 먼저 잡힌다. 축약한 표기는 리터럴 가운데서 잘려 닫는 따옴표가 없을 수 있다.
+var quotedOrMark = regexp.MustCompile(`"(?:[^"\\]|\\.)*(?:"|$)|` + "`[^`]*(?:`|$)" + `|\(embedded\) |\(package [^()]*\) `)
 
 // FieldPackageMark는 struct 표기 안에서 비공개 필드의 이름 앞에 붙는, 그 이름이 속한 패키지의 표지다. EmbeddedFieldMark와
 // 같이 문서 표시 APIShapes와 함께 생겼다.
 func FieldPackageMark(path string) string { return "(package " + path + ") " }
 
-// WithoutFieldMarks는 표기에서 임베드 표지와 패키지 표지를 뗀다 — 표지를 적지 않던 옛 문서의 표기와 견줄 때 쓴다.
+// WithoutFieldMarks는 표기에서 임베드 표지와 패키지 표지를 뗀다 — 표지를 적지 않던 옛 문서의 표기와 견줄 때 쓴다. 태그 안의
+// 글자는 타입의 일부라 표지처럼 생겼어도 그대로 둔다.
 func WithoutFieldMarks(spelling string) string {
-	return fieldPackageMark.ReplaceAllString(strings.ReplaceAll(spelling, EmbeddedFieldMark, ""), "")
+	return quotedOrMark.ReplaceAllStringFunc(spelling, func(found string) string {
+		if found[0] == '(' {
+			return ""
+		}
+		return found
+	})
 }

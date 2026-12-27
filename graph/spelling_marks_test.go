@@ -11,3 +11,18 @@ func TestWithoutFieldMarks(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 }
+
+// TestWithoutFieldMarksKeepsTags는 태그 안에 적힌 표지 모양 글자를 떼지 않는지 본다. 뒤따르는 실제 표지는 뗀다.
+func TestWithoutFieldMarksKeepsTags(t *testing.T) {
+	mark := FieldPackageMark("m")
+	for spelling, want := range map[string]string{
+		`struct{A int "doc:\"(package p) title\""; ` + mark + `b int}`:  `struct{A int "doc:\"(package p) title\""; b int}`,
+		`struct{A int "(embedded) \\"; ` + EmbeddedFieldMark + `B m.B}`: `struct{A int "(embedded) \\"; B m.B}`,
+		"struct{A int `(package p) x`; " + mark + "b int}":              "struct{A int `(package p) x`; b int}",
+		`struct{` + mark + `a int "(package p) cut…sha256:00`:           `struct{a int "(package p) cut…sha256:00`,
+	} {
+		if got := WithoutFieldMarks(spelling); got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	}
+}

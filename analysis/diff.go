@@ -498,12 +498,12 @@ func recordShapeChange(d *Diff, id string, ov, nv *graph.Vertex, newV map[string
 }
 
 // shapeText는 비교할 표기다. struct·인터페이스 타입은 형태가 다른 필드에 있어 종류 이름을 붙인다 — 그래야
-// `type T int`가 struct가 된 변경도 표기 차이로 보인다.
+// `type T int`가 struct가 된 변경도 표기 차이로 보인다. 별칭의 표기는 가리키는 타입을 이미 적어 붙이지 않는다.
 func shapeText(v *graph.Vertex) string {
 	switch {
 	case v.Struct:
 		return v.Signature + "struct"
-	case v.Interface:
+	case v.Interface && !strings.Contains(v.Signature, "= "):
 		return v.Signature + "interface"
 	}
 	return v.Signature
