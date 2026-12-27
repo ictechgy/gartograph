@@ -749,7 +749,8 @@ timeout, `ulimit`, or a container.
   unknown name. A macro defined in the file, or in a header it includes from the
   package (the package directory first, even for a name the toolchain also has),
   is expanded where it is used, so a macro nobody uses keeps nothing alive; one
-  that cannot be expanded, and a header that cannot be read, are counted the same
+  that cannot be expanded, and a header that cannot be read or that includes itself
+  without end, are counted the same
   way. The file is read from top to bottom as the assembler does: a macro applies
   from its `#define` to its `#undef`, a header is read where it is included, and
   both branches of an `#ifdef` whose flag the file does not decide are kept. Names follow the assembler's rules (`·` and `∕` are letters, an empty macro
@@ -878,7 +879,7 @@ pgx, the Kubernetes modules we measured, and this repository is under 400
 bytes), but declarations that each use the previous one twice double a
 spelling at every level (`type A1 = struct{ a, b A0 }`,
 `type A2 = struct{ a, b A1 }`, …). Past the cap, a `fields`, `methods`,
-`typeSet`, `promoted`, `methodSet`, `satisfies`, or `signature` entry spells it as its first 256 bytes, `…sha256:`,
+`typeSet`, `promoted`, `methodSet`, `pointeeMethods`, `satisfies`, or `signature` entry spells it as its first 256 bytes, `…sha256:`,
 and a hex SHA-256 of its structure: equal types still give equal entries and
 different types different ones, so `diff` compares them as before. Field names
 (`name:`) and method names stay in front. A union element and an anonymous
@@ -888,7 +889,7 @@ entry counts the entries that carry an abbreviation, and
 `--type-edges members` treats an abbreviated field type as naming any type,
 since the rest may lie past the prefix.
 
-Four document markers tell "harvested, and absent" from "an older document that
+Five document markers tell "harvested, and absent" from "an older document that
 did not record it":
 
 - `apiShapes: true`: type vertices carry `struct` (an empty struct has no
@@ -921,6 +922,9 @@ did not record it":
   text does not say what it points to: the pointer behind an alias (`type T = inner`
   with `type inner *struct{ X int }`) or the methods and type elements of a named
   interface it points to. `diff` treats its absence in an older document as unknown.
+  A defined pointer type (`type T *elem`, or an alias of one) also carries
+  `pointeeMethods`, the methods callable as `(*t).M()` in the form of `methodSet`;
+  it is `[]` when there are none, so its absence means the document did not record it.
 - `fieldTypeRefs: true`: field vertices carry `typeRefs`, the module types their
   declaration names, including the symbols an array length uses
   (`[len(Row{})]byte`). `--type-edges members` follows these; for an older document

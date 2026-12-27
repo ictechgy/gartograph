@@ -10,7 +10,7 @@
   `unparsed-sources:`로 센다.
 - 그래프 문서: type 정점의 `struct`·`embedded`·`promoted`·`methodSet`, method 정점의 `pointerReceiver`, 선언의 `signature`(파라미터 이름을 뺀 정규 타입), field 정점의
   `typeRefs`와 문서 표시 `apiShapes`·`fieldTypeRefs`·`packageOwnership`. 별칭·포인터 type 정점의 `alias`·`underlying`과
-  가리키는 타입의 형태, 포인터가 가리키는 타입의 `pointee`, 문서 표시 `aliasShapes`·`pointeeShapes`. 표시가 없는 옛 문서에서 부재는 "몰랐다"다.
+  가리키는 타입의 형태, 포인터가 가리키는 타입의 `pointee`와 역참조해 부르는 메서드 `pointeeMethods`, 문서 표시 `aliasShapes`·`pointeeShapes`. 표시가 없는 옛 문서에서 부재는 "몰랐다"다.
 - `bridges`·`schema --generated-at TS`: bridge-facts 문서의 `generatedAt`(계약상 추출 시각, 기본 지금)을 고정한다.
   `routes`·`reach`와 같은 문법(RFC 3339, 문서에는 UTC 밀리초 `2026-09-30T00:00:00.000Z`)이고, 틀린 값은 스캔과
   `--out` 쓰기 전에 같은 문구(`--generated-at must be an RFC 3339 timestamp such as …`)의 종료 2다. 같은 입력과 같은
@@ -27,7 +27,8 @@
   라우터도 같다. ServeHTTP를 새로 정의한 함수 타입으로의 변환은 받은 요청을 그대로 넘긴다고 증명될 때만 잇고, 공개
   패키지 변수로는 바깥에서 닿는 필드·메서드의 라우터만 나간 것으로 본다. 다른 라우터 아래에 놓이면서 서버에도 바로 올린
   라우터는 두 경로를 모두 낸다(`http.DefaultServeMux`도 같다). 서버를 시작하기 전에 `s.Handler`를 다른 값으로 덮어쓰면 옛
-  핸들러의 경로는 내지 않고, 조건부로 덮어써 가릴 수 없으면 한계로 센다. 같은 서버임이 증명될 때만
+  핸들러의 경로는 내지 않고, 조건부로 덮어써 가릴 수 없으면 한계로 센다. 덮어쓰기 전에 돌아가는 갈래와 `defer`로 시작하는
+  서버, 복사한 서버 값(`new(s)`), `copy`·`append`로 바뀐 슬라이스 원소의 옛 경로는 지우지 않는다. 같은 서버임이 증명될 때만
   덮어쓴 것으로 보고, 메서드 값(`run := s.Serve`)은 부를 때 시작한 것으로 보며, 부르지 않는 함수 리터럴은 요청을
   넘기는 증거로 쓰지 않는다. 공개 변수의 필드·원소를 거쳐 닿는 접근자
   메서드의 라우터도 나간 것으로 본다. 인자 전부를 다중 결과 호출로 받은 등록(`m.HandleFunc(parts())`)은
@@ -39,7 +40,8 @@
   (`[]byte(string(b))`)과 출력 메서드가 없는 타입의 출력은 원래 경로를 지킨다. `fmt.Sscan` 계열이 부르는 `Scan`과 `encoding/json`이 부르는 직렬화
   메서드는 철자가 아니라 타입으로 견줘, 별칭(`[]octet`)으로 적은 서명도 찾는다. 인터페이스로 돌려준 값은 실제로 든 타입의
   메서드를 보고, 든 타입을 모르면 dynamic으로 둔다. 값으로 넘겨 부를 수 없는 포인터 리시버 메서드와 그 함수가 부르지 않는
-  메서드(`json.Marshal`의 `MarshalBinary`)는 쓰기로 보지 않는다. 저장해 둔 resty
+  메서드(`json.Marshal`의 `MarshalBinary`)는 쓰기로 보지 않되, `omitzero` 필드의 포인터 리시버 `IsZero`는 불린다고 본다.
+  `new(v)`로 복사한 슬라이스는 원래 배열과 잇는다. 저장해 둔 resty
   요청은 설정을 공유하며, 다른 클라이언트나 조건부 도우미의 base 설정은 미설정 갈래를 지우지 않는다. 래퍼 선언은 이름 대신 타입 객체로 맞춘다.
 - `schema`: `FOR UPDATE`·`ON DUPLICATE KEY UPDATE`·트리거·외래 키의 UPDATE 뒤 단어, 준비된 문장의 바인드 값을 테이블로
   내던 것. 겹친 인용 부호·달러 인용·역슬래시·배열 첨자를 어휘 단계에서 구분하고, 역슬래시 해석이 갈리면 공통
@@ -56,6 +58,7 @@
   한계로 센다. 부르지 않는 매크로가 적은 함수는 살리지 않는다. 가운뎃점·나눗셈 빗금이 든 매크로 이름(`CALL·GO`)과 빈
   매크로 인자(`INVOKE()`)를 어셈블러처럼 읽고, 문자열 리터럴 안의 매크로 이름과 심볼은 읽지 않는다. 매크로는
   `#define`과 `#undef` 사이에서만 펴고, 헤더는 `#include`한 자리에서 읽으며, 주석이 낀 `#include`도 읽는다.
+  매크로가 달라진 채 자기를 다시 읽는 헤더는 이어서 읽고, 끝나지 않는 되읽기는 한계로 센다.
 - `diff`: 이름 없는 struct 안의 임베드 해제(`var V struct{ Base }` → `var V struct{ Base Base }`)를 놓치던 것. 정규
   표기가 임베드 필드를 `(embedded) `로, 비공개 필드를 `(package m/p) `로 표시한다 — 비공개 필드의 이름은 패키지마다
   달라 `M(struct{ x int })`를 다른 패키지의 승격 메서드가 대신하지 못한다. 공개 메서드는 선언과 승격을 가리지 않고 타입의 메서드 집합으로 견준다 —
@@ -63,7 +66,7 @@
   가리면 breaking이다. 타입 레벨 문서도 같은 결론을 낸다. 인터페이스의 별칭 정점도 `interface`·`methods`·`typeSet`을 담아
   `type T = inner`에서 비공개 inner의 메서드·타입 원소가 바뀐 것을 잡는다(`metrics`의 추상성도 그 별칭을 인터페이스로 센다).
   struct의 별칭과 포인터 별칭(`type T = *inner`)이 잃은 공개 필드, 비공개 inner의 종류가 바뀐 것(struct → 인터페이스,
-  `[]int` → `map[int]int`)도 `T`의 breaking이다.
+  `[]int` → `map[int]int`)도 `T`의 breaking이다. 정의한 포인터 타입(`type T *elem`)을 역참조해 부르던 메서드가 사라진 것도 같다.
 - `reach`·`impact --format language-traversal`: `members`가 필드 표기 문자열에서 타입을 짐작해 태그나 같은 철자의
   이름에 닿던 것. 이제 `typeRefs`(배열 길이 식의 심볼 포함)를 따라가고, 옛 문서면 `field-types-inferred:` 한계로 알린다.
 - `impact --files`: 심볼릭 링크를 거친 경로와 `--dir`을 맞추지 못하던 것, 경로로 만든 ID가 외부 패키지에 맞던 것.
