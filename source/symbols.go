@@ -131,6 +131,7 @@ func harvestSymbols(doc *graph.Document, internal []*packages.Package, level gra
 	// 정점 없는 모듈 인터페이스 메서드의 팬아웃(unnamedModuleMethod)도 심볼 레벨 몸체 순회에서 생긴다.
 	doc.ModuleLocalDispatch = wantSymbols
 	doc.AliasShapes = true          // fillUnderlyingShape가 채운다
+	doc.PointeeShapes = true        // fillPointerShape가 채운다
 	doc.APIShapes = true            // fillTypeShape·addSymbolVertices·methodVertex가 채운다
 	doc.FieldTypeRefs = wantSymbols // 필드 정점은 심볼 레벨에만 있다
 
@@ -185,7 +186,7 @@ func harvestSymbols(doc *graph.Document, internal []*packages.Package, level gra
 				"harvest at symbol level to see those bindings", h.linknameUnmodeled, level))
 	}
 	if h.abbreviated > 0 {
-		doc.Limitation(fmt.Sprintf("%d fields/methods/typeSet/promoted/methodSet/satisfies/signature/underlying entries abbreviate a type spelling "+
+		doc.Limitation(fmt.Sprintf("%d fields/methods/typeSet/promoted/methodSet/satisfies/signature/underlying/pointee entries abbreviate a type spelling "+
 			"over %d bytes as its first %d bytes followed by %s and a structural hash",
 			h.abbreviated, maxSpellingBytes, abbreviationPrefixBytes, graph.SpellingDigestMarker))
 	}

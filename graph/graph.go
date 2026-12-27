@@ -131,6 +131,10 @@ type Vertex struct {
 	// 가리키는 이름 있는 타입의 밑 종류(`*struct`)다. struct·인터페이스를 바로 가리키면 Struct·Interface가 말하므로 비운다.
 	// 부재의 뜻은 문서의 AliasShapes가 가른다.
 	Underlying string `json:"underlying,omitempty"`
+	// Pointee는 Signature와 Underlying이 말하지 않는, 포인터가 가리키는 타입이다: 이름 있는 포인터 타입의 별칭이면 그 밑
+	// 타입의 표기(`*struct{X int}`)이고, 가리키는 것이 이름 있는 인터페이스면 `*interface{…}`에 그 메서드와 타입 원소를 적는다.
+	// 부재의 뜻은 문서의 PointeeShapes가 가른다.
+	Pointee string `json:"pointee,omitempty"`
 	// Fields는 struct 타입 정점의 필드 목록을 "name:Type" 형태로 선언
 	// 순서대로 담는다 — unkeyed composite literal의 컴파일 계약은 필드
 	// 목록·순서·타입이기 때문에 diff의 breaking 판정 재료다.
@@ -288,6 +292,8 @@ type Document struct {
 	// Methods 등)를 실었다는 표시다. APIShapes만 있는 옛 문서에서 별칭의 Interface가 없는 것은 "인터페이스가 아니다"가 아니라
 	// "몰랐다"다.
 	AliasShapes bool `json:"aliasShapes,omitempty"`
+	// PointeeShapes는 정점의 Pointee를 실었다는 표시다. AliasShapes만 있는 옛 문서에서 Pointee의 부재는 "몰랐다"다.
+	PointeeShapes bool `json:"pointeeShapes,omitempty"`
 	// FieldTypeRefs는 field 정점의 TypeRefs를 수확했다는 표시다 — 없는 옛 문서에서는 members 순회가 필드 표기의
 	// 문자열로 필드의 타입을 짐작한다.
 	FieldTypeRefs bool `json:"fieldTypeRefs,omitempty"`

@@ -94,12 +94,42 @@ func (s *typeSpeller) selectedFields(t types.Type, names []string, depth int) ([
 }
 
 // fillPointerShape는 이름 있는 타입을 가리키는 포인터 타입 t의 밑 종류와, struct를 가리킬 때 `t.X`로 고르는 공개 필드를
-// 채운다. 표기는 `*inner`뿐이라 비공개 inner가 필드를 잃어도 같다. 축약한 항목 수를 돌려준다.
+// 채운다. 표기는 `*inner`뿐이라 비공개 inner가 필드를 잃어도 같다. 별칭의 표기는 포인터 타입의 이름(`= inner`)뿐일 수도 있어
+// 그때는 포인터의 표기도 적는다. 축약한 항목 수를 돌려준다.
 func (s *typeSpeller) fillPointerShape(v *graph.Vertex, t types.Type, ptr *types.Pointer) int {
+	pointee, count := s.pointee(v, t, ptr)
+	v.Pointee = pointee
 	named, ok := types.Unalias(ptr.Elem()).(*types.Named)
 	if !ok {
-		return 0
+		return count
 	}
+	return count + s.fillPointedShape(v, t, named)
+}
+
+// pointee는 graph.Vertex.Pointee의 값과 축약한 항목 수(0 또는 1)다.
+func (s *typeSpeller) pointee(v *graph.Vertex, t types.Type, ptr *types.Pointer) (string, int) {
+	var parts []string
+	shortened := false
+	if _, named := t.(*types.Named); named && v.Alias {
+		text, abbr := s.canonicalType(ptr)
+		parts, shortened = append(parts, text), abbr
+	}
+	if _, named := types.Unalias(ptr.Elem()).(*types.Named); named {
+		if iface, ok := ptr.Elem().Underlying().(*types.Interface); ok {
+			methods, m := s.interfaceMethods(iface)
+			elements, e := s.interfaceTypeSet(iface)
+			parts = append(parts, "*interface{"+strings.Join(append(methods, elements...), "; ")+"}")
+			shortened = shortened || m+e > 0
+		}
+	}
+	if shortened {
+		return strings.Join(parts, " "), 1
+	}
+	return strings.Join(parts, " "), 0
+}
+
+// fillPointedShape는 포인터 타입 t가 가리키는 이름 있는 타입의 밑 종류와 공개 필드를 채운다.
+func (s *typeSpeller) fillPointedShape(v *graph.Vertex, t types.Type, named *types.Named) int {
 	switch u := named.Underlying().(type) {
 	case *types.Interface:
 		v.Underlying = "*interface"

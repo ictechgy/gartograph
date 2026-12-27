@@ -353,6 +353,16 @@ func TestDiffStrictSeparatesPackageFields(t *testing.T) {
 		"pointer alias loses an embed field":  {pointer + "type inner struct{ base }\n\ntype base struct{ X int }\n", pointer + "type inner struct{ base }\n\ntype base struct{}\n", true},
 		"pointer alias declares its field":    {pointer + "type inner struct{ base }\n\ntype base struct{ X int }\n", pointer + "type inner struct{ base; X int }\n\ntype base struct{ X int }\n", false},
 		"pointer alias changes its target":    {pointer + "type inner struct{}\n", pointer + "type inner int\n", true},
+		"alias of a pointer loses a field":    {alias + "type inner *struct{ X int }\n", alias + "type inner *struct{}\n", true},
+		"alias of a pointer changes it":       {alias + "type inner *int\n", alias + "type inner *string\n", true},
+		"alias of a pointer turns slice":      {alias + "type inner *int\n", alias + "type inner []int\n", true},
+		"alias of a pointer changes its name": {alias + "type inner *A\n\ntype A struct{}\n\ntype B struct{}\n", alias + "type inner *B\n\ntype A struct{}\n\ntype B struct{}\n", true},
+		"alias of a pointer keeps its target": {alias + "type inner *[]octet\n\ntype octet = byte\n", alias + "type inner *[]uint8\n", false},
+		"pointed interface loses a method":    {pointer + "type inner interface{ error }\n", pointer + "type inner interface{}\n", true},
+		"pointed interface gains a method":    {pointer + "type inner interface{ M() }\n", pointer + "type inner interface{ M(); N() }\n", true},
+		"pointed interface keeps its methods": {pointer + "type inner interface{ error }\n", pointer + "type inner interface{ Error() string }\n", false},
+		"defined pointer to an interface":     {"package app\n\ntype T *inner\n\ntype inner interface{ error }\n", "package app\n\ntype T *inner\n\ntype inner interface{}\n", true},
+		"alias of a pointer to an interface":  {alias + "type inner *base\n\ntype base interface{ error }\n", alias + "type inner *base\n\ntype base interface{}\n", true},
 		"defined pointer loses a field":       {"package app\n\ntype T *inner\n\ntype inner struct{ X, y int }\n", "package app\n\ntype T *inner\n\ntype inner struct{ y int }\n", true},
 		"unexported alias changes its type":   {"package app\n\ntype t = inner\n\ntype inner []int\n", "package app\n\ntype t = inner\n\ntype inner struct{}\n", false},
 		"pointer alias keeps a method":        {pointer + "type inner struct{ error }\n", pointer + "type inner struct{}\n\nfunc (*inner) Error() string { return \"\" }\n", false},
@@ -410,21 +420,117 @@ func TestDiffAliasesAgainstLegacyDocuments(t *testing.T) {
 	}
 }
 
-// legacyAliases는 별칭·포인터 정점의 형태가 없는 문서 사본의 경로다. shapes가 거짓이면 그보다 옛 문서처럼 선언의 형태도 뺀다.
-func legacyAliases(t *testing.T, path string, shapes bool) string {
-	t.Helper()
-	data, err := os.ReadFile(path)
+// TestDiffAcrossRecordedVersions는 별칭의 형태를 적은 정도가 다른 실제 문서들(testdata/legacy_aliases.json — 0.11 뒤의 main과
+// 재검토 5·6·7차 커밋이 만든 것에서 위치만 뺐다)과 지금 문서를 짝마다 견준다. 바뀌지 않은 코드는 어느 순서로도 깨진 변경이
+// 아니고, 두 문서가 다 적은 변경은 놓치지 않으며, 한쪽만 적은 것은 견주지 못했다고 알린다.
+func TestDiffAcrossRecordedVersions(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("testdata", "legacy_aliases.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var doc map[string]any
-	if err := json.Unmarshal(data, &doc); err != nil {
+	var recorded map[string]json.RawMessage
+	if err := json.Unmarshal(data, &recorded); err != nil {
 		t.Fatal(err)
 	}
+	const notice = "lacks the shapes behind type aliases (aliasShapes)"
+	const tag = "type T[P ~struct{ A int `doc:\"a[i]= x\"` }] struct{ X "
+	sources := map[string]string{
+		"alias": "type T = inner\n\ntype inner interface{ error }\n", "alias without Error": "type T = inner\n\ntype inner interface{}\n",
+		"tag": tag + "int }\n", "tag with a string field": tag + "string }\n",
+	}
+	versions := []string{"main", "round 5", "round 6", "round 7", "now"}
+	knows := map[string]bool{"round 6": true, "round 7": true, "now": true} // 별칭이 인터페이스임을 적은 문서
+	for _, level := range []string{"type", "symbol"} {
+		paths := map[string]string{}
+		for state, source := range sources {
+			for _, version := range versions {
+				path := filepath.Join(t.TempDir(), "doc.json")
+				paths[version+"/"+state] = path
+				if version == "now" {
+					dir := testutil.WriteModule(t, map[string]string{"a.go": "package fixture\n\n" + source})
+					if code, _, errb := run(t, "graph", "--dir", dir, "--level", level, "--out", path); code != 0 {
+						t.Fatalf("graph: %s", errb)
+					}
+				} else if doc := recorded[version+"/"+level+"/"+state]; doc == nil {
+					t.Fatalf("no recorded document for %s/%s/%s", version, level, state)
+				} else if err := os.WriteFile(path, doc, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		for _, old := range versions {
+			for _, now := range versions {
+				check := func(from, to string, breaking, noted bool) {
+					t.Helper()
+					code, out, errb := run(t, "diff", paths[old+"/"+from], paths[now+"/"+to], "--strict")
+					if (code == 1) != breaking || strings.Contains(out, notice) != noted || strings.Contains(out, "innerinterface") {
+						t.Errorf("%s: %s %q -> %s %q: want breaking %v and notice %v: %d %s%s", level, old, from, now, to, breaking, noted, code, out, errb)
+					}
+				}
+				both, one := knows[old] && knows[now], knows[old] != knows[now]
+				check("alias", "alias", false, one)
+				check("alias", "alias without Error", both, one)
+				check("alias without Error", "alias", both, one)
+				check("tag", "tag", false, false)
+				check("tag", "tag with a string field", true, false)
+				check("tag with a string field", "tag", true, false)
+			}
+		}
+	}
+}
+
+// TestDiffPointeesAgainstOlderDocuments는 포인터가 가리키는 타입(pointee)을 적지 않던 문서와 견줄 때 같은 코드를 바뀐 것으로
+// 적지 않고, 견주지 못했다고 알리는지 본다.
+func TestDiffPointeesAgainstOlderDocuments(t *testing.T) {
+	const notice = "lacks the types behind pointers (pointeeShapes)"
+	for name, tc := range map[string]struct {
+		source string
+		notice bool
+	}{
+		"alias of a pointer":  {"type T = inner\n\ntype inner *struct{ X int }\n", true},
+		"pointed interface":   {"type T = *inner\n\ntype inner interface{ error }\n", true},
+		"alias of a struct":   {"type T = inner\n\ntype inner struct{ X int }\n", false},
+		"defined pointer":     {"type T *inner\n\ntype inner struct{ X int }\n", false},
+		"alias of an address": {"type T = *struct{ X int }\n", false},
+	} {
+		for _, level := range []string{"type", "symbol"} {
+			now := filepath.Join(t.TempDir(), "now.json")
+			dir := testutil.WriteModule(t, map[string]string{"a.go": "package fixture\n\n" + tc.source})
+			if code, _, errb := run(t, "graph", "--dir", dir, "--level", level, "--out", now); code != 0 {
+				t.Fatalf("graph: %s", errb)
+			}
+			older := rewriteDocument(t, now, func(doc map[string]any) {
+				if doc["pointeeShapes"] != true {
+					t.Fatal("the document must carry pointeeShapes")
+				}
+				delete(doc, "pointeeShapes")
+				for _, item := range doc["vertices"].([]any) {
+					delete(item.(map[string]any), "pointee")
+				}
+			})
+			for _, order := range [][]string{{older, now}, {now, older}} {
+				if code, out, errb := run(t, "diff", order[0], order[1], "--strict"); code != 0 || strings.Contains(out, notice) != tc.notice {
+					t.Errorf("%s/%s: want notice %v and no breaking change: %d %s%s", name, level, tc.notice, code, out, errb)
+				}
+			}
+		}
+	}
+}
+
+// legacyAliases는 별칭·포인터 정점의 형태가 없는 문서 사본의 경로다. shapes가 거짓이면 그보다 옛 문서처럼 선언의 형태도 뺀다.
+func legacyAliases(t *testing.T, path string, shapes bool) string {
+	t.Helper()
+	return rewriteDocument(t, path, func(doc map[string]any) { dropAliasShapes(t, doc, shapes) })
+}
+
+// dropAliasShapes는 문서에서 별칭·포인터 정점의 형태를 뺀다.
+func dropAliasShapes(t *testing.T, doc map[string]any, shapes bool) {
+	t.Helper()
 	if doc["aliasShapes"] != true || doc["apiShapes"] != true {
 		t.Fatal("the document must carry aliasShapes and apiShapes")
 	}
 	delete(doc, "aliasShapes")
+	delete(doc, "pointeeShapes")
 	for _, item := range doc["vertices"].([]any) {
 		v := item.(map[string]any)
 		if v["alias"] == true {
@@ -437,6 +543,7 @@ func legacyAliases(t *testing.T, path string, shapes bool) string {
 		}
 		delete(v, "alias")
 		delete(v, "underlying")
+		delete(v, "pointee")
 		if !shapes {
 			for _, key := range []string{"struct", "embedded", "promoted", "methodSet", "pointerReceiver", "signature"} {
 				delete(v, key)
@@ -446,6 +553,20 @@ func legacyAliases(t *testing.T, path string, shapes bool) string {
 	if !shapes {
 		delete(doc, "apiShapes")
 	}
+}
+
+// rewriteDocument는 저장한 문서를 고쳐 쓴 사본의 경로다.
+func rewriteDocument(t *testing.T, path string, edit func(map[string]any)) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	edit(doc)
 	if data, err = json.Marshal(doc); err != nil {
 		t.Fatal(err)
 	}

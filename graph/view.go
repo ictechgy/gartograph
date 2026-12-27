@@ -69,6 +69,7 @@ func (d *Document) View(l Level) (*Document, error) {
 		ModuleLocalDispatch: d.ModuleLocalDispatch,
 		APIShapes:           d.APIShapes,
 		AliasShapes:         d.AliasShapes,
+		PointeeShapes:       d.PointeeShapes,
 		FieldTypeRefs:       d.FieldTypeRefs,
 		PackageOwnership:    d.PackageOwnership,
 	}
