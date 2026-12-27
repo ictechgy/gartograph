@@ -252,6 +252,38 @@ type zeroOmitted struct {
 	Z zeroText "json:\"z,omitzero\""
 }
 
+type ptrZero []byte
+
+func (v *ptrZero) IsZero() bool { copy(*v, "/new"); return false }
+
+type ptrZeroHolder struct{ Z ptrZero }
+
+type ptrZeroOmitted struct {
+	Z ptrZero "json:\",omitzero\""
+}
+
+type ptrZeroOuter struct{ H ptrZeroOmitted }
+
+type ptrZeroEmbedded struct {
+	ptrZeroOmitted
+}
+
+type ptrZeroRef struct {
+	Z *ptrZero "json:\",omitzero\""
+}
+
+type newScanned []byte
+
+func (v newScanned) Scan(fmt.ScanState, rune) error { p := new(v); copy(*p, "/new"); return nil }
+
+type newString []byte
+
+func (v newString) String() string { p := new(v); copy(*p, "/new"); return "" }
+
+type newCopied []byte
+
+func (v newCopied) String() string { p := new([]byte(string(v))); copy(*p, "/new"); return "" }
+
 type xmlText []byte
 
 func (v xmlText) MarshalXML(e *xml.Encoder, s xml.StartElement) error { copy(v, "/new"); return nil }
@@ -394,6 +426,32 @@ var _ xml.Name
 		{name: "binary marshaler", body: run(`_, _ = json.Marshal(binaryText(b))`), want: static},
 		{name: "zero method", body: run(`_, _ = json.Marshal(zeroHolder{Z: zeroText(b)})`), want: static},
 		{name: "omitted zero", body: run(`_, _ = json.Marshal(zeroOmitted{Z: zeroText(b)})`), want: dynamic},
+		{name: "pointer zero method", body: run(`_, _ = json.Marshal(ptrZeroHolder{Z: ptrZero(b)})`), want: static},
+		{name: "omitted pointer zero", body: run(`_, _ = json.Marshal(ptrZeroOmitted{Z: ptrZero(b)})`), want: dynamic},
+		{name: "omitted pointer zero in xml", body: run(`_, _ = xml.Marshal(ptrZeroOmitted{Z: ptrZero(b)})`), want: static},
+		{name: "omitted pointer zero in a struct", body: run(`_, _ = json.Marshal(ptrZeroOuter{H: ptrZeroOmitted{Z: ptrZero(b)}})`), want: dynamic},
+		{name: "omitted pointer zero in an embedded struct", body: run(`_, _ = json.Marshal(ptrZeroEmbedded{ptrZeroOmitted{Z: ptrZero(b)}})`), want: dynamic},
+		{name: "omitted pointer zero in a slice", body: run(`_, _ = json.Marshal([]ptrZeroOmitted{{Z: ptrZero(b)}})`), want: dynamic},
+		{name: "omitted pointer zero in a map", body: run(`_, _ = json.Marshal(map[string]ptrZeroOmitted{"a": {Z: ptrZero(b)}})`), want: dynamic},
+		{name: "omitted pointer zero through a pointer", body: run(`_, _ = json.Marshal(&ptrZeroOmitted{Z: ptrZero(b)})`), want: dynamic},
+		{name: "omitted pointer zero field", body: run(`z := ptrZero(b); _, _ = json.Marshal(ptrZeroRef{Z: &z})`), want: dynamic},
+		{name: "omitted pointer zero encoded", body: run(`_ = json.NewEncoder(io.Discard).Encode(ptrZeroOmitted{Z: ptrZero(b)})`), want: dynamic},
+		{name: "omitted pointer zero in an unknown value", body: `func show(x any) { _, _ = json.Marshal(x) }; ` + run(`show(ptrZeroOmitted{Z: ptrZero(b)})`), want: dynamic},
+		{name: "new of a slice in a scanner", body: run(`_, _ = fmt.Sscan("x", newScanned(b))`), want: dynamic},
+		{name: "new of a slice in a stringer", body: run(`_ = fmt.Sprint(newString(b))`), want: dynamic},
+		{name: "new of a copied slice in a stringer", body: run(`_ = fmt.Sprint(newCopied(b))`), want: static},
+		{name: "new of a slice", body: run(`p := new(b); copy(*p, "/new")`), want: dynamic},
+		{name: "new of a slice written directly", body: run(`(*new(b))[1] = 'n'`), want: dynamic},
+		{name: "new of a converted slice", body: run(`p := new(label(b)); (*p)[1] = 'n'`), want: dynamic},
+		{name: "new of a prefix", body: run(`p := new(b[:1]); _ = append(*p, "new"...)`), want: dynamic},
+		{name: "append to an asserted prefix", body: run(`_ = append(any(b[:1]).([]byte), "new"...)`), want: dynamic},
+		{name: "new of a pointer to a slice", body: run(`p := new(&b); (**p)[1] = 'n'`), want: dynamic},
+		{name: "new of an interface", body: run(`p := new(any(b)); (*p).([]byte)[1] = 'n'`), want: dynamic},
+		{name: "new in a helper", body: `func box(v []byte) *[]byte { return new(v) }; ` + run(`copy(*box(b), "/new")`), want: dynamic},
+		{name: "new of a copy", body: run(`p := new([]byte(string(b))); copy(*p, "/new")`), want: static},
+		{name: "new of an array copy", body: run(`p := new([4]byte(b)); p[1] = 'n'`), want: static},
+		{name: "new slice variable", body: run(`p := new([]byte); *p = append(*p, b...); (*p)[1] = 'n'`), want: static},
+		{name: "new read only", body: run(`p := new(b); fmt.Println(len(*p))`), want: static},
 		{name: "xml marshaler", body: run(`_, _ = xml.Marshal(xmlText(b))`), want: dynamic},
 		{name: "xml of a json marshaler", body: run(`_, _ = xml.Marshal(marshaled(b))`), want: static},
 		{name: "json of an xml marshaler", body: run(`_, _ = json.Marshal(xmlText(b))`), want: static},

@@ -257,7 +257,8 @@ func (idx *valueIndex) heldField(g *refGraph, use methodUse, field *types.Var, t
 		if isReferenceType(at.t) {
 			src = field.Origin()
 		}
-		idx.callMethods(g, zero, src, at.t, at.addressable)
+		// 주소를 꺼낼 수 없는 값도 encoding/json이 사본의 주소로 포인터 리시버 IsZero를 부른다. 사본은 같은 배열을 가리킨다.
+		idx.callMethods(g, zero, src, at.t, true)
 	}
 }
 
@@ -280,6 +281,10 @@ func (idx *valueIndex) unknownHeld(g *refGraph, use methodUse) {
 	for _, field := range g.fields {
 		if field.Exported() {
 			idx.callMethods(g, use, field.Origin(), field.Type(), use.addresses)
+			if use.zero {
+				// 어느 struct가 들었는지 몰라 태그를 볼 수 없으므로 `omitzero`가 붙었을 수 있다고 본다.
+				idx.callMethods(g, methodUse{family: "zero", methods: zeroMethods}, field.Origin(), field.Type(), true)
+			}
 		}
 	}
 }

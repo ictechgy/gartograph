@@ -326,6 +326,9 @@ func (idx *valueIndex) callReferences(g *refGraph, info *types.Info, call *ast.C
 	if id, ok := unparen(call.Fun).(*ast.Ident); ok && len(call.Args) > 0 {
 		if _, builtin := info.Uses[id].(*types.Builtin); builtin {
 			switch {
+			case id.Name == "new" && !isReferenceType(info.TypeOf(call)):
+				// `new(v)`의 이름이 없는 포인터(`**label`, `*any`)로 들어간 참조 값은 추적하지 못한다.
+				g.mutate(idx.refOf(info, call.Args[0]))
 			case id.Name == "copy" || id.Name == "clear":
 				g.mutate(idx.argumentRef(info, call))
 			case id.Name == "append":
@@ -509,8 +512,8 @@ func (idx *valueIndex) mayBeShortened(info *types.Info, expr ast.Expr) bool {
 				return true
 			}
 			queue = append(queue, site{at.info, e.Args[0]})
-		case *ast.SelectorExpr:
-			return true
+		case *ast.SelectorExpr, *ast.StarExpr, *ast.TypeAssertExpr, *ast.IndexExpr:
+			return true // 필드, 포인터, 인터페이스, 원소에 담긴 슬라이스는 어디서 왔는지 모른다
 		case *ast.Ident:
 			v, ok := at.info.Uses[e].(*types.Var)
 			if !ok || seen[v] {
@@ -648,6 +651,14 @@ func (idx *valueIndex) refOf(info *types.Info, expr ast.Expr) any {
 			}
 			if info.Types[e.Fun].IsType() && len(e.Args) == 1 && !sharesOperand(info.TypeOf(e.Args[0])) && !passesTuple(info, e) {
 				return nil // 문자열에서 만든 슬라이스는 새 배열이다
+			}
+			if builtinName(info, e) == "new" {
+				// `new(v)`는 v의 사본을 가리키고, 사본인 슬라이스는 v와 같은 배열을 쓴다. URL과 배열은 통째로 복사한다.
+				if !isSlicePointer(info.TypeOf(e)) || info.Types[e.Args[0]].IsType() {
+					return nil
+				}
+				expr = e.Args[0]
+				continue
 			}
 			if len(e.Args) > 0 && (info.Types[e.Fun].IsType() || isAppend(info, e)) {
 				// 참조 타입 사이의 변환(슬라이스 → 배열 포인터 포함)은 같은 값이고, append의 결과는 첫 인자의 배열을 함께
