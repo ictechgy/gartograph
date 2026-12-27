@@ -45,8 +45,8 @@ type valueIndex struct {
 	// fields는 모듈 struct 필드 → (소유 타입 → 정점 ID)다(baseRef). `type Z A`는 A와 필드 객체를 공유하므로 필드만으로는
 	// 어느 타입의 설정인지 알 수 없다.
 	fields map[*types.Var]map[*types.TypeName]string
-	// bodies는 본문이 있는 모듈 함수다.
-	bodies map[*types.Func]bool
+	// bodies는 모듈 함수의 본문이다(본문 없는 선언은 없다).
+	bodies map[*types.Func]funcBody
 	// curried는 함수 리터럴 하나만 돌려주는 모듈 함수와 그 리터럴이다.
 	curried map[*types.Func]assignedValue
 	// requestRewrites는 `req.URL`을 꺼낸 뒤 그 별칭이나 도우미로 고친 자리다.
@@ -58,7 +58,7 @@ type valueIndex struct {
 func newValueIndex(pkgs []*packages.Package, ids symbolIDs) *valueIndex {
 	idx := &valueIndex{assigns: map[types.Object][]assignedValue{}, unknown: map[types.Object]bool{},
 		params: map[types.Object]bool{}, fields: map[*types.Var]map[*types.TypeName]string{},
-		bodies: map[*types.Func]bool{}, curried: map[*types.Func]assignedValue{}, requestRewrites: map[token.Pos]bool{}, ids: ids}
+		bodies: map[*types.Func]funcBody{}, curried: map[*types.Func]assignedValue{}, requestRewrites: map[token.Pos]bool{}, ids: ids}
 	for _, p := range pkgs {
 		if p.TypesInfo == nil {
 			continue
@@ -121,7 +121,7 @@ func (idx *valueIndex) observe(p *packages.Package, n ast.Node) {
 	case *ast.FuncDecl:
 		idx.markParams(info, node.Recv, true)
 		if fn, ok := info.Defs[node.Name].(*types.Func); ok && node.Body != nil {
-			idx.bodies[fn] = true
+			idx.bodies[fn] = funcBody{body: node.Body, pkg: p}
 			if returns := functionReturns(node.Body); len(returns) == 1 && len(returns[0].Results) == 1 {
 				if lit, ok := unparen(returns[0].Results[0]).(*ast.FuncLit); ok {
 					idx.curried[fn] = assignedValue{expr: lit, index: -1, pkg: p}

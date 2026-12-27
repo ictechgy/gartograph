@@ -122,6 +122,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
@@ -206,6 +207,59 @@ type scannedWrap struct{ scanned }
 
 type scannedHolder struct{ S scanned }
 
+func args(v []byte) (string, fmt.Stringer) { return "x", scannedText(v) }
+func anyArgs(v []byte) (string, any)      { return "x", scannedText(v) }
+func cast(v []byte) fmt.Stringer          { return scannedText(v) }
+func castLocal(v []byte) any              { var x fmt.Stringer = scannedText(v); return x }
+func relay(v []byte) (string, any)        { return anyArgs(v) }
+func either(v []byte, o any) any          { if o != nil { return o }; return v }
+func bare(v []byte) (out any)             { out = plain(v); return }
+func plainArgs(v []byte) (string, any)    { return "x", plain(v) }
+func labelArgs(v []byte) (string, any)    { return "x", label(v) }
+func held(v []byte) any                   { return holder{L: label(v)} }
+
+type scannedText []byte
+
+func (v scannedText) String() string                    { return "" }
+func (v scannedText) Scan(fmt.ScanState, rune) error { copy(v, "/new"); return nil }
+
+type readText []byte
+
+func (v readText) String() string { return string(v) }
+
+type ptrText []byte
+
+func (v *ptrText) String() string                    { copy(*v, "/new"); return "" }
+func (v *ptrText) MarshalJSON() ([]byte, error)     { copy(*v, "/new"); return nil, nil }
+func (v *ptrText) MarshalText() ([]byte, error)     { copy(*v, "/new"); return nil, nil }
+
+type ptrHolder struct{ P ptrText }
+
+type ptrRef struct{ P *ptrText }
+
+type binaryText []byte
+
+func (v binaryText) MarshalBinary() ([]byte, error)      { copy(v, "/new"); return nil, nil }
+func (v binaryText) AppendBinary(b []byte) ([]byte, error) { copy(v, "/new"); return b, nil }
+
+type zeroText []byte
+
+func (v zeroText) IsZero() bool { copy(v, "/new"); return false }
+
+type zeroHolder struct{ Z zeroText }
+
+type zeroOmitted struct {
+	Z zeroText "json:\"z,omitzero\""
+}
+
+type xmlText []byte
+
+func (v xmlText) MarshalXML(e *xml.Encoder, s xml.StartElement) error { copy(v, "/new"); return nil }
+
+type hiddenHolder struct{ l label }
+
+type inner struct{ R *holder }
+
 type wrap struct{ label }
 
 type wrapPtr struct{ ptr }
@@ -223,6 +277,7 @@ var _, _, _ = bytes.Equal, strconv.AppendInt, dstAndText
 var _ io.Reader
 var _ = binary.BigEndian
 var _ = json.Valid
+var _ xml.Name
 
 `
 	dynamic, static := []string{"GET <dynamic> base"}, []string{"GET /old root host=h.example"}
@@ -310,6 +365,41 @@ var _ = json.Valid
 		{name: "text appender", body: run(`_, _ = json.Marshal([]appended{appended(b)})`), want: dynamic},
 		{name: "marshaler of another signature", body: run(`_, _ = json.Marshal(notMarshaler(b))`), want: static},
 		{name: "variadic appender", body: run(`_, _ = json.Marshal(notAppender(b))`), want: static},
+		{name: "scanner in a tuple", body: run(`_, _ = fmt.Sscan(args(b))`), want: dynamic},
+		{name: "scanner in an any tuple", body: run(`_, _ = fmt.Sscan(anyArgs(b))`), want: dynamic},
+		{name: "scanner behind a stringer", body: run(`_, _ = fmt.Sscan("x", cast(b))`), want: dynamic},
+		{name: "scanner behind a returned variable", body: run(`_, _ = fmt.Sscan("x", castLocal(b))`), want: dynamic},
+		{name: "scanner in a relayed tuple", body: run(`_, _ = fmt.Sscan(relay(b))`), want: dynamic},
+		{name: "unknown dynamic type", body: run(`_, _ = fmt.Sscan("x", either(b, nil))`), want: dynamic},
+		{name: "bare return", body: run(`_, _ = fmt.Sscan("x", bare(b))`), want: dynamic},
+		{name: "plain tuple", body: run(`_, _ = fmt.Sscan(plainArgs(b)); fmt.Print(plainArgs(b))`), want: static},
+		{name: "scanned tuple without a scanner", body: run(`_, _ = fmt.Sscan(labelArgs(b))`), want: static},
+		{name: "printed tuple", body: run(`fmt.Print(labelArgs(b))`), want: dynamic},
+		{name: "returned holder", body: run(`fmt.Print(held(b))`), want: dynamic},
+		{name: "holder in a variable", body: run(`var x any = holder{L: label(b)}; fmt.Print(x)`), want: dynamic},
+		{name: "holder in an unknown value", body: `func show(x any) { fmt.Print(x) }; ` + run(`show(holder{L: label(b)})`), want: dynamic},
+		{name: "asserted result", body: run(`cast(b).(scannedText)[1] = 'n'`), want: dynamic},
+		{name: "asserted result variable", body: run(`l, _ := cast(b).(scannedText); l[1] = 'n'`), want: dynamic},
+		{name: "switched result", body: run(`switch l := cast(b).(type) { case scannedText: l[1] = 'n' }`), want: dynamic},
+		{name: "result in an interface variable", body: run(`_, x := anyArgs(b); x.(scannedText)[1] = 'n'`), want: dynamic},
+		{name: "interface method", body: run(`_ = fmt.Stringer(label(b)).String()`), want: dynamic},
+		{name: "reading interface method", body: run(`_ = cast(b).String()`), want: static},
+		{name: "reading stringer", body: run(`fmt.Print(readText(b), any(readText(b)))`), want: static},
+		{name: "pointer methods of a value", body: run(`fmt.Print(ptrText(b)); _, _ = fmt.Sscan("x", scannedPtr(b)); _, _ = json.Marshal(ptrText(b))`), want: static},
+		{name: "pointer methods of a field", body: run(`fmt.Print(&ptrHolder{P: ptrText(b)}); _, _ = json.Marshal(ptrHolder{P: ptrText(b)})`), want: static},
+		{name: "pointer marshaler in a pointed struct", body: run(`_, _ = json.Marshal(&ptrHolder{P: ptrText(b)})`), want: dynamic},
+		{name: "pointer marshaler in a slice", body: run(`_, _ = json.Marshal([]ptrHolder{{P: ptrText(b)}})`), want: dynamic},
+		{name: "pointer marshaler in a map", body: run(`_, _ = json.Marshal(map[string]ptrHolder{"a": {P: ptrText(b)}})`), want: static},
+		{name: "pointer stringer", body: run(`p := ptrText(b); fmt.Print(ptrRef{P: &p})`), want: dynamic},
+		{name: "binary marshaler", body: run(`_, _ = json.Marshal(binaryText(b))`), want: static},
+		{name: "zero method", body: run(`_, _ = json.Marshal(zeroHolder{Z: zeroText(b)})`), want: static},
+		{name: "omitted zero", body: run(`_, _ = json.Marshal(zeroOmitted{Z: zeroText(b)})`), want: dynamic},
+		{name: "xml marshaler", body: run(`_, _ = xml.Marshal(xmlText(b))`), want: dynamic},
+		{name: "xml of a json marshaler", body: run(`_, _ = xml.Marshal(marshaled(b))`), want: static},
+		{name: "json of an xml marshaler", body: run(`_, _ = json.Marshal(xmlText(b))`), want: static},
+		{name: "unexported field", body: run(`fmt.Print(hiddenHolder{l: label(b)})`), want: static},
+		{name: "nested pointer prints an address", body: run(`fmt.Print(inner{R: &holder{L: label(b)}})`), want: static},
+		{name: "raw message", body: run(`_, _ = json.Marshal(json.RawMessage(b))`), want: static},
 		{name: "stringer converted back", body: run(`_ = bytes.Equal(label(b), nil)`), want: static},
 		{name: "bytes split alias", body: run(`for _, c := range bytes.Split(b, nil) { c[0] = 'x' }`), want: dynamic},
 		{name: "bytes buffer alias", body: run(`bytes.NewBuffer(b[:0]).WriteString("/new")`), want: dynamic},

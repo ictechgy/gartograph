@@ -29,13 +29,15 @@ type refGraph struct {
 	sources, targets map[any][]any
 	mutated          map[any]bool
 	order            []any
-	// printed는 인터페이스로 넘긴 값의 타입 가운데 이미 필드까지 본 것이다 — 같은 타입을 출력하는 호출마다 다시 걷지 않는다.
-	printed map[heldType]bool
+	// held는 인터페이스로 넘긴 값의 타입 가운데 이미 필드까지 본 것이다 — 같은 타입을 출력하는 호출마다 다시 걷지 않는다.
+	held map[heldType]bool
+	// fields는 모듈 struct의 바이트 슬라이스 필드다. 인터페이스에 무엇이 들었는지 모를 때 그 안에 있을 수 있는 필드다.
+	fields []*types.Var
 }
 
 // newRefGraph는 빈 그래프다.
 func newRefGraph() *refGraph {
-	return &refGraph{sources: map[any][]any{}, targets: map[any][]any{}, mutated: map[any]bool{}, printed: map[heldType]bool{}}
+	return &refGraph{sources: map[any][]any{}, targets: map[any][]any{}, mutated: map[any]bool{}, held: map[heldType]bool{}}
 }
 
 // flow는 src의 값이 dst 이름으로도 불린다는 것을 적는다.
@@ -87,6 +89,11 @@ func (g *refGraph) solve() (through, seen map[any]bool) {
 func (idx *valueIndex) indexReferences(pkgs []*packages.Package) {
 	g := newRefGraph()
 	for _, p := range pkgs {
+		if p.TypesInfo != nil {
+			g.fields = append(g.fields, sliceFields(p.TypesInfo)...)
+		}
+	}
+	for _, p := range pkgs {
 		if p.TypesInfo == nil {
 			continue
 		}
@@ -134,6 +141,11 @@ func (idx *valueIndex) observeReference(g *refGraph, info *types.Info, n ast.Nod
 		}
 	case *ast.SendStmt:
 		g.mutate(idx.refOf(info, node.Value))
+	case *ast.TypeAssertExpr:
+		if node.Type == nil {
+			// 타입 스위치의 변수는 갈래마다 다른 객체라 잇지 않는다.
+			g.mutate(idx.refOf(info, node.X))
+		}
 	case *ast.CompositeLit:
 		idx.literalReferences(g, info, node)
 	case *ast.CallExpr:
@@ -197,10 +209,11 @@ func isURLRoutingField(info *types.Info, sel *ast.SelectorExpr) bool {
 }
 
 // embeddedOwner는 승격한 필드 선택(`h.Path`)이 거친 마지막 임베드 필드다. 승격이 아니면 nil이다.
-func embeddedOwner(s *types.Selection) *types.Var {
-	path := s.Index()
+func embeddedOwner(s *types.Selection) *types.Var { return ownerAt(s.Recv(), s.Index()) }
+
+// ownerAt은 타입 t에서 path로 찾은 필드·메서드가 거친 마지막 임베드 필드다(거치지 않으면 nil).
+func ownerAt(t types.Type, path []int) *types.Var {
 	var owner *types.Var
-	t := s.Recv()
 	for _, i := range path[:len(path)-1] {
 		st, ok := derefStruct(t)
 		if !ok {
@@ -236,13 +249,18 @@ func (idx *valueIndex) pointerRef(info *types.Info, expr ast.Expr) any {
 // assignReferences는 대입의 흐름을 적는다. 참조 이름이 없는 자리(슬라이스 원소, any 변수)에 넣은 값은 추적하지 못한다.
 func (idx *valueIndex) assignReferences(g *refGraph, info *types.Info, lhs, rhs []ast.Expr) {
 	if len(rhs) == 1 && len(lhs) > 1 {
+		if assert, ok := unparen(rhs[0]).(*ast.TypeAssertExpr); ok && !isBlank(lhs[0]) {
+			idx.passReference(g, idx.refOf(info, lhs[0]), idx.refOf(info, assert))
+		}
 		call, ok := unparen(rhs[0]).(*ast.CallExpr)
 		if !ok {
 			return
 		}
-		if target := idx.resolveCall(info, call); target.fn != nil && idx.bodies[target.fn] {
-			for i, target0 := range lhs {
-				g.flow(idx.refOf(info, target0), resultRef{fn: target.fn, index: i})
+		if target := idx.resolveCall(info, call); target.fn != nil && idx.declares(target.fn) {
+			for i, name := range lhs {
+				if !isBlank(name) {
+					idx.passReference(g, idx.refOf(info, name), resultRef{fn: target.fn, index: i})
+				}
 			}
 		}
 		return
@@ -251,11 +269,17 @@ func (idx *valueIndex) assignReferences(g *refGraph, info *types.Info, lhs, rhs 
 		return
 	}
 	for i := range lhs {
-		if id, ok := unparen(lhs[i]).(*ast.Ident); ok && id.Name == "_" {
+		if isBlank(lhs[i]) {
 			continue
 		}
 		idx.passReference(g, idx.refOf(info, lhs[i]), idx.refOf(info, rhs[i]))
 	}
+}
+
+// isBlank는 버리는 이름(`_`)인지 본다.
+func isBlank(expr ast.Expr) bool {
+	id, ok := unparen(expr).(*ast.Ident)
+	return ok && id.Name == "_"
 }
 
 // passReference는 값을 이름에 넘긴다. 받을 이름이 없으면 어디서든 고칠 수 있다고 본다.
@@ -326,7 +350,7 @@ func (idx *valueIndex) callReferences(g *refGraph, info *types.Info, call *ast.C
 	if target.receiverFirst() && isURLUnmarshal(target.fn) {
 		idx.unmarshalsURL(g, info, target.selection, target.recv)
 	}
-	tracked := target.lit != nil || (target.fn != nil && idx.bodies[target.fn])
+	tracked := target.lit != nil || (target.fn != nil && idx.declares(target.fn))
 	if tracked && target.receiverFirst() {
 		idx.receiverReference(g, info, target.fn, target.selection, target.recv)
 	}
@@ -337,11 +361,7 @@ func (idx *valueIndex) callReferences(g *refGraph, info *types.Info, call *ast.C
 	for i, arg := range target.args {
 		src := idx.refOf(info, arg)
 		if !tracked {
-			operand := concreteOperand(info, arg)
-			if src != nil && mutatesArgument(target.fn, i, operand) {
-				g.mutate(src)
-			}
-			mutateHeldFields(g, target.fn, i, operand)
+			idx.foreignArgument(g, target.fn, i, src, idx.dynamicTypes(info, arg, 0))
 			continue
 		}
 		if src == nil {
@@ -375,7 +395,7 @@ func (idx *valueIndex) firstResult(info *types.Info, call *ast.CallExpr) any {
 	if !ok {
 		return nil
 	}
-	if source := idx.resolveCall(info, inner); source.fn != nil && idx.bodies[source.fn] {
+	if source := idx.resolveCall(info, inner); source.fn != nil && idx.declares(source.fn) {
 		return resultRef{fn: source.fn}
 	}
 	return nil
@@ -432,10 +452,14 @@ func (idx *valueIndex) boundReceiver(g *refGraph, info *types.Info, sel *ast.Sel
 	if !ok {
 		return
 	}
+	if types.IsInterface(s.Recv()) {
+		idx.dispatched(g, idx.refOf(info, sel.X), fn, idx.dynamicTypes(info, sel.X, 0))
+		return
+	}
 	if isURLUnmarshal(fn) {
 		idx.unmarshalsURL(g, info, s, sel.X)
 	}
-	if fn = fn.Origin(); idx.bodies[fn] {
+	if fn = fn.Origin(); idx.declares(fn) {
 		idx.receiverReference(g, info, fn, s, sel.X)
 	} else {
 		idx.foreignReceiver(g, info, fn, s, sel.X)
@@ -513,7 +537,7 @@ func (idx *valueIndex) tupleReferences(g *refGraph, info *types.Info, call *ast.
 		return
 	}
 	source := idx.resolveCall(info, inner)
-	if source.fn == nil || !idx.bodies[source.fn] {
+	if source.fn == nil || !idx.declares(source.fn) {
 		return
 	}
 	shift := 0
@@ -522,13 +546,11 @@ func (idx *valueIndex) tupleReferences(g *refGraph, info *types.Info, call *ast.
 	}
 	for i := range source.sig.Results().Len() {
 		if !tracked {
-			mutateHeldFields(g, target.fn, i-shift, source.sig.Results().At(i).Type())
-		}
-		if !tracked && !mutatesArgument(target.fn, i-shift, source.sig.Results().At(i).Type()) {
+			idx.foreignArgument(g, target.fn, i-shift, resultRef{fn: source.fn, index: i}, idx.dynamicTypes(info, inner, i))
 			continue
 		}
 		var dst any
-		if param := fixedParam(target.sig, i-shift); tracked && param != nil && isReferenceType(param.Type()) {
+		if param := fixedParam(target.sig, i-shift); param != nil && isReferenceType(param.Type()) {
 			dst = param
 		}
 		idx.passReference(g, dst, resultRef{fn: source.fn, index: i})
@@ -569,7 +591,7 @@ func (idx *valueIndex) returnReferences(g *refGraph, info *types.Info, fn *types
 				g.flow(dst, results.At(i))
 			case len(ret.Results) == 1:
 				if call, ok := unparen(ret.Results[0]).(*ast.CallExpr); ok {
-					if target := idx.resolveCall(info, call); target.fn != nil && idx.bodies[target.fn] {
+					if target := idx.resolveCall(info, call); target.fn != nil && idx.declares(target.fn) {
 						g.flow(dst, resultRef{fn: target.fn, index: i})
 					}
 				}
@@ -613,13 +635,16 @@ func (idx *valueIndex) refOf(info *types.Info, expr ast.Expr) any {
 			if ok && isReferenceType(v.Type()) {
 				return v.Origin()
 			}
+		case *ast.TypeAssertExpr:
+			expr = e.X // `cast(b).(label)`은 인터페이스에 든 같은 슬라이스다
+			continue
 		case *ast.CallExpr:
 			if inner := interfaceOperand(info, e); inner != nil {
 				expr = inner // `any(label(b))`는 같은 슬라이스를 담는다
 				continue
 			}
-			if !isReferenceType(info.TypeOf(e)) {
-				return nil
+			if t := info.TypeOf(e); t == nil || !(isReferenceType(t) || types.IsInterface(t)) {
+				return nil // 인터페이스를 돌려주는 모듈 함수의 결과는 그 안에 든 슬라이스의 이름이다
 			}
 			if info.Types[e.Fun].IsType() && len(e.Args) == 1 && !sharesOperand(info.TypeOf(e.Args[0])) && !passesTuple(info, e) {
 				return nil // 문자열에서 만든 슬라이스는 새 배열이다
@@ -641,7 +666,7 @@ func (idx *valueIndex) refOf(info *types.Info, expr ast.Expr) any {
 				expr = target.args[0]
 				continue
 			}
-			if target.fn != nil && idx.bodies[target.fn] {
+			if target.fn != nil && idx.declares(target.fn) {
 				return resultRef{fn: target.fn}
 			}
 		}
@@ -701,14 +726,6 @@ func interfaceOperand(info *types.Info, expr ast.Expr) ast.Expr {
 	return call.Args[0]
 }
 
-// concreteOperand는 인터페이스 변환을 벗긴 식의 타입이다 — 받는 쪽은 그 타입의 메서드를 부른다.
-func concreteOperand(info *types.Info, expr ast.Expr) types.Type {
-	for inner := interfaceOperand(info, expr); inner != nil; inner = interfaceOperand(info, expr) {
-		expr = inner
-	}
-	return info.TypeOf(expr)
-}
-
 // isSlicePointer는 바이트·룬 슬라이스를 가리키는 포인터(`*label`)인지 본다.
 func isSlicePointer(t types.Type) bool {
 	if t == nil {
@@ -757,7 +774,7 @@ func isTextUnit(t types.Type) bool {
 // readOnlyPackages는 받은 URL·바이트를 고치지 않는 표준 라이브러리 패키지다. 그 밖의 모듈 밖 함수는 고칠 수 있다고 본다.
 var readOnlyPackages = map[string]bool{
 	"fmt": true, "log": true, "log/slog": true, "errors": true, "strings": true, "net/url": true,
-	"net/http": true, "net/http/httputil": true, "net/http/cookiejar": true, "encoding/json": true,
+	"net/http": true, "net/http/httputil": true, "net/http/cookiejar": true, "encoding/json": true, "encoding/xml": true,
 	"bytes": true, "strconv": true,
 }
 
@@ -783,211 +800,7 @@ func readsOnly(fn *types.Func) bool {
 	if fn.Pkg().Path() == "bytes" && fn.Signature().Recv() == nil && sharesBytes[fn.Name()] {
 		return false
 	}
-	return !strings.HasPrefix(fn.Name(), "Unmarshal")
-}
-
-// mutatesArgument는 모듈 밖 함수가 타입이 t인 i번째 논리 인자(리시버면 -1)의 내용을 고칠 수 있는지 본다.
-// 인터페이스로 받는 인자(fmt의 `...any`, json.Marshal의 any)는 그 값의 String·Format·MarshalJSON을 부를 수 있어, 받는
-// 함수가 부르는 메서드를 가진 타입이면 그 메서드가 고칠 수 있다고 본다.
-func mutatesArgument(fn *types.Func, i int, t types.Type) bool {
-	if !readsOnly(fn) {
-		return true
-	}
-	if isURLPointer(t) {
-		return false
-	}
-	return writesText(fn, i) || (takesInterface(fn.Signature(), i) && callsMethodOf(fn, i, t))
-}
-
-// mutateHeldFields는 읽기만 하는 함수가 인터페이스로 받은 struct를 출력하며 필드의 메서드를 부르는 자리를 적는다.
-// `fmt.Print(S{L: label(b)})`는 L의 String을 부른다. 바깥 struct가 스스로 그 메서드를 가지면(임베드로 승격한 것 포함) 안의
-// 슬라이스 모두에 닿을 수 있다.
-func mutateHeldFields(g *refGraph, fn *types.Func, i int, operand types.Type) {
-	if !readsOnly(fn) || !takesInterface(fn.Signature(), i) {
-		return
-	}
-	start := heldType{t: operand, by: fn.Pkg().Path(), scan: scansInto(fn), any: takesAny(fn.Signature(), i)}
-	for queue := []heldType{start}; len(queue) > 0; queue = queue[1:] {
-		at := queue[0]
-		if at.t == nil || g.printed[at] {
-			continue
-		}
-		g.printed[at] = true
-		called := at.called || callsMethodOf(fn, i, at.t)
-		if at.scan && !called {
-			continue // Scan 계열은 인자 자신의 Scan만 부르고 필드로 내려가지 않는다
-		}
-		if st, ok := at.t.Underlying().(*types.Struct); ok {
-			for j := range st.NumFields() {
-				field := st.Field(j)
-				if !isReferenceType(field.Type()) {
-					queue = append(queue, heldType{t: field.Type(), by: at.by, scan: at.scan, any: at.any, called: called})
-				} else if !isURLPointer(field.Type()) && (called || callsMethodOf(fn, i, field.Type())) {
-					g.mutate(field.Origin())
-				}
-			}
-			continue
-		}
-		if elem, ok := at.t.Underlying().(interface{ Elem() types.Type }); ok {
-			queue = append(queue, heldType{t: elem.Elem(), by: at.by, scan: at.scan, any: at.any, called: called})
-		}
-	}
-}
-
-// heldType은 인터페이스로 넘긴 값 안의 타입 하나다. by·scan·any는 받는 함수의 패키지, fmt의 Scan 계열인지, 메서드 없는 인터페이스로 받는지이고, called는
-// 바깥 struct의 메서드가 불려 안의 슬라이스에 닿을 수 있는지다.
-type heldType struct {
-	t      types.Type
-	by     string
-	scan   bool
-	any    bool
-	called bool
-}
-
-// typeTest는 타입 하나가 찾는 타입인지 본다.
-type typeTest func(types.Type) bool
-
-// methodShape는 받는 함수가 찾는 메서드의 파라미터와 결과다.
-type methodShape struct{ params, results []typeTest }
-
-// sameType은 t와 같은 타입인지 보는 검사다. 별칭(`type octet = byte`)은 go/types가 푼다.
-func sameType(t types.Type) typeTest {
-	return func(got types.Type) bool { return types.Identical(got, t) }
-}
-
-// declaredType은 표준 라이브러리의 이름 있는 타입인지 보는 검사다. 그 패키지를 싣지 않고도 견주려고 이름으로 본다.
-func declaredType(path, name string) typeTest {
-	return func(got types.Type) bool {
-		named, ok := types.Unalias(got).(*types.Named)
-		return ok && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == path && named.Obj().Name() == name
-	}
-}
-
-// pointerTo는 test에 맞는 타입의 포인터인지 보는 검사다.
-func pointerTo(test typeTest) typeTest {
-	return func(got types.Type) bool {
-		ptr, ok := types.Unalias(got).(*types.Pointer)
-		return ok && test(ptr.Elem())
-	}
-}
-
-// 메서드 모양에 쓰는 타입들이다.
-var (
-	isError  = sameType(types.Universe.Lookup("error").Type())
-	isString = sameType(types.Typ[types.String])
-	isBool   = sameType(types.Typ[types.Bool])
-	isRune   = sameType(types.Typ[types.Int32])
-	isBytes  = sameType(types.NewSlice(types.Typ[types.Uint8]))
-)
-
-// formatMethods는 fmt가 값을 출력할 때, scanMethods는 읽어 들일 때(fmt.Scanner), marshalMethods는 encoding/json이 부르는
-// 메서드다. encoding/json은 v2 구현 위에서 돌아 덧붙이는 직렬화 메서드와 `omitzero`의 IsZero도 부른다.
-var (
-	formatMethods = map[string]methodShape{
-		"String": {results: []typeTest{isString}}, "GoString": {results: []typeTest{isString}}, "Error": {results: []typeTest{isString}},
-		"Format": {params: []typeTest{declaredType("fmt", "State"), isRune}},
-	}
-	scanMethods = map[string]methodShape{
-		"Scan": {params: []typeTest{declaredType("fmt", "ScanState"), isRune}, results: []typeTest{isError}},
-	}
-	marshalMethods = map[string]methodShape{
-		"MarshalJSON":   {results: []typeTest{isBytes, isError}},
-		"MarshalText":   {results: []typeTest{isBytes, isError}},
-		"MarshalBinary": {results: []typeTest{isBytes, isError}},
-		"AppendText":    {params: []typeTest{isBytes}, results: []typeTest{isBytes, isError}},
-		"AppendBinary":  {params: []typeTest{isBytes}, results: []typeTest{isBytes, isError}},
-		"MarshalJSONTo": {params: []typeTest{pointerTo(declaredType("encoding/json/jsontext", "Encoder"))}, results: []typeTest{isError}},
-		"IsZero":        {results: []typeTest{isBool}},
-	}
-	logMethods = map[string]methodShape{"LogValue": {results: []typeTest{declaredType("log/slog", "Value")}}}
-)
-
-// scansInto는 fmt의 Scan 계열(Scan·Fscanf·Sscanln…)인지 본다. 이들은 인자를 출력하지 않고 fmt.Scanner의 Scan을 부른다.
-func scansInto(fn *types.Func) bool {
-	return fn.Pkg().Path() == "fmt" && strings.Contains(strings.ToLower(fn.Name()), "scan")
-}
-
-// callsMethodOf는 함수가 i번째 인터페이스 인자로 받은 타입 t의 메서드를 부를 수 있는지 본다. fmt·log는 출력 메서드(Scan 계열은 Scan)만,
-// encoding/json은 직렬화 메서드만 부른다. 그 밖의 함수와 `io.Writer`처럼 이름 있는 인터페이스로 받는 자리는 메서드가
-// 있기만 하면 부른다고 본다.
-func callsMethodOf(fn *types.Func, i int, t types.Type) bool {
-	if _, open := types.Unalias(t).(*types.TypeParam); open {
-		return true // 어떤 타입으로 채울지 모른다
-	}
-	if !takesAny(fn.Signature(), i) {
-		return hasMethods(t)
-	}
-	if scansInto(fn) {
-		return hasMethodShape(t, scanMethods)
-	}
-	switch fn.Pkg().Path() {
-	case "fmt", "log":
-		return hasMethodShape(t, formatMethods)
-	case "encoding/json":
-		return hasMethodShape(t, marshalMethods)
-	case "log/slog":
-		return hasMethodShape(t, formatMethods) || hasMethodShape(t, marshalMethods) || hasMethodShape(t, logMethods)
-	}
-	return hasMethods(t)
-}
-
-// hasMethodShape는 T나 *T가 이름과 서명이 맞는 메서드를 하나라도 가지는지 본다. 이름만 같고 서명이 다르면 부르지 않는다.
-func hasMethodShape(t types.Type, shapes map[string]methodShape) bool {
-	for name, shape := range shapes {
-		obj, _, _ := types.LookupFieldOrMethod(t, true, nil, name)
-		fn, ok := obj.(*types.Func)
-		if ok && !fn.Signature().Variadic() && matches(fn.Signature().Params(), shape.params) && matches(fn.Signature().Results(), shape.results) {
-			return true
-		}
-	}
-	return false
-}
-
-// matches는 튜플의 타입이 차례로 검사에 맞는지 본다.
-func matches(tuple *types.Tuple, tests []typeTest) bool {
-	if tuple.Len() != len(tests) {
-		return false
-	}
-	for i, test := range tests {
-		if !test(tuple.At(i).Type()) {
-			return false
-		}
-	}
-	return true
-}
-
-// takesInterface는 i번째 인자를 인터페이스로 받는지 본다(가변 파라미터는 원소로).
-func takesInterface(sig *types.Signature, i int) bool {
-	t := argumentType(sig, i)
-	return t != nil && types.IsInterface(t)
-}
-
-// takesAny는 i번째 인자를 메서드 없는 인터페이스로 받는지 본다.
-func takesAny(sig *types.Signature, i int) bool {
-	t := argumentType(sig, i)
-	if t == nil {
-		return false
-	}
-	iface, ok := t.Underlying().(*types.Interface)
-	return ok && iface.Empty()
-}
-
-// argumentType은 i번째 인자를 받는 타입이다(가변 파라미터는 원소, 없으면 nil).
-func argumentType(sig *types.Signature, i int) types.Type {
-	last := sig.Params().Len() - 1
-	if i < 0 || last < 0 {
-		return nil
-	}
-	t := sig.Params().At(min(i, last)).Type()
-	if slice, ok := t.(*types.Slice); ok && sig.Variadic() && i >= last {
-		t = slice.Elem()
-	}
-	return t
-}
-
-// hasMethods는 T나 *T에 메서드가 있는 타입인지 본다.
-func hasMethods(t types.Type) bool {
-	return types.NewMethodSet(t).Len() > 0 || types.NewMethodSet(types.NewPointer(t)).Len() > 0
+	return !strings.HasPrefix(fn.Name(), "Unmarshal") && !strings.HasPrefix(fn.Name(), "Decode")
 }
 
 // writesText는 읽기만 하는 패키지의 함수 가운데 i번째 인자로 받은 바이트 슬라이스에 써넣는 것인지 본다: Reader의 Read
