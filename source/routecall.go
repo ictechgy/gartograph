@@ -193,9 +193,10 @@ func (idx *valueIndex) funcVarValue(info *types.Info, expr ast.Expr) (assignedVa
 type funcUse int
 
 const (
-	useCalled  funcUse = iota // 바로 부른다
-	useAliased                // 한 번만 대입된 변수에 담는다 — 그 변수의 쓰임이 대신 세어진다
-	useValue                  // 그 밖의 값 자리(인자·필드·슬라이스·반환) — 누가 어떻게 부르는지 모른다
+	useCalled   funcUse = iota // 바로 부른다
+	useAliased                 // 한 번만 대입된 변수에 담는다 — 그 변수의 쓰임이 대신 세어진다
+	useCompared                // nil과 견준다 — 부르지도 넘기지도 않는다
+	useValue                   // 그 밖의 값 자리(인자·필드·슬라이스·반환) — 누가 어떻게 부르는지 모른다
 )
 
 // funcUseOf는 조상 스택(끝이 식 자신)으로 함수 식의 자리를 가른다.
@@ -215,6 +216,11 @@ func (idx *valueIndex) funcUseOf(info *types.Info, path []ast.Node) funcUse {
 				return useValue
 			}
 			expr = parent
+		case *ast.BinaryExpr:
+			if parent.Op == token.EQL || parent.Op == token.NEQ {
+				return useCompared // 함수 값은 nil하고만 견줄 수 있다
+			}
+			return useValue
 		case *ast.CallExpr:
 			if parent.Fun == expr {
 				return useCalled
@@ -259,7 +265,12 @@ func (idx *valueIndex) singleFuncVar(info *types.Info, lhs ast.Expr) bool {
 		obj = info.Uses[id]
 	}
 	v, ok := obj.(*types.Var)
-	return ok && !v.IsField() && !idx.params[v] && !idx.unknown[v] && !exportedPackageVar(v) && len(idx.assigns[v]) == 1
+	return ok && idx.tracksFuncVar(v)
+}
+
+// tracksFuncVar는 funcVarValue가 따라갈 수 있는, 한 번만 대입된 변수인지 본다.
+func (idx *valueIndex) tracksFuncVar(v *types.Var) bool {
+	return !v.IsField() && !idx.params[v] && !idx.unknown[v] && !exportedPackageVar(v) && len(idx.assigns[v]) == 1
 }
 
 // passedHandler는 함수가 받은 핸들러를 경로를 바꾸지 않고 그대로 넘기는 미들웨어임이 증명되면 그 파라미터

@@ -632,9 +632,39 @@ func (w *flowWalker) escape(expr ast.Expr) {
 		return
 	}
 	t := w.info().TypeOf(expr)
-	if isRouterType(t) || len(w.f.handlers[originOf(serveHTTPFunc(t))]) > 0 {
+	if w.f.carriesRouter(t) || w.f.forwards(w.info(), expr) {
 		w.f.escapes = append(w.f.escapes, flowSite{expr: expr, pkg: w.p})
 	}
+}
+
+// carriesRouter는 타입이 라우터이거나 라우터에 요청을 넘기는 모듈 핸들러인지 본다.
+func (f *routeFlow) carriesRouter(t types.Type) bool {
+	return isRouterType(t) || len(f.handlers[originOf(serveHTTPFunc(t))]) > 0
+}
+
+// forwards는 함수 값 식이 라우터의 ServeHTTP(`m.ServeHTTP`, `http.HandlerFunc(m.ServeHTTP)`)나 그것을 한 번만 담은
+// 변수인지 본다. 그 함수를 핸들러로 쓰는 것은 라우터를 쓰는 것과 같다.
+func (f *routeFlow) forwards(info *types.Info, expr ast.Expr) bool {
+	if t := info.TypeOf(expr); t == nil {
+		return false
+	} else if _, isFunc := t.Underlying().(*types.Signature); !isFunc {
+		return false
+	}
+	for range 4 * maxFuncAliases {
+		if f.carriesRouter(info.TypeOf(expr)) {
+			return true
+		}
+		if inner := f.passThrough(info, expr); inner != nil {
+			expr = inner
+			continue
+		}
+		next, ok := f.idx.funcVarValue(info, expr)
+		if !ok {
+			return false
+		}
+		expr, info = next.expr, next.pkg.TypesInfo
+	}
+	return false
 }
 
 // escapeContents는 풀지 못한 함수나 채널이 받은 값 안의 라우터 필드를 빠져나간 것으로 적는다 — 받는 쪽이 어느 접두사에
@@ -752,6 +782,7 @@ func (w *flowWalker) assign(s *ast.AssignStmt) {
 	if len(s.Lhs) == len(s.Rhs) {
 		for i := range s.Lhs {
 			w.flowInto(s.Lhs[i], s.Rhs[i])
+			w.publish(s.Lhs[i], w.info().TypeOf(s.Rhs[i]))
 			w.observeGinSetting(s.Lhs[i], s.Rhs[i])
 			w.observeRestyBase(s.Lhs[i], s.Rhs[i])
 		}
@@ -759,6 +790,52 @@ func (w *flowWalker) assign(s *ast.AssignStmt) {
 	}
 	if len(s.Rhs) == 1 {
 		w.tupleInto(s.Lhs, s.Rhs[0])
+		if tuple, ok := w.info().TypeOf(s.Rhs[0]).(*types.Tuple); ok {
+			for i := range min(tuple.Len(), len(s.Lhs)) {
+				w.publish(s.Lhs[i], tuple.At(i).Type())
+			}
+		}
+	}
+}
+
+// publish는 다른 모듈이 읽을 수 있는 공개 패키지 변수(나 그 필드·원소)에 타입 t의 값을 넣는 대입에서, 그 안의 라우터를
+// 빠져나간 것으로 적는다. 바깥에서 어느 접두사에 마운트할지 모른다.
+func (w *flowWalker) publish(lhs ast.Expr, t types.Type) {
+	if !w.exportedRoot(lhs) {
+		return
+	}
+	if obj := w.targetObject(lhs); obj != nil && isRouterType(obj.Type()) {
+		w.f.escapes = append(w.f.escapes, flowSite{cell: w.f.cell(obj)})
+		return
+	}
+	w.escapeHeld(t)
+	for _, cell := range w.f.routerFields(t) {
+		w.f.escapes = append(w.f.escapes, flowSite{cell: cell})
+	}
+}
+
+// exportedRoot는 대입 대상이 공개 패키지 변수이거나 그 안의 자리(`Exported.M`, `Registry["a"]`, `*Exported`)인지 본다.
+func (w *flowWalker) exportedRoot(expr ast.Expr) bool {
+	for {
+		switch e := expr.(type) {
+		case *ast.ParenExpr:
+			expr = e.X
+		case *ast.StarExpr:
+			expr = e.X
+		case *ast.IndexExpr:
+			expr = e.X
+		case *ast.SelectorExpr:
+			if w.info().Selections[e] == nil {
+				expr = e.Sel // 패키지 한정 변수
+				continue
+			}
+			expr = e.X
+		case *ast.Ident:
+			v, ok := w.info().ObjectOf(e).(*types.Var)
+			return ok && exportedPackageVar(v)
+		default:
+			return false
+		}
 	}
 }
 
@@ -767,6 +844,10 @@ func (w *flowWalker) valueSpec(s *ast.ValueSpec) {
 	if len(s.Names) == len(s.Values) {
 		for i := range s.Names {
 			w.flowInto(s.Names[i], s.Values[i])
+			// 공개 라우터 변수의 선언 자체는 모듈 안의 등록·서빙으로 읽는다. 라우터를 담은 struct만 본다.
+			if t := w.info().TypeOf(s.Values[i]); !isRouterType(t) {
+				w.publish(s.Names[i], t)
+			}
 		}
 		return
 	}
@@ -882,7 +963,7 @@ func (w *flowWalker) composite(lit *ast.CompositeLit) {
 			field = st.Field(i)
 		}
 		if field == nil {
-			w.escape(value)
+			w.intoUntracked(w.info().TypeOf(lit), value)
 			continue
 		}
 		w.intoVar(field, value)
@@ -896,8 +977,24 @@ func (w *flowWalker) intoVar(v *types.Var, value ast.Expr) {
 		w.serve(value)
 	case isRouterType(v.Type()) && (v.Pkg() == nil || w.f.module[v.Pkg()]):
 		w.addFlow(v, value)
+	case w.f.idx.tracksFuncVar(v) && w.f.forwards(w.info(), value):
+		// 라우터의 ServeHTTP를 한 번만 담은 변수는 eval이 따라간다 — 그 변수의 쓰임이 대신 세어진다.
+	case v.IsField():
+		w.intoUntracked(v.Type(), value)
 	default:
 		w.escape(value)
+	}
+}
+
+// intoUntracked는 추적하지 않는 필드나 원소에 넣은 값을 적는다. 인터페이스 자리(`[]any{box}`, `Holder{V: box}`)에 넣은
+// struct는 꺼내 쓰는 자리를 타입으로 잇지 못하므로 안의 라우터도 빠져나간 것으로 본다.
+func (w *flowWalker) intoUntracked(dst types.Type, value ast.Expr) {
+	w.escape(value)
+	if elem, ok := dst.Underlying().(interface{ Elem() types.Type }); ok {
+		dst = elem.Elem()
+	}
+	if types.IsInterface(dst) {
+		w.escapeContents(value)
 	}
 }
 
@@ -1013,6 +1110,11 @@ func (w *flowWalker) call(call *ast.CallExpr) {
 	key := funcKey(target.fn)
 	if spec, ok := routeAPI[key]; ok {
 		w.registration(call, target, spec)
+		return
+	}
+	if target.recv != nil && target.fn.Name() == "ServeHTTP" {
+		// 변수에 담은 메서드 값(`f := m.ServeHTTP; f(w, r)`)과 메서드 식도 같은 라우터에 넘긴다.
+		w.serveCall(call, target.recv)
 		return
 	}
 	if sel, ok := unparen(call.Fun).(*ast.SelectorExpr); ok && sel.Sel.Name == "ServeHTTP" {
@@ -1334,12 +1436,16 @@ func (w *flowWalker) observeMiddleware(id *ast.Ident) {
 
 // eval은 식이 가리킬 수 있는 라우터 노드 집합이다(지금 칸 값 기준). 괄호·역참조·타입 단언·변환처럼
 // 값을 그대로 넘기는 포장은 반복으로 벗긴다(재귀는 심볼 순환 자기 분석에 걸린다). 읽는 법을 모르는 식은
-// 빈 집합이고, 고정점 뒤에도 비면 settle이 모르는 값으로 채운다.
+// 빈 집합이고, 고정점 뒤에도 비면 settle이 모르는 값으로 채운다. 라우터의 ServeHTTP를 담은 함수 변수는 담은 식을 따라간다.
 func (f *routeFlow) eval(info *types.Info, p *packages.Package, expr ast.Expr) nodeSet {
 	for {
 		inner := f.passThrough(info, expr)
 		if inner == nil {
-			break
+			next, ok := f.idx.funcVarValue(info, expr)
+			if !ok || !f.forwards(info, expr) {
+				break
+			}
+			inner, info, p = next.expr, next.pkg.TypesInfo, next.pkg
 		}
 		expr = inner
 	}

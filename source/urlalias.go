@@ -176,7 +176,7 @@ func (idx *valueIndex) observeInPlaceWrite(g *refGraph, info *types.Info, lhs as
 	case *ast.StarExpr:
 		g.mutate(idx.refOf(info, e.X))
 	case *ast.IndexExpr:
-		if ref := idx.refOf(info, e.X); ref != nil {
+		if ref := idx.pointerRef(info, e.X); ref != nil {
 			g.mutate(ref)
 		} else if t := info.TypeOf(e.X); t != nil {
 			if _, isArray := t.Underlying().(*types.Array); isArray {
@@ -301,9 +301,12 @@ func (idx *valueIndex) callReferences(g *refGraph, info *types.Info, call *ast.C
 		if _, builtin := info.Uses[id].(*types.Builtin); builtin {
 			switch {
 			case id.Name == "copy" || id.Name == "clear":
-				g.mutate(idx.refOf(info, call.Args[0]))
+				g.mutate(idx.argumentRef(info, call))
 			case id.Name == "append":
-				if idx.mayBeShortened(info, call.Args[0]) {
+				if passesTuple(info, call) {
+					// 결과의 첫 값이 잘라 낸 슬라이스인지 식으로 알 수 없다.
+					idx.tupleReferences(g, info, call, callTarget{}, false)
+				} else if idx.mayBeShortened(info, call.Args[0]) {
 					// 잘라 낸 슬라이스에 붙이면 결과를 버려도 원래 배열의 뒤 원소를 덮어쓴다.
 					g.mutate(idx.refOf(info, call.Args[0]))
 				}
@@ -322,6 +325,9 @@ func (idx *valueIndex) callReferences(g *refGraph, info *types.Info, call *ast.C
 		idx.unmarshalsURL(g, info, target.selection, target.recv)
 	}
 	tracked := target.lit != nil || (target.fn != nil && idx.bodies[target.fn])
+	if tracked && target.receiverFirst() && target.recv != nil {
+		idx.receiverReference(g, target.fn, idx.refOf(info, target.recv))
+	}
 	if target.tuple {
 		idx.tupleReferences(g, info, call, target, tracked)
 		return
@@ -350,6 +356,34 @@ func (idx *valueIndex) callReferences(g *refGraph, info *types.Info, call *ast.C
 	}
 }
 
+// argumentRef는 호출의 첫 인자가 가리키는 참조 값이다.
+func (idx *valueIndex) argumentRef(info *types.Info, call *ast.CallExpr) any {
+	if passesTuple(info, call) {
+		return idx.firstResult(info, call)
+	}
+	return idx.refOf(info, call.Args[0])
+}
+
+// firstResult는 다중 결과 호출 하나로 인자를 모두 채운 호출(`f(pair())`)의 첫 인자, 곧 그 함수의 첫 결과다. 모듈 함수가
+// 아니면 nil이다.
+func (idx *valueIndex) firstResult(info *types.Info, call *ast.CallExpr) any {
+	inner, ok := unparen(call.Args[0]).(*ast.CallExpr)
+	if !ok {
+		return nil
+	}
+	if source := idx.resolveCall(info, inner); source.fn != nil && idx.bodies[source.fn] {
+		return resultRef{fn: source.fn}
+	}
+	return nil
+}
+
+// receiverReference는 슬라이스를 밑 타입으로 한 모듈 타입의 메서드에 리시버로 넘어간 참조 값을 잇는다.
+func (idx *valueIndex) receiverReference(g *refGraph, fn *types.Func, src any) {
+	if recv := fn.Signature().Recv(); recv != nil && isReferenceType(recv.Type()) {
+		g.flow(recv, src)
+	}
+}
+
 // isURLUnmarshal은 받은 URL을 통째로 바꾸는 UnmarshalBinary인지 본다.
 func isURLUnmarshal(fn *types.Func) bool {
 	return fn != nil && funcKey(fn) == "net/url.URL.UnmarshalBinary"
@@ -368,6 +402,9 @@ func (idx *valueIndex) boundReceiver(g *refGraph, info *types.Info, sel *ast.Sel
 	}
 	if isURLUnmarshal(fn) {
 		idx.unmarshalsURL(g, info, s, sel.X)
+	}
+	if fn = fn.Origin(); idx.bodies[fn] {
+		idx.receiverReference(g, fn, idx.refOf(info, sel.X))
 	}
 	idx.markImplicitAddress(info, sel, s, fn)
 }
@@ -510,6 +547,11 @@ func (idx *valueIndex) refOf(info *types.Info, expr ast.Expr) any {
 		switch e := unparen(expr).(type) {
 		case *ast.SliceExpr:
 			expr = e.X
+			if star, ok := unparen(expr).(*ast.StarExpr); ok {
+				if _, isArray := info.TypeOf(star).Underlying().(*types.Array); isArray {
+					expr = star.X // `(*a)[:]`는 배열을 복사하지 않는다
+				}
+			}
 			continue
 		case *ast.Ident:
 			obj := info.Defs[e]
@@ -532,11 +574,18 @@ func (idx *valueIndex) refOf(info *types.Info, expr ast.Expr) any {
 				return nil
 			}
 			if len(e.Args) > 0 && (info.Types[e.Fun].IsType() || isAppend(info, e)) {
-				// 참조 타입 사이의 변환은 같은 값이고, append의 결과는 첫 인자의 배열을 함께 쓸 수 있다.
+				// 참조 타입 사이의 변환(슬라이스 → 배열 포인터 포함)은 같은 값이고, append의 결과는 첫 인자의 배열을 함께
+				// 쓸 수 있다.
+				if passesTuple(info, e) {
+					return idx.firstResult(info, e)
+				}
 				expr = e.Args[0]
 				continue
 			}
 			target := idx.resolveCall(info, e)
+			if trimsBytes(target.fn) && target.tuple {
+				return idx.firstResult(info, e)
+			}
 			if trimsBytes(target.fn) && len(target.args) > 0 {
 				expr = target.args[0]
 				continue
@@ -582,6 +631,9 @@ func isReferenceType(t types.Type) bool {
 	}
 	switch u := t.Underlying().(type) {
 	case *types.Pointer:
+		if array, ok := u.Elem().Underlying().(*types.Array); ok {
+			return isTextUnit(array.Elem()) // `(*[4]byte)(b)`는 b의 배열을 가리킨다
+		}
 		return typeKey(u.Elem()) == "net/url.URL"
 	case *types.Slice:
 		return isTextUnit(u.Elem())
@@ -591,8 +643,8 @@ func isReferenceType(t types.Type) bool {
 
 // isURLPointer는 타입이 *url.URL인지 본다.
 func isURLPointer(t types.Type) bool {
-	_, ok := t.Underlying().(*types.Pointer)
-	return ok && isReferenceType(t)
+	ptr, ok := t.Underlying().(*types.Pointer)
+	return ok && typeKey(ptr.Elem()) == "net/url.URL"
 }
 
 // isTextUnit은 문자열로 바꿀 수 있는 슬라이스의 원소(byte·rune)인지 본다.
@@ -634,8 +686,37 @@ func readsOnly(fn *types.Func) bool {
 }
 
 // mutatesArgument는 모듈 밖 함수가 타입이 t인 i번째 논리 인자(리시버면 -1)의 내용을 고칠 수 있는지 본다.
+// 인터페이스로 받는 인자(fmt의 `...any`, json.Marshal의 any)는 그 값의 String·Format·MarshalJSON을 부를 수 있어,
+// 메서드가 있는 타입이면 그 메서드가 고칠 수 있다고 본다.
 func mutatesArgument(fn *types.Func, i int, t types.Type) bool {
-	return !readsOnly(fn) || (writesText(fn, i) && !isURLPointer(t))
+	if !readsOnly(fn) {
+		return true
+	}
+	if isURLPointer(t) {
+		return false
+	}
+	return writesText(fn, i) || (hasMethods(t) && takesInterface(fn.Signature(), i))
+}
+
+// takesInterface는 i번째 인자를 인터페이스로 받는지 본다(가변 파라미터는 원소로).
+func takesInterface(sig *types.Signature, i int) bool {
+	last := sig.Params().Len() - 1
+	if i < 0 || last < 0 {
+		return false
+	}
+	t := sig.Params().At(min(i, last)).Type()
+	if slice, ok := t.(*types.Slice); ok && sig.Variadic() && i >= last {
+		t = slice.Elem()
+	}
+	return types.IsInterface(t)
+}
+
+// hasMethods는 T나 *T에 메서드가 있을 수 있는 타입인지 본다. 타입 파라미터는 어떤 타입으로 채울지 모른다.
+func hasMethods(t types.Type) bool {
+	if _, open := types.Unalias(t).(*types.TypeParam); open {
+		return true
+	}
+	return types.NewMethodSet(t).Len() > 0 || types.NewMethodSet(types.NewPointer(t)).Len() > 0
 }
 
 // writesText는 읽기만 하는 패키지의 함수 가운데 i번째 인자로 받은 바이트 슬라이스에 써넣는 것인지 본다: Reader의 Read

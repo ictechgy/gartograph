@@ -132,7 +132,19 @@ const host = "https://h.example"
 
 func add(b []byte) { _ = append(b, "/new"...) }
 
-func dstAndText() ([]byte, string) { return nil, "" }
+func dstAndText() ([]byte, string)     { return nil, "" }
+func parts(b []byte) ([]byte, []byte)  { return b, []byte("/") }
+func second(b []byte) ([]byte, []byte) { return []byte("/x"), b }
+func prefix(b []byte) ([]byte, byte)   { return b[:0], 'n' }
+
+type label []byte
+
+func (v label) String() string { copy(v, "/new"); return string(v) }
+func (v label) set()           { v[0] = 'n' }
+
+type plain []byte
+
+var _, _, _ = parts, second, prefix
 
 var _, _ = strings.NewReader, fmt.Append
 var _, _, _ = bytes.Equal, strconv.AppendInt, dstAndText
@@ -166,6 +178,23 @@ var _ = binary.BigEndian
 		{name: "bytes functions", body: run(`_ = bytes.Equal(b, nil) || bytes.HasPrefix(bytes.TrimSpace(b), []byte("/")); _ = bytes.ToUpper(b)`), want: static},
 		{name: "bytes copy", body: run(`c := bytes.Clone(b); c[0] = 'x'`), want: static},
 		{name: "bytes trim alias", body: run(`c := bytes.TrimSpace(b); c[0] = 'x'`), want: dynamic},
+		{name: "trimmed tuple", body: run(`p := bytes.TrimPrefix(parts(b)); p[0] = 'n'`), want: dynamic},
+		{name: "trimmed tuple of another slice", body: run(`p := bytes.TrimPrefix(second(b)); p[0] = 'n'`), want: static},
+		{name: "append to a tuple prefix", body: run(`_ = append(prefix(b))`), want: dynamic},
+		{name: "copy into a tuple", body: run(`copy(parts(b))`), want: dynamic},
+		{name: "array pointer", body: run(`a := (*[4]byte)(bytes.TrimSpace(b)); a[1] = 'n'`), want: dynamic},
+		{name: "dereferenced array pointer", body: run(`a := (*[4]byte)(b); (*a)[1] = 'n'`), want: dynamic},
+		{name: "whole array write", body: run(`a := (*[4]byte)(b); *a = [4]byte{}`), want: dynamic},
+		{name: "slice of an array pointer", body: run(`a := (*[4]byte)(b); s := (*a)[:]; s[1] = 'n'`), want: dynamic},
+		{name: "array copy", body: run(`a := [4]byte(b); a[1] = 'n'`), want: static},
+		{name: "array pointer read", body: run(`a := (*[4]byte)(b); _ = a[1]`), want: static},
+		{name: "formatted stringer", body: run(`_ = fmt.Appendf(nil, "%s", label(b))`), want: dynamic},
+		{name: "printed stringer", body: run(`l := label(b); fmt.Println(l)`), want: dynamic},
+		{name: "formatted plain type", body: run(`_ = fmt.Appendf(nil, "%s", plain(b))`), want: static},
+		{name: "receiver write", body: run(`label(b).set()`), want: dynamic},
+		{name: "stored receiver write", body: run(`f := label(b).set; f()`), want: dynamic},
+		{name: "method expression write", body: run(`label.set(b)`), want: dynamic},
+		{name: "stringer converted back", body: run(`_ = bytes.Equal(label(b), nil)`), want: static},
 		{name: "bytes split alias", body: run(`for _, c := range bytes.Split(b, nil) { c[0] = 'x' }`), want: dynamic},
 		{name: "bytes buffer alias", body: run(`bytes.NewBuffer(b[:0]).WriteString("/new")`), want: dynamic},
 		{name: "bytes reader target", body: run(`bytes.NewReader([]byte("/new")).Read(b)`), want: dynamic},
@@ -493,6 +522,7 @@ func TestConditionalBaseReceivers(t *testing.T) {
 		{name: "callback before the base", body: `func do(f func()) { f() }; func F() { a := resty.New(); do(func() { a.R().Get("/get") }); a.SetBaseURL("https://x.example/one") }`, want: []string{one, bare}},
 		{name: "stored callback before the base", body: `func run(f func()) { f() }; func F() { a := resty.New(); get := func() { a.R().Get("/get") }; run(get); a.SetBaseURL("https://x.example/one"); get() }`, want: []string{one, bare}},
 		{name: "stored callback after the base", body: `func run(f func()) { f() }; func F() { a := resty.New(); get := func() { a.R().Get("/get") }; a.SetBaseURL("https://x.example/one"); run(get); get() }`, want: []string{one}},
+		{name: "compared with nil before the base", body: `func F() { a := resty.New(); get := func() { a.R().Get("/get") }; if get == nil || nil == (get) { return }; a.SetBaseURL("https://x.example/one"); get() }`, want: []string{one}},
 		{name: "called before the base", body: `func F() { a := resty.New(); get := func() { a.R().Get("/get") }; get(); a.SetBaseURL("https://x.example/one"); get() }`, want: []string{one, bare}},
 		{name: "callback of another name", body: `func run(f func()) { f() }; func F() { a := resty.New(); get := func() { a.R().Get("/get") }; again := get; run(again); a.SetBaseURL("https://x.example/one"); get() }`, want: []string{one, bare}},
 		{name: "skipped by a labelled break", body: `func F(on bool) { a := resty.New(); set: if true { if on { break set }; a.SetBaseURL("https://x.example/one") } else { a.SetBaseURL("https://x.example/one") }; a.R().Get("/get") }`, want: []string{one, bare}},

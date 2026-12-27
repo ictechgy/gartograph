@@ -80,7 +80,7 @@ func TestRoutersEscapeInContainers(t *testing.T) {
 	const mux = "\tm := http.NewServeMux()\n\tm.HandleFunc(\"GET /a\", h)\n"
 	const inner = "\ntype inner struct{ M http.Handler }\n\ntype Box struct{ inner }\n\n"
 	const build = "\nfunc build() (Box, error) {\n" + mux + "\treturn Box{M: m}, nil\n}\n"
-	base := []string{"GET /a base"}
+	base, outer := []string{"GET /a base"}, []string{"GET /outer/a root"}
 	runRouteCases(t, httpHeader, []routeCase{
 		{name: "struct", want: base, unresolved: true, body: box + "func F(send func(Box)) {\n" + mux + "\tsend(Box{M: m})\n}"},
 		{name: "struct variable", want: base, unresolved: true, body: box + "func F(send func(Box)) {\n" + mux + "\tb := Box{M: m}\n\tsend(b)\n}"},
@@ -103,6 +103,19 @@ func TestRoutersEscapeInContainers(t *testing.T) {
 		{name: "tuple into a module function", want: []string{"GET /a root"}, body: box + build + "\nfunc F() { serve(build()) }\n\nfunc serve(b Box, e error) { http.ListenAndServe(\":80\", b.M) }"},
 		{name: "tuple into a stored module function", want: []string{"GET /a root"}, body: box + build + "\nfunc F() { run := serve; run(build()) }\n\nfunc serve(b Box, e error) { http.ListenAndServe(\":80\", b.M) }"},
 		{name: "tuple into an interface", want: base, unresolved: true, body: box + build + "\nfunc F() { keep(build()) }\n\nfunc keep(v any, e error) {}"},
+		{name: "method value behind a prefix", want: outer, body: box + build + "\nfunc F() { http.ListenAndServe(\":80\", serve(build())) }\n\nfunc serve(b Box, e error) *http.ServeMux {\n\tf := b.M.ServeHTTP\n\troot := http.NewServeMux()\n\troot.Handle(\"/outer/\", http.StripPrefix(\"/outer\", http.HandlerFunc(f)))\n\treturn root\n}"},
+		{name: "handler variable behind a prefix", want: outer, body: box + build + "\nfunc F() { serve(build()) }\n\nfunc serve(b Box, e error) {\n\tf := http.HandlerFunc(b.M.ServeHTTP)\n\tg := f\n\troot := http.NewServeMux()\n\troot.Handle(\"/outer/\", http.StripPrefix(\"/outer\", g))\n\thttp.ListenAndServe(\":80\", root)\n}"},
+		{name: "method value served", want: []string{"GET /a root"}, body: "\nfunc F() {\n" + mux + "\tf := m.ServeHTTP\n\thttp.ListenAndServe(\":80\", http.HandlerFunc(f))\n}"},
+		{name: "method value sent away", want: base, unresolved: true, body: "\nfunc F(send func(http.HandlerFunc)) {\n" + mux + "\tf := m.ServeHTTP\n\tsend(f)\n}"},
+		{name: "method value returned", want: base, unresolved: true, body: "\nfunc F() http.HandlerFunc {\n" + mux + "\treturn m.ServeHTTP\n}"},
+		{name: "method value reassigned", want: []string{"ANY /x/ root", "ANY /x/{**} root", "GET /a base"}, unresolved: true, body: "\nfunc F() {\n" + mux + "\tf := http.HandlerFunc(h)\n\tf = m.ServeHTTP\n\thttp.Handle(\"/x/\", http.StripPrefix(\"/x\", f))\n}"},
+		{name: "method value called in a handler", want: []string{"ANY /x/ root", "ANY /x/{**} root", "GET /a base"}, unresolved: true, body: "\nfunc F() {\n" + mux + "\tf := m.ServeHTTP\n\thttp.HandleFunc(\"/x/\", func(w http.ResponseWriter, r *http.Request) { r.URL.Path = \"/a\"; f(w, r) })\n}"},
+		{name: "tuple published", want: base, unresolved: true, body: box + build + "\nvar Exported Box\n\nfunc F() { publish(build()) }\n\nfunc publish(b Box, e error) { Exported = b }"},
+		{name: "field published", want: base, unresolved: true, body: box + build + "\nvar Exported Box\n\nfunc F() { publish(build()) }\n\nfunc publish(b Box, e error) { Exported.M = b.M }"},
+		{name: "tuple assigned to a published variable", want: base, unresolved: true, body: box + build + "\nvar Exported Box\n\nfunc F() { Exported, _ = build() }"},
+		{name: "element published", want: base, unresolved: true, body: box + "\nvar Registry = map[string]Box{}\n\nfunc F() {\n" + mux + "\tRegistry[\"a\"] = Box{M: m}\n}"},
+		{name: "kept in a private variable", want: []string{"GET /a root"}, body: box + build + "\nvar current Box\n\nfunc F() { keep(build()); http.ListenAndServe(\":80\", current.M) }\n\nfunc keep(b Box, e error) { current = b }"},
+		{name: "kept in an interface field", want: base, unresolved: true, body: box + "\ntype holder struct{ V any }\n\nfunc F(s *holder) {\n" + mux + "\ts.V = Box{M: m}\n}"},
 		{name: "used in the module", want: []string{"GET /a root"}, body: box + "func F() {\n" + mux + "\tb := Box{M: m}\n\thttp.ListenAndServe(\":80\", b.M)\n}"},
 	})
 }
