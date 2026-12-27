@@ -334,6 +334,8 @@ func (s *schemaScan) markBinds(info *types.Info, args []ast.Expr) {
 			queue = append(queue, e.X)
 		case *ast.SliceExpr:
 			queue = append(queue, e.X)
+		case *ast.IndexExpr:
+			queue = append(queue, e.X, e.Index)
 		case *ast.CallExpr:
 			if funcKey(calleeFunc(info, e)) == "database/sql..Named" || isAppend(info, e) {
 				queue = append(queue, e.Args...)
