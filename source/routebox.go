@@ -14,6 +14,8 @@ import (
 type paramSlot struct {
 	key any
 	at  int
+	// variadic은 나머지 인자를 모두 받는 마지막 파라미터인지다.
+	variadic bool
 }
 
 // boxSite는 라우터를 담았을 수 있는 값의 자리다. 식(expr)이나 변수(obj) 가운데 하나를 쓴다.
@@ -75,7 +77,7 @@ func (f *routeFlow) publishAccessors() {
 }
 
 // publishMethods는 바깥에서 타입 t의 값으로 부를 수 있는 메서드가 내주는 라우터를 적는다: ServeHTTP가 넘기는 필드와, 공개
-// 메서드가 돌려주는 라우터나 그것을 담은 값이다.
+// 메서드가 돌려주는 라우터나 그것을 담은 값이다. 공개 필드와 원소, 메서드의 결과로 닿는 값도 같은 규칙으로 따라간다.
 func (f *routeFlow) publishMethods(root types.Type) {
 	seen := map[types.Type]bool{}
 	for queue := []types.Type{root}; len(queue) > 0; queue = queue[1:] {
@@ -87,6 +89,7 @@ func (f *routeFlow) publishMethods(root types.Type) {
 		for _, field := range f.handlers[originOf(serveHTTPFunc(t))] {
 			f.escapes = append(f.escapes, flowSite{cell: f.cell(field)})
 		}
+		queue = append(queue, f.reachableParts(t)...)
 		if _, isPointer := t.Underlying().(*types.Pointer); !isPointer && !types.IsInterface(t) {
 			t = types.NewPointer(t) // 변수는 주소를 꺼낼 수 있어 포인터 메서드도 부른다
 		}
@@ -111,6 +114,30 @@ func (f *routeFlow) publishMethods(root types.Type) {
 			}
 		}
 	}
+}
+
+// reachableParts는 바깥에서 값의 공개 필드·임베드·원소로 바로 닿는 타입들이다. 인터페이스 필드는 넣은 값의 타입으로 푼다.
+func (f *routeFlow) reachableParts(t types.Type) []types.Type {
+	var out []types.Type
+	if m, ok := t.Underlying().(*types.Map); ok {
+		out = append(out, m.Key())
+	}
+	if elem, ok := t.Underlying().(interface{ Elem() types.Type }); ok {
+		return append(out, elem.Elem())
+	}
+	st, ok := t.Underlying().(*types.Struct)
+	if !ok {
+		return nil
+	}
+	for i := range st.NumFields() {
+		field := st.Field(i)
+		if !f.module[field.Pkg()] || (!field.Exported() && !field.Embedded()) {
+			continue
+		}
+		out = append(out, field.Type())
+		out = append(out, f.heldTypes(f.fieldBoxes[field.Origin()])...)
+	}
+	return out
 }
 
 // heldTypes는 자리들의 값이 가질 수 있는 타입이다(중복 없이). 인터페이스(와 그 슬라이스·맵)는 정적 타입이 담긴 값을 말해 주지 않으므로
@@ -191,6 +218,15 @@ func (f *routeFlow) boxSources(s boxSite) ([]boxSite, types.Object) {
 		return inner(e.X)
 	case *ast.SliceExpr:
 		return inner(e.X)
+	case *ast.CompositeLit:
+		var out []boxSite // `[]any{x}`의 원소
+		for _, elt := range e.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				elt = kv.Value
+			}
+			out = append(out, boxSite{expr: elt, index: -1, pkg: s.pkg})
+		}
+		return out, nil
 	case *ast.CallExpr:
 		if tv, ok := info.Types[e.Fun]; ok && tv.IsType() && len(e.Args) == 1 {
 			return inner(e.Args[0])
@@ -247,7 +283,7 @@ func (f *routeFlow) objectSources(obj types.Object) []boxSite {
 		}
 		for i := slot.at; i < len(args); i++ {
 			out = append(out, boxSite{expr: args[i], index: -1, pkg: site.pkg})
-			if _, variadic := v.Type().Underlying().(*types.Slice); !variadic {
+			if !slot.variadic {
 				break
 			}
 		}

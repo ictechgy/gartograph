@@ -251,6 +251,7 @@ var routerReaders = map[string]bool{
 var routerTypes = map[string]bool{
 	"net/http.ServeMux":      true,
 	"net/http.Handler":       true,
+	serverType:               true, // 라우터는 아니지만 Handler를 넣은 서버가 어느 것인지 같은 흐름으로 따라간다
 	chiPath + ".Mux":         true,
 	chiPath + ".Router":      true,
 	ginPath + ".Engine":      true,

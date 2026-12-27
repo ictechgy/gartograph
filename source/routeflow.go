@@ -37,6 +37,7 @@ const (
 	nodeDefault                       // http.DefaultServeMux
 	nodeDerived                       // Group·Route·With·Host가 만든 하위 라우터, resty 요청
 	nodeStrip                         // http.StripPrefix(S, h) — 안쪽 라우터를 S 아래로 옮기는 핸들러
+	nodeServer                        // http.Server 값 — 어느 서버의 Handler인지 가른다(routeserver.go)
 	nodeUnknownValue                  // 풀지 못한 식의 값
 	nodeUnknownCaller                 // 보이지 않는 호출자가 넘긴 값
 )
@@ -176,6 +177,15 @@ type routeFlow struct {
 	params []*flowCell
 	// escapes는 라우터가 모델링하지 않은 자리로 나가는 곳, serves는 서버 최상위 핸들러 자리다.
 	escapes, serves []flowSite
+	// handlerWrites는 http.Server의 Handler에 넣는 자리, handlerReads는 읽는 식(훑은 순서는 handlerReadOrder), serverSets는
+	// 서버 변수에 값을 넣는 자리, serverAt은 서버를 만든 위치다.
+	handlerWrites    []handlerSite
+	handlerReads     map[*ast.SelectorExpr]handlerSite
+	handlerReadOrder []*ast.SelectorExpr
+	serverSets       []handlerSite
+	serverAt         map[*routerNode]token.Pos
+	// fieldBoxes는 인터페이스 타입 필드에 넣은 값들이다.
+	fieldBoxes map[*types.Var][]boxSite
 	// valueUses는 등록 함수를 부르지 않고 값으로 쓴 자리다(route-coverage).
 	valueUses map[token.Pos]bool
 	// tupleUses는 인자 전부를 다중 결과 호출 하나로 받아 읽지 못한 등록이다(route-coverage).
@@ -252,6 +262,7 @@ func newRouteFlow(ids symbolIDs, idx *valueIndex) *routeFlow {
 		valueUses: map[token.Pos]bool{}, tupleUses: map[token.Pos]bool{}, litAt: map[*ast.FuncLit]flowPos{}, reading: -1, ids: ids,
 		bodies: map[any]funcBody{}, sites: map[any][]callSite{}, usedAsValue: map[any]bool{}, valueAt: map[any][]flowPos{},
 		restyAt: map[token.Pos]any{}, fresh: map[any]bool{}, paramAt: map[*types.Var]paramSlot{}, forwarders: map[*types.Func]bool{},
+		handlerReads: map[*ast.SelectorExpr]handlerSite{}, serverAt: map[*routerNode]token.Pos{}, fieldBoxes: map[*types.Var][]boxSite{},
 	}
 	f.unknownValue = f.addNode(&routerNode{kind: nodeUnknownValue})
 	f.unknownCaller = f.addNode(&routerNode{kind: nodeUnknownCaller})
@@ -295,6 +306,8 @@ func (f *routeFlow) settle() {
 		all[i] = i
 	}
 	f.propagate(all)
+	// 서버가 어느 것인지 안 뒤에야 Handler를 읽는 식의 값을 이을 수 있다. 모름을 채우기 전에 잇는다.
+	f.propagate(f.bindHandlerReads())
 	var woken []int
 	for _, cell := range f.params {
 		if len(cell.nodes) == 0 {
@@ -565,7 +578,7 @@ func (w *flowWalker) enter(key any, sig *types.Signature, body *ast.BlockStmt) {
 		w.f.params = append(w.f.params, w.f.cell(recv))
 	}
 	for i := 0; i < sig.Params().Len(); i++ {
-		w.f.paramAt[sig.Params().At(i)] = paramSlot{key: key, at: i}
+		w.f.paramAt[sig.Params().At(i)] = paramSlot{key: key, at: i, variadic: sig.Variadic() && i == sig.Params().Len()-1}
 		if param := sig.Params().At(i); isRouterType(param.Type()) {
 			w.f.params = append(w.f.params, w.f.cell(param))
 		}
@@ -608,6 +621,10 @@ func (w *flowWalker) visit(n ast.Node) bool {
 		w.call(node)
 	case *ast.SelectorExpr:
 		w.funcUse(node)
+		if isServerHandler(w.info().Uses[node.Sel]) {
+			w.f.handlerReads[node] = w.handlerSite(node)
+			w.f.handlerReadOrder = append(w.f.handlerReadOrder, node)
+		}
 	case *ast.Ident:
 		w.observeMiddleware(node)
 		if sel, ok := w.path[max(0, len(w.path)-2)].(*ast.SelectorExpr); !ok || sel.Sel != node {
@@ -746,6 +763,12 @@ func (f *routeFlow) routerFields(root types.Type) []*flowCell {
 
 // serve는 라우터가 서버의 최상위 핸들러가 되는 곳을 적는다 — 접두사가 더 붙지 않는다.
 func (w *flowWalker) serve(expr ast.Expr) {
+	if isNilExpr(w.info(), expr) { // nil이면 http.DefaultServeMux를 쓴다
+		cell := newFlowCell()
+		cell.nodes[w.f.defaultServeMux()] = true
+		w.f.serves = append(w.f.serves, flowSite{cell: cell})
+		return
+	}
 	w.f.serves = append(w.f.serves, flowSite{expr: expr, pkg: w.p})
 }
 
@@ -866,6 +889,10 @@ func (w *flowWalker) exportedRoot(expr ast.Expr) bool {
 
 // valueSpec은 var 선언의 제약을 더한다.
 func (w *flowWalker) valueSpec(s *ast.ValueSpec) {
+	if len(s.Values) == 0 {
+		w.zeroServers(s)
+		return
+	}
 	if len(s.Names) == len(s.Values) {
 		for i := range s.Names {
 			w.flowInto(s.Names[i], s.Values[i])
@@ -976,6 +1003,10 @@ func (w *flowWalker) escapeTuple(expr ast.Expr, skip func(int) bool) {
 // 최상위 핸들러로, 슬라이스·맵 원소와 추적하지 않는 필드는 빠져나간 것으로 본다.
 func (w *flowWalker) composite(lit *ast.CompositeLit) {
 	st, isStruct := derefStruct(w.info().TypeOf(lit))
+	if typeKey(w.info().TypeOf(lit)) == serverType && isStruct {
+		w.newServer(lit.Lbrace, literalField(lit, st, "Handler"))
+		return
+	}
 	for i, elt := range lit.Elts {
 		value := elt
 		kv, keyed := elt.(*ast.KeyValueExpr)
@@ -1003,13 +1034,14 @@ func (w *flowWalker) composite(lit *ast.CompositeLit) {
 // intoVar는 변수·필드에 값을 넣는 자리 하나를 다룬다.
 func (w *flowWalker) intoVar(v *types.Var, value ast.Expr) {
 	switch {
-	case v.IsField() && v.Pkg() != nil && v.Pkg().Path() == "net/http" && v.Name() == "Handler":
-		w.serve(value)
 	case isRouterType(v.Type()) && (v.Pkg() == nil || w.f.module[v.Pkg()]):
 		w.addFlow(v, value)
 	case w.f.idx.tracksFuncVar(v) && w.f.forwards(w.info(), value) && !w.f.rewraps(v.Type()):
 		// 라우터의 ServeHTTP를 한 번만 담은 변수는 eval이 따라간다 — 그 변수의 쓰임이 대신 세어진다.
 	case v.IsField():
+		if types.IsInterface(v.Type()) {
+			w.f.fieldBoxes[v.Origin()] = append(w.f.fieldBoxes[v.Origin()], w.boxOf(value))
+		}
 		w.intoUntracked(v.Type(), value)
 	default:
 		w.escape(value)
@@ -1063,6 +1095,13 @@ func (w *flowWalker) flowInto(lhs, rhs ast.Expr) {
 		}
 		return
 	}
+	if isServerHandler(v) {
+		w.writeHandler(lhs, rhs)
+		return
+	}
+	if typeKey(v.Type()) == serverType && !v.IsField() {
+		w.f.serverSets = append(w.f.serverSets, handlerSite{fn: w.enclosing(), path: slices.Clone(w.path), pkg: w.p, obj: v})
+	}
 	w.intoVar(v, rhs)
 }
 
@@ -1080,7 +1119,12 @@ func (w *flowWalker) exprInto(dst *flowCell, expr ast.Expr) {
 func (w *flowWalker) tupleInto(lhs []ast.Expr, rhs ast.Expr) {
 	cells := make([]*flowCell, len(lhs))
 	for i, target := range lhs {
-		if obj := w.targetObject(target); obj != nil && isRouterType(obj.Type()) {
+		obj := w.targetObject(target)
+		if sel, ok := unparen(target).(*ast.SelectorExpr); ok && isServerHandler(obj) {
+			site := w.handlerSite(sel)
+			w.f.handlerWrites = append(w.f.handlerWrites, site)
+			cells[i] = site.cell
+		} else if obj != nil && isRouterType(obj.Type()) {
 			cells[i] = w.f.cell(obj)
 		}
 	}
@@ -1154,6 +1198,9 @@ func (w *flowWalker) call(call *ast.CallExpr) {
 			w.escape(call.Args[0])
 		}
 		return
+	}
+	if isNewOf(info, call, serverType) {
+		w.newServer(call.Lparen, nil)
 	}
 	target := w.f.idx.resolveCall(info, call)
 	w.noteCall(call, target)
@@ -1524,6 +1571,9 @@ func (f *routeFlow) eval(info *types.Info, p *packages.Package, expr ast.Expr) n
 	case *ast.Ident:
 		return f.evalObject(info.Uses[e])
 	case *ast.SelectorExpr:
+		if read, ok := f.handlerReads[e]; ok {
+			return f.read(read.cell)
+		}
 		if sel := info.Selections[e]; sel != nil {
 			if sel.Kind() == types.FieldVal {
 				return f.evalObject(sel.Obj())
@@ -1620,7 +1670,11 @@ func (f *routeFlow) evalObject(obj types.Object) nodeSet {
 
 // evalComposite는 `http.ServeMux{}` 리터럴을 새 ServeMux 노드로 본다.
 func (f *routeFlow) evalComposite(info *types.Info, p *packages.Package, lit *ast.CompositeLit) nodeSet {
-	if typeKey(info.TypeOf(lit)) != "net/http.ServeMux" {
+	switch typeKey(info.TypeOf(lit)) {
+	case serverType:
+		return nodeSet{f.serverNode(lit.Lbrace, p): true}
+	case "net/http.ServeMux":
+	default:
 		return nil
 	}
 	return nodeSet{f.node(lit.Lbrace, fwServeMux, nodeRoot, 0, p, nil): true}
@@ -1630,6 +1684,9 @@ func (f *routeFlow) evalComposite(info *types.Info, p *packages.Package, lit *as
 func (f *routeFlow) evalCall(info *types.Info, p *packages.Package, call *ast.CallExpr) nodeSet {
 	if isNewServeMux(info, call) {
 		return nodeSet{f.node(call.Lparen, fwServeMux, nodeRoot, 0, p, call): true}
+	}
+	if isNewOf(info, call, serverType) {
+		return nodeSet{f.serverNode(call.Lparen, p): true}
 	}
 	target := f.idx.resolveCall(info, call)
 	key := funcKey(target.fn)
@@ -1678,6 +1735,11 @@ func (f *routeFlow) resultUnion(callees []callTarget, known bool) nodeSet {
 
 // isNewServeMux는 `new(http.ServeMux)`인지 본다.
 func isNewServeMux(info *types.Info, call *ast.CallExpr) bool {
+	return isNewOf(info, call, "net/http.ServeMux")
+}
+
+// isNewOf는 호출이 key 타입의 `new(T)`인지 본다.
+func isNewOf(info *types.Info, call *ast.CallExpr, key string) bool {
 	id, ok := unparen(call.Fun).(*ast.Ident)
 	if !ok || len(call.Args) != 1 {
 		return false
@@ -1685,7 +1747,7 @@ func isNewServeMux(info *types.Info, call *ast.CallExpr) bool {
 	if _, builtin := info.Uses[id].(*types.Builtin); !builtin || id.Name != "new" {
 		return false
 	}
-	return typeKey(info.TypeOf(call.Args[0])) == "net/http.ServeMux"
+	return typeKey(info.TypeOf(call.Args[0])) == key
 }
 
 // resolveParents는 고정점 뒤에 하위 라우터·마운트의 부모 간선을 푼다. 등록 수신 식을 먼저
@@ -1713,6 +1775,7 @@ func (f *routeFlow) resolveParents() {
 			n.escaped = true
 		}
 	}
+	f.resolveServers()
 	f.linkNodes()
 	for _, r := range f.regs {
 		f.resolveMount(r)
@@ -1834,7 +1897,7 @@ func (f *routeFlow) resolveMount(r registration) {
 		case child.fw == fwChi && r.spec.kind == regMount:
 			prefix, isConst := constantString(info, r.args[r.spec.pathArg])
 			edge = parentEdge{kind: edgeChiMount, prefix: prefix, dynamic: !isConst}
-		case child.kind != nodeRoot:
+		case child.kind != nodeRoot && child.kind != nodeDefault:
 			continue
 		}
 		for _, parent := range parents {

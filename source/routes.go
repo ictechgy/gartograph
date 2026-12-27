@@ -627,7 +627,7 @@ func chainsOf(start *routerNode, nodes []*routerNode) ([]nodeChain, bool) {
 		}
 		// 다른 라우터 아래에 놓인 핸들러를 서버에 바로 넘기기도 하면(`go http.ListenAndServe(":81", m)`) 그 서버에서는
 		// 자신이 꼭대기다.
-		if fr.node.served && (fr.node.kind == nodeRoot || fr.node.kind == nodeStrip) {
+		if fr.node.served && (fr.node.kind == nodeRoot || fr.node.kind == nodeStrip || fr.node.kind == nodeDefault) {
 			followed = false
 		}
 		// 부모가 없거나(루트) 모든 부모가 이미 지나온 순환이면 여기서 끝난다 — 순환만 남은 하위 라우터는

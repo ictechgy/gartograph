@@ -9,6 +9,7 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"slices"
 )
 
 // callTarget은 호출이나 함수 값 하나가 가리키는 대상이다. fn과 lit 중 하나만 있거나(풀림) 둘 다 없다(모름).
@@ -368,11 +369,12 @@ func servesUnchanged(info *types.Info, sig *types.Signature, body *ast.BlockStmt
 		return false
 	}
 	requests := requestAliases(info, body, sig.Params().At(1))
-	return isRequestExpr(info, call.Args[1], requests) && !rewritesRequests(info, body, requests, nil)
+	return isRequestExpr(info, call.Args[1], requests) &&
+		!rewritesRequests(info, body, requests, func(other *ast.CallExpr) bool { return other == call })
 }
 
 // callsReceiver는 함수 타입의 ServeHTTP가 리시버를 받은 요청 그대로 부르기만 하는지 본다(`f(w, r)`, http.HandlerFunc와
-// 같은 모양). 리시버를 다른 자리에 쓰면 고친 요청으로 불릴 수 있다.
+// 같은 모양). 한 번도 부르지 않으면 요청이 닿지 않고, 리시버를 다른 자리에 쓰면 고친 요청으로 불릴 수 있다.
 func callsReceiver(info *types.Info, sig *types.Signature, body *ast.BlockStmt) bool {
 	recv := sig.Recv()
 	if recv == nil || !servesRequests(sig) {
@@ -385,13 +387,38 @@ func callsReceiver(info *types.Info, sig *types.Signature, body *ast.BlockStmt) 
 	called := map[*ast.Ident]bool{}
 	ast.Inspect(body, func(n ast.Node) bool {
 		if call, ok := n.(*ast.CallExpr); ok && len(call.Args) == 2 && isRequestExpr(info, call.Args[1], requests) {
-			if id, ok := unparen(call.Fun).(*ast.Ident); ok && info.Uses[id] == recv {
+			if id := calledFunc(info, call); id != nil && info.Uses[id] == recv {
 				called[id] = true
 			}
 		}
 		return true
 	})
-	return len(called) == len(usesOf(info, body, recv)) && !rewritesRequests(info, body, requests, recv)
+	isNext := func(call *ast.CallExpr) bool { id := calledFunc(info, call); return id != nil && info.Uses[id] == recv }
+	return len(called) > 0 && len(called) == len(usesOf(info, body, recv)) && !rewritesRequests(info, body, requests, isNext)
+}
+
+// calledFunc는 함수 값을 그대로 부르는 호출의 그 식별자다: `f(w, r)`, `http.HandlerFunc(f)(w, r)`,
+// `http.HandlerFunc(f).ServeHTTP(w, r)`(아니면 nil).
+func calledFunc(info *types.Info, call *ast.CallExpr) *ast.Ident {
+	fun := unparen(call.Fun)
+	sel, method := fun.(*ast.SelectorExpr)
+	if method {
+		if sel.Sel.Name != "ServeHTTP" {
+			return nil
+		}
+		fun = unparen(sel.X)
+	}
+	if conv, ok := fun.(*ast.CallExpr); ok && len(conv.Args) == 1 {
+		if tv := info.Types[conv.Fun]; !tv.IsType() || typeKey(tv.Type) != "net/http.HandlerFunc" {
+			return nil
+		}
+		fun, method = unparen(conv.Args[0]), false
+	}
+	id, ok := fun.(*ast.Ident)
+	if !ok || method { // `f.ServeHTTP`는 f의 타입이 정의한 메서드라 함수 자신이 아니다
+		return nil
+	}
+	return id
 }
 
 // requestAliases는 받은 요청과 같은 URL을 가리키는 변수들이다: 요청 파라미터와, 그것이나 그 사본(WithContext·Clone)을
@@ -433,9 +460,11 @@ func requestAliases(info *types.Info, body *ast.BlockStmt, request *types.Var) m
 }
 
 // rewritesRequests는 본문이 요청들의 URL·동사를 바꿀 수 있는지 본다. chi가 요청 문맥에 두는 RoutePath를 고치는 것도
-// 라우터가 볼 경로를 바꾸는 일이다. next는 요청을 넘겨도 되는 함수 값이다(없으면 nil).
-func rewritesRequests(info *types.Info, body *ast.BlockStmt, requests map[types.Object]bool, next types.Object) bool {
+// 라우터가 볼 경로를 바꾸는 일이다. isNext는 증명하려는 핸들러를 부르는 호출이다. 다른 핸들러에 같은 요청을 먼저 넘기면
+// (`mutator.ServeHTTP(w, r); next.ServeHTTP(w, r)`) 그쪽이 URL을 고칠 수 있다.
+func rewritesRequests(info *types.Info, body *ast.BlockStmt, requests map[types.Object]bool, isNext func(*ast.CallExpr) bool) bool {
 	harmless := true
+	var nexts, others [][]ast.Node
 	var path []ast.Node
 	ast.Inspect(body, func(n ast.Node) bool {
 		if n == nil {
@@ -445,8 +474,15 @@ func rewritesRequests(info *types.Info, body *ast.BlockStmt, requests map[types.
 		path = append(path, n)
 		switch node := n.(type) {
 		case *ast.Ident:
-			if requests[info.Uses[node]] && !harmlessRequestUse(info, path, requests, next) {
+			if requests[info.Uses[node]] && !harmlessRequestUse(info, path, requests, isNext) {
 				harmless = false
+			}
+		case *ast.CallExpr:
+			sel, ok := unparen(node.Fun).(*ast.SelectorExpr)
+			if isNext(node) {
+				nexts = append(nexts, slices.Clone(path))
+			} else if ok && sel.Sel.Name == "ServeHTTP" && len(node.Args) == 2 && isRequestExpr(info, node.Args[1], requests) {
+				others = append(others, slices.Clone(path))
 			}
 		case *ast.AssignStmt:
 			for _, lhs := range node.Lhs {
@@ -457,6 +493,11 @@ func rewritesRequests(info *types.Info, body *ast.BlockStmt, requests map[types.
 		}
 		return true
 	})
+	for _, other := range others {
+		for _, next := range nexts {
+			harmless = harmless && !mayFollow(other, next, token.NoPos)
+		}
+	}
 	return !harmless
 }
 
@@ -478,7 +519,14 @@ func servesOriginalRequest(info *types.Info, lit *ast.FuncLit, next *types.Var, 
 		}
 		return true
 	})
-	return !rewritesRequests(info, lit.Body, requests, nil)
+	return !rewritesRequests(info, lit.Body, requests, func(call *ast.CallExpr) bool {
+		sel, ok := unparen(call.Fun).(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "ServeHTTP" {
+			return false
+		}
+		id, ok := unparen(sel.X).(*ast.Ident)
+		return ok && info.Uses[id] == next
+	})
 }
 
 // isRequestCopy는 셀렉터가 URL을 그대로 둔 요청 사본을 만드는 메서드(WithContext·Clone)인지 본다.
@@ -503,8 +551,8 @@ func isRequestExpr(info *types.Info, expr ast.Expr, requests map[types.Object]bo
 }
 
 // harmlessRequestUse는 요청 식별자(조상 스택의 끝)의 쓰임이 URL·동사를 바꿀 수 없는지 본다: 필드·메서드 읽기,
-// ServeHTTP나 next에 넘기기, 요청 변수끼리의 대입. 요청·사본이나 `r.URL`을 다른 곳에 넘기면 바꿀 수 있다고 본다.
-func harmlessRequestUse(info *types.Info, path []ast.Node, requests map[types.Object]bool, next types.Object) bool {
+// ServeHTTP나 isNext 호출에 넘기기, 요청 변수끼리의 대입. 요청·사본이나 `r.URL`을 다른 곳에 넘기면 바꿀 수 있다고 본다.
+func harmlessRequestUse(info *types.Info, path []ast.Node, requests map[types.Object]bool, isNext func(*ast.CallExpr) bool) bool {
 	at := len(path) - 1
 	for at >= 2 {
 		sel, ok := path[at-1].(*ast.SelectorExpr)
@@ -524,7 +572,7 @@ func harmlessRequestUse(info *types.Info, path []ast.Node, requests map[types.Ob
 	}
 	switch parent := path[at-1].(type) {
 	case *ast.CallExpr:
-		if id, ok := unparen(parent.Fun).(*ast.Ident); ok && next != nil && info.Uses[id] == next {
+		if isNext(parent) {
 			return len(parent.Args) == 2 && parent.Args[1] == path[at]
 		}
 		sel, ok := unparen(parent.Fun).(*ast.SelectorExpr)
