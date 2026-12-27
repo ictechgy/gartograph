@@ -12,7 +12,8 @@ mkdir -p coverage
 trap 'rm -f "$OUT"' EXIT
 
 PKGS=./graph,./source,./analysis,./config,./export,./cli
-go test -coverpkg="$PKGS" -coverprofile="$OUT" ./...
+# source 테스트는 사례마다 모듈을 새로 적재해 느린 CI 러너에서 go test의 기본 제한 10분을 넘긴다.
+go test -timeout 20m -coverpkg="$PKGS" -coverprofile="$OUT" ./...
 
 TOTAL=$(go tool cover -func="$OUT" | awk '/^total:/ {gsub(/%/,"",$3); print $3}')
 if [ "${1:-}" = "--report" ]; then
