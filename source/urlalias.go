@@ -806,7 +806,7 @@ func mutateHeldFields(g *refGraph, fn *types.Func, i int, operand types.Type) {
 	if !readsOnly(fn) || !takesInterface(fn.Signature(), i) {
 		return
 	}
-	start := heldType{t: operand, by: fn.Pkg().Path(), any: takesAny(fn.Signature(), i)}
+	start := heldType{t: operand, by: fn.Pkg().Path(), scan: scansInto(fn), any: takesAny(fn.Signature(), i)}
 	for queue := []heldType{start}; len(queue) > 0; queue = queue[1:] {
 		at := queue[0]
 		if at.t == nil || g.printed[at] {
@@ -814,11 +814,14 @@ func mutateHeldFields(g *refGraph, fn *types.Func, i int, operand types.Type) {
 		}
 		g.printed[at] = true
 		called := at.called || callsMethodOf(fn, i, at.t)
+		if at.scan && !called {
+			continue // Scan 계열은 인자 자신의 Scan만 부르고 필드로 내려가지 않는다
+		}
 		if st, ok := at.t.Underlying().(*types.Struct); ok {
 			for j := range st.NumFields() {
 				field := st.Field(j)
 				if !isReferenceType(field.Type()) {
-					queue = append(queue, heldType{t: field.Type(), by: at.by, any: at.any, called: called})
+					queue = append(queue, heldType{t: field.Type(), by: at.by, scan: at.scan, any: at.any, called: called})
 				} else if !isURLPointer(field.Type()) && (called || callsMethodOf(fn, i, field.Type())) {
 					g.mutate(field.Origin())
 				}
@@ -826,36 +829,85 @@ func mutateHeldFields(g *refGraph, fn *types.Func, i int, operand types.Type) {
 			continue
 		}
 		if elem, ok := at.t.Underlying().(interface{ Elem() types.Type }); ok {
-			queue = append(queue, heldType{t: elem.Elem(), by: at.by, any: at.any, called: called})
+			queue = append(queue, heldType{t: elem.Elem(), by: at.by, scan: at.scan, any: at.any, called: called})
 		}
 	}
 }
 
-// heldType은 인터페이스로 넘긴 값 안의 타입 하나다. by와 any는 받는 함수의 패키지와 메서드 없는 인터페이스로 받는지, called는
+// heldType은 인터페이스로 넘긴 값 안의 타입 하나다. by·scan·any는 받는 함수의 패키지, fmt의 Scan 계열인지, 메서드 없는 인터페이스로 받는지이고, called는
 // 바깥 struct의 메서드가 불려 안의 슬라이스에 닿을 수 있는지다.
 type heldType struct {
 	t      types.Type
 	by     string
+	scan   bool
 	any    bool
 	called bool
 }
 
-// methodShape는 받는 함수가 찾는 메서드의 모양이다(타입은 정규 표기).
-type methodShape struct{ params, results string }
+// typeTest는 타입 하나가 찾는 타입인지 본다.
+type typeTest func(types.Type) bool
 
-// formatMethods는 fmt가 값을 출력할 때 부르는 메서드, marshalMethods는 encoding/json이 부르는 메서드다.
+// methodShape는 받는 함수가 찾는 메서드의 파라미터와 결과다.
+type methodShape struct{ params, results []typeTest }
+
+// sameType은 t와 같은 타입인지 보는 검사다. 별칭(`type octet = byte`)은 go/types가 푼다.
+func sameType(t types.Type) typeTest {
+	return func(got types.Type) bool { return types.Identical(got, t) }
+}
+
+// declaredType은 표준 라이브러리의 이름 있는 타입인지 보는 검사다. 그 패키지를 싣지 않고도 견주려고 이름으로 본다.
+func declaredType(path, name string) typeTest {
+	return func(got types.Type) bool {
+		named, ok := types.Unalias(got).(*types.Named)
+		return ok && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == path && named.Obj().Name() == name
+	}
+}
+
+// pointerTo는 test에 맞는 타입의 포인터인지 보는 검사다.
+func pointerTo(test typeTest) typeTest {
+	return func(got types.Type) bool {
+		ptr, ok := types.Unalias(got).(*types.Pointer)
+		return ok && test(ptr.Elem())
+	}
+}
+
+// 메서드 모양에 쓰는 타입들이다.
 var (
-	formatMethods = map[string]methodShape{
-		"String": {results: "string"}, "GoString": {results: "string"}, "Error": {results: "string"},
-		"Format": {params: "fmt.State, rune"},
-	}
-	marshalMethods = map[string]methodShape{
-		"MarshalJSON": {results: "[]byte, error"}, "MarshalText": {results: "[]byte, error"},
-	}
-	logMethods = map[string]methodShape{"LogValue": {results: "log/slog.Value"}}
+	isError  = sameType(types.Universe.Lookup("error").Type())
+	isString = sameType(types.Typ[types.String])
+	isBool   = sameType(types.Typ[types.Bool])
+	isRune   = sameType(types.Typ[types.Int32])
+	isBytes  = sameType(types.NewSlice(types.Typ[types.Uint8]))
 )
 
-// callsMethodOf는 함수가 i번째 인터페이스 인자로 받은 타입 t의 메서드를 부를 수 있는지 본다. fmt·log는 출력 메서드만,
+// formatMethods는 fmt가 값을 출력할 때, scanMethods는 읽어 들일 때(fmt.Scanner), marshalMethods는 encoding/json이 부르는
+// 메서드다. encoding/json은 v2 구현 위에서 돌아 덧붙이는 직렬화 메서드와 `omitzero`의 IsZero도 부른다.
+var (
+	formatMethods = map[string]methodShape{
+		"String": {results: []typeTest{isString}}, "GoString": {results: []typeTest{isString}}, "Error": {results: []typeTest{isString}},
+		"Format": {params: []typeTest{declaredType("fmt", "State"), isRune}},
+	}
+	scanMethods = map[string]methodShape{
+		"Scan": {params: []typeTest{declaredType("fmt", "ScanState"), isRune}, results: []typeTest{isError}},
+	}
+	marshalMethods = map[string]methodShape{
+		"MarshalJSON":   {results: []typeTest{isBytes, isError}},
+		"MarshalText":   {results: []typeTest{isBytes, isError}},
+		"MarshalBinary": {results: []typeTest{isBytes, isError}},
+		"AppendText":    {params: []typeTest{isBytes}, results: []typeTest{isBytes, isError}},
+		"AppendBinary":  {params: []typeTest{isBytes}, results: []typeTest{isBytes, isError}},
+		"MarshalJSONTo": {params: []typeTest{pointerTo(declaredType("encoding/json/jsontext", "Encoder"))}, results: []typeTest{isError}},
+		"IsZero":        {results: []typeTest{isBool}},
+	}
+	logMethods = map[string]methodShape{"LogValue": {results: []typeTest{declaredType("log/slog", "Value")}}}
+)
+
+// scansInto는 fmt의 Scan 계열(Scan·Fscanf·Sscanln…)인지 본다. 이들은 인자를 출력하지 않고 fmt.Scanner의 Scan을 부른다.
+func scansInto(fn *types.Func) bool {
+	return fn.Pkg().Path() == "fmt" && strings.Contains(strings.ToLower(fn.Name()), "scan")
+}
+
+// callsMethodOf는 함수가 i번째 인터페이스 인자로 받은 타입 t의 메서드를 부를 수 있는지 본다. fmt·log는 출력 메서드(Scan 계열은 Scan)만,
 // encoding/json은 직렬화 메서드만 부른다. 그 밖의 함수와 `io.Writer`처럼 이름 있는 인터페이스로 받는 자리는 메서드가
 // 있기만 하면 부른다고 본다.
 func callsMethodOf(fn *types.Func, i int, t types.Type) bool {
@@ -864,6 +916,9 @@ func callsMethodOf(fn *types.Func, i int, t types.Type) bool {
 	}
 	if !takesAny(fn.Signature(), i) {
 		return hasMethods(t)
+	}
+	if scansInto(fn) {
+		return hasMethodShape(t, scanMethods)
 	}
 	switch fn.Pkg().Path() {
 	case "fmt", "log":
@@ -881,23 +936,24 @@ func hasMethodShape(t types.Type, shapes map[string]methodShape) bool {
 	for name, shape := range shapes {
 		obj, _, _ := types.LookupFieldOrMethod(t, true, nil, name)
 		fn, ok := obj.(*types.Func)
-		if ok && tupleText(fn.Signature().Params()) == shape.params && tupleText(fn.Signature().Results()) == shape.results {
+		if ok && !fn.Signature().Variadic() && matches(fn.Signature().Params(), shape.params) && matches(fn.Signature().Results(), shape.results) {
 			return true
 		}
 	}
 	return false
 }
 
-// basicNames는 같은 타입의 두 이름(byte·uint8, rune·int32)을 하나로 모은다.
-var basicNames = strings.NewReplacer("uint8", "byte", "int32", "rune")
-
-// tupleText는 파라미터·결과 타입을 별칭 없이 쉼표로 이은 표기다.
-func tupleText(tuple *types.Tuple) string {
-	parts := make([]string, tuple.Len())
-	for i := range parts {
-		parts[i] = types.TypeString(types.Unalias(tuple.At(i).Type()), nil)
+// matches는 튜플의 타입이 차례로 검사에 맞는지 본다.
+func matches(tuple *types.Tuple, tests []typeTest) bool {
+	if tuple.Len() != len(tests) {
+		return false
 	}
-	return basicNames.Replace(strings.Join(parts, ", "))
+	for i, test := range tests {
+		if !test(tuple.At(i).Type()) {
+			return false
+		}
+	}
+	return true
 }
 
 // takesInterface는 i번째 인자를 인터페이스로 받는지 본다(가변 파라미터는 원소로).

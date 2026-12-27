@@ -166,6 +166,46 @@ type failure []byte
 
 func (v failure) Error() string { copy(v, "/new"); return "" }
 
+type octet = byte
+
+type fault = error
+
+type scanned []byte
+
+func (v scanned) Scan(s fmt.ScanState, verb int32) fault { copy(v, "/new"); return nil }
+
+type scannedPtr []byte
+
+func (v *scannedPtr) Scan(fmt.ScanState, rune) error { copy(*v, "/new"); return nil }
+
+type notScanner []byte
+
+func (v notScanner) Scan(any) error { return nil }
+
+type marshaled []byte
+
+func (v marshaled) MarshalJSON() ([]octet, error) { copy(v, "/new"); return []byte("1"), nil }
+
+type texted []byte
+
+func (v texted) MarshalText() ([]uint8, fault) { copy(v, "/new"); return nil, nil }
+
+type appended []byte
+
+func (v appended) AppendText(b []octet) ([]byte, error) { copy(v, "/new"); return b, nil }
+
+type notMarshaler []byte
+
+func (v notMarshaler) MarshalJSON() []byte { return nil }
+
+type notAppender []byte
+
+func (v notAppender) AppendText(b ...byte) ([]byte, error) { return b, nil }
+
+type scannedWrap struct{ scanned }
+
+type scannedHolder struct{ S scanned }
+
 type wrap struct{ label }
 
 type wrapPtr struct{ ptr }
@@ -255,6 +295,21 @@ var _ = json.Valid
 		{name: "go stringer", body: run(`fmt.Printf("%#v", goString(b))`), want: dynamic},
 		{name: "error value", body: run(`fmt.Fprintln(io.Discard, failure(b))`), want: dynamic},
 		{name: "marshaled stringer", body: run(`_, _ = json.Marshal(holder{L: label(b)})`), want: static},
+		{name: "scanner", body: run(`_, _ = fmt.Sscan("x", scanned(b))`), want: dynamic},
+		{name: "scanner with a format", body: run(`_, _ = fmt.Fscanf(r, "%s", scanned(b))`), want: dynamic},
+		{name: "scanner from input", body: run(`_, _ = fmt.Scanln(scanned(b))`), want: dynamic},
+		{name: "pointer scanner", body: run(`v := scannedPtr(b); _, _ = fmt.Sscanln("x", &v)`), want: dynamic},
+		{name: "embedded scanner", body: run(`_, _ = fmt.Sscan("x", scannedWrap{scanned(b)})`), want: dynamic},
+		{name: "scanner in a field", body: run(`_, _ = fmt.Sscan("x", scannedHolder{S: scanned(b)})`), want: static},
+		{name: "scan of another signature", body: run(`_, _ = fmt.Sscan("x", notScanner(b))`), want: static},
+		{name: "scan does not print", body: run(`_, _ = fmt.Sscan("x", label(b))`), want: static},
+		{name: "printed and scanned", body: run(`_, _ = fmt.Sscan("x", holder{L: label(b)}); fmt.Print(holder{L: label(b)})`), want: dynamic},
+		{name: "print does not scan", body: run(`fmt.Print(scanned(b))`), want: static},
+		{name: "marshaler through an alias", body: run(`_, _ = json.Marshal(marshaled(b))`), want: dynamic},
+		{name: "text marshaler", body: run(`_ = json.NewEncoder(io.Discard).Encode(texted(b))`), want: dynamic},
+		{name: "text appender", body: run(`_, _ = json.Marshal([]appended{appended(b)})`), want: dynamic},
+		{name: "marshaler of another signature", body: run(`_, _ = json.Marshal(notMarshaler(b))`), want: static},
+		{name: "variadic appender", body: run(`_, _ = json.Marshal(notAppender(b))`), want: static},
 		{name: "stringer converted back", body: run(`_ = bytes.Equal(label(b), nil)`), want: static},
 		{name: "bytes split alias", body: run(`for _, c := range bytes.Split(b, nil) { c[0] = 'x' }`), want: dynamic},
 		{name: "bytes buffer alias", body: run(`bytes.NewBuffer(b[:0]).WriteString("/new")`), want: dynamic},
