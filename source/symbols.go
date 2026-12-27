@@ -175,7 +175,7 @@ func harvestSymbols(doc *graph.Document, internal []*packages.Package, level gra
 			"may appear unreachable", h.asmUnread))
 	}
 	if h.asmUnresolved > 0 {
-		doc.Limitation(fmt.Sprintf("%d Go assembly calls or jumps have targets that could not be resolved (registers, memory, macros); "+
+		doc.Limitation(fmt.Sprintf("%d Go assembly calls or jumps have targets that could not be resolved (registers, memory, macros, unreadable headers); "+
 			"functions reached only that way may appear unreachable", h.asmUnresolved))
 	}
 	if h.linknameUnmodeled > 0 {

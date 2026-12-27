@@ -3,7 +3,7 @@
 // 어셈블리는 go/packages가 파싱하지 않는다. `CALL ·helper(SB)`처럼 어셈블리에서만 불리는 Go 함수는 호출 지점이
 // 그래프에 없어 unreachable로 나온다. //go:linkname과 같은 정책을 쓴다 — 참조된 함수는 보존 루트로 두고(본문 없는
 // 선언의 호출은 SSA에서 끝나므로 RTA도 같은 결론을 낸다), 참조한 어셈블리 함수의 선언에서 후보 간선을 그어
-// impact가 이어지게 한다. 파일 안에 정의한 매크로는 부르는 자리에서 펴고, #include한 헤더는 읽지 않는다.
+// impact가 이어지게 한다. 파일과 #include한 헤더에 정의한 매크로는 부르는 자리에서 편다. 읽지 못한 헤더는 한계로 센다.
 package source
 
 import (
@@ -38,11 +38,9 @@ var asmDefine = regexp.MustCompile(`^#[ \t]*define[ \t]+([\pL_][\pL\pN_]*)(\([^)
 // asmInclude는 헤더를 읽는 줄이다. asmHeaders는 부를 이름을 매크로로 만들지 않는 Go 도구의 헤더다.
 var (
 	asmInclude = regexp.MustCompile(`^#[ \t]*include[ \t]*[<"]([^>"]+)[>"]`)
-	asmHeaders = map[string]bool{"textflag.h": true, "funcdata.h": true, "go_asm.h": true, "go_tls.h": true}
+	asmHeaders = map[string]bool{"textflag.h": true, "funcdata.h": true, "go_asm.h": true, "go_tls.h": true,
+		"asm_amd64.h": true, "asm_ppc64x.h": true, "asm_riscv64.h": true}
 )
-
-// asmKnownMacros는 asmHeaders가 정의하는, 문장으로 쓰는 매크로다. Go 함수를 부르지 않는다.
-var asmKnownMacros = map[string]bool{"NO_LOCAL_POINTERS": true, "GO_ARGS": true, "GO_RESULTS_INITIALIZED": true, "get_tls": true}
 
 // asmName은 어셈블러가 한 낱말로 읽는 이름이다. 가운뎃점도 이름의 일부라 `·name`의 name은 매크로 파라미터가 아니다.
 var asmName = regexp.MustCompile(`[\pL_·∕][\pL\pN_·∕]*`)
@@ -86,55 +84,64 @@ type asmFile struct {
 	statements []asmStatement
 	labels     map[string]bool
 	macros     map[string][]*asmMacro
-	// foreign은 읽지 않은 헤더가 있다는 표시다. 그 헤더의 매크로 이름은 모른다.
-	foreign bool
+	// unread는 읽지 못한 헤더 수다. 그 헤더의 매크로 이름은 모르고, 명령처럼 쓴 매크로는 명령과 가릴 수 없다.
+	unread int
 }
 
 // maxAsmExpansion은 문장 하나를 펴는 상한이다. 서로를 부르는 매크로와 지수로 커지는 본문을 끊는다.
 const maxAsmExpansion = 4096
 
 // assemblyRefs는 어셈블리 원문에서 정의가 아닌 심볼 참조와, 대상을 심볼 하나로 풀지 못한 호출·분기·매크로의 수를 읽는다.
-// pkg가 비면 자기 패키지다. 참조는 매크로를 펴기 전의 글자에서도 읽는다 — 펴지 못해도 인자로 넘긴 함수를 잃지 않는다.
-func assemblyRefs(text string) ([]asmRef, int) {
-	file := parseAssembly(text)
+// 읽지 못한 헤더도 하나로 센다. pkg가 비면 자기 패키지다. 펴지 못한 매크로는 부르는 글자에서도 참조를 읽는다 — 인자로 넘긴
+// 함수를 잃지 않는다. path는 헤더를 찾는 기준이다.
+func assemblyRefs(path, text string) ([]asmRef, int) {
+	file := parseAssembly(path, text)
 	var out []asmRef
-	from, inText, unresolved := "", false, 0
+	from, unresolved := "", file.unread
 	for _, s := range file.statements {
 		if s.macro {
-			out = appendAsmRefs(out, "", s.text, s.line)
+			_, used := s.definition()
+			out = appendAsmRefs(out, "", used, s.line)
 			continue
 		}
 		expanded, complete := file.expand(s)
-		if len(file.macros[s.op]) > 0 {
+		if !complete {
 			out = appendAsmRefs(out, from, s.text, s.line)
 		}
 		resolved := complete
 		for _, e := range expanded {
-			user, operands := from, e.text
+			defined, used := e.definition()
+			user := from
 			switch e.op {
-			case "TEXT", "GLOBL", "DATA":
-				// 첫 피연산자는 정의다 — 심볼 모양이 아닌 파일 안 이름(`table<>`)이어도 나머지는 참조로 읽는다. DATA의
-				// 나머지는 값으로 담긴 심볼 주소이고, 어느 함수의 것도 아니다.
-				var defined string
-				defined, operands, _ = strings.Cut(e.operands, ",")
-				user = ""
-				if e.op == "TEXT" {
-					from, inText = "", true
-					if m := asmSymbol.FindStringSubmatch(defined); m != nil && m[3] != "<>" {
-						from = m[2]
-					}
-					user = from
+			case "TEXT":
+				from = ""
+				if m := asmSymbol.FindStringSubmatch(defined); m != nil && m[3] != "<>" {
+					from = m[2]
 				}
+				user = from
+			case "GLOBL", "DATA":
+				user = "" // DATA의 나머지는 값으로 담긴 심볼 주소이고, 어느 함수의 것도 아니다
 			default:
-				resolved = resolved && file.resolved(e) && !(inText && file.unknownMacro(e))
+				resolved = resolved && file.resolved(e)
 			}
-			out = appendAsmRefs(out, user, operands, s.line)
+			out = appendAsmRefs(out, user, used, s.line)
 		}
 		if !resolved {
 			unresolved++
 		}
 	}
 	return out, unresolved
+}
+
+// definition은 문장을 정의하는 피연산자와 참조를 읽을 나머지로 나눈다. TEXT·GLOBL·DATA의 첫 피연산자는 정의다 — 심볼
+// 모양이 아닌 파일 안 이름(`table<>`)이어도 나머지는 참조로 읽는다.
+func (s asmStatement) definition() (defined, used string) {
+	switch s.op {
+	case "TEXT", "GLOBL", "DATA":
+		defined, used, _ = strings.Cut(s.operands, ",")
+		return defined, used
+	}
+	return "", s.text
 }
 
 // appendAsmRefs는 글 안의 심볼 참조를 더한다.
@@ -148,15 +155,39 @@ func appendAsmRefs(out []asmRef, from, text string, line int) []asmRef {
 	return out
 }
 
-// parseAssembly는 원문을 문장으로 나누고, 파일에 있는 라벨과 매크로를 모은다.
-func parseAssembly(text string) *asmFile {
-	file := &asmFile{labels: map[string]bool{}, macros: map[string][]*asmMacro{}}
-	// 주석은 줄 수를 유지한 채 지운다.
+// asmSource는 읽는 중인 원문 하나다. line은 헤더면 처음 #include한 줄로 고정한다 — 위치는 늘 .s 파일의 줄이다.
+type asmSource struct {
+	path  string
+	lines []string
+	next  int
+	line  int
+}
+
+// newAsmSource는 주석을 줄 수를 유지한 채 지운 원문이다.
+func newAsmSource(path, text string, line int) *asmSource {
 	text = asmComment.ReplaceAllStringFunc(text, func(c string) string { return strings.Repeat("\n", strings.Count(c, "\n")) + " " })
+	return &asmSource{path: path, lines: strings.Split(text, "\n"), line: line}
+}
+
+// parseAssembly는 원문과 그 원문이 #include한 헤더를 문장으로 나누고, 라벨과 매크로를 모은다. 헤더는 어셈블러처럼 놓인
+// 자리에 이어 읽되 파일마다 한 번만 읽는다 — 서로를 읽는 헤더와 읽는 크기를 끊는다.
+func parseAssembly(path, text string) *asmFile {
+	file := &asmFile{labels: map[string]bool{}, macros: map[string][]*asmMacro{}}
+	seen, budget := map[string]bool{path: true}, int64(maxAssemblyBytes)
 	var defining *asmMacro
-	for i, line := range strings.Split(text, "\n") {
-		line = strings.TrimSpace(line)
-		body, continues := strings.CutSuffix(line, "\\")
+	stack := []*asmSource{newAsmSource(path, text, 0)}
+	for len(stack) > 0 {
+		src := stack[len(stack)-1]
+		if src.next == len(src.lines) {
+			stack, defining = stack[:len(stack)-1], nil
+			continue
+		}
+		body, continues := strings.CutSuffix(strings.TrimSpace(src.lines[src.next]), "\\")
+		src.next++
+		at := src.line
+		if at == 0 {
+			at = src.next
+		}
 		if m := asmDefine.FindStringSubmatch(body); m != nil && defining == nil {
 			defining = &asmMacro{}
 			if m[2] != "" {
@@ -165,15 +196,26 @@ func parseAssembly(text string) *asmFile {
 			file.macros[m[1]] = append(file.macros[m[1]], defining)
 			body = body[len(m[0]):]
 		}
-		if m := asmInclude.FindStringSubmatch(body); m != nil && !asmHeaders[m[1]] {
-			file.foreign = true
+		if m := asmInclude.FindStringSubmatch(body); m != nil {
+			if !asmHeaders[m[1]] {
+				header, data, ok := readAsmHeader(path, src.path, m[1], budget)
+				switch {
+				case !ok:
+					file.unread++
+				case !seen[header]:
+					seen[header] = true
+					budget -= int64(len(data))
+					stack = append(stack, newAsmSource(header, data, at))
+				}
+			}
+			continue
 		}
 		for _, statement := range strings.Split(body, ";") {
 			s := file.statement(statement)
 			if s.text == "" {
 				continue
 			}
-			s.line, s.macro = i+1, defining != nil
+			s.line, s.macro = at, defining != nil
 			if defining != nil {
 				defining.body = append(defining.body, s.text)
 			}
@@ -184,6 +226,22 @@ func parseAssembly(text string) *asmFile {
 		}
 	}
 	return file
+}
+
+// readAsmHeader는 #include한 헤더를 읽는 파일의 디렉터리와 .s 파일(패키지)의 디렉터리에서 찾아 읽는다. 절대 경로와 상한을
+// 넘는 파일은 읽지 않는다.
+func readAsmHeader(root, from, name string, budget int64) (string, string, bool) {
+	name = filepath.FromSlash(name)
+	if filepath.IsAbs(name) {
+		return "", "", false
+	}
+	for _, base := range []string{from, root} {
+		header := filepath.Join(filepath.Dir(base), name)
+		if data, err := graph.ReadRegularFile(header, budget); err == nil {
+			return header, string(data), true
+		}
+	}
+	return "", "", false
 }
 
 // statement는 글 한 조각에서 라벨을 떼어 적고 op과 피연산자를 나눈다.
@@ -316,13 +374,6 @@ func (m *asmMacro) apply(operands string) ([]string, bool) {
 	return out, true
 }
 
-// unknownMacro는 읽지 않은 헤더의 매크로를 부르는 것이 확실한 문장인지 본다. 명령 이름에는 밑줄이 없고, 괄호를 바로 붙여
-// 쓰는 것은 매크로 호출이다. 그 밖의 이름은 아키텍처의 명령과 가릴 수 없다.
-func (file *asmFile) unknownMacro(s asmStatement) bool {
-	return file.foreign && !asmKnownMacros[s.op] && !asmCalls[s.op] && !asmJumps[s.op] && !strings.HasPrefix(s.op, "#") &&
-		(strings.Contains(s.op, "_") || strings.HasPrefix(s.operands, "("))
-}
-
 // resolved는 문장이 호출·분기가 아니거나, 그 대상을 심볼·라벨·상대 위치 하나로 풀었는지 본다. 레지스터·메모리에 담긴
 // 주소와 매크로가 만드는 이름은 풀지 못한다. `BL R1, f(SB)`처럼 연결 레지스터를 앞에 두는 아키텍처가 있어 마지막
 // 피연산자를 본다.
@@ -335,7 +386,7 @@ func (file *asmFile) resolved(s asmStatement) bool {
 		return true
 	}
 	m := asmDirect.FindStringSubmatch(target)
-	return m != nil && (m[4] == "" || (len(file.macros[m[4]]) == 0 && !file.foreign))
+	return m != nil && (m[4] == "" || (len(file.macros[m[4]]) == 0 && file.unread == 0))
 }
 
 // assemblyEdges는 패키지의 어셈블리 파일이 참조하는 모듈 심볼을 루트와 후보 간선으로 옮긴다. 읽지 못한 파일은
@@ -351,7 +402,7 @@ func (h *harvester) assemblyEdges(p *packages.Package) {
 			h.asmUnread++
 			continue
 		}
-		refs, unresolved := assemblyRefs(string(data))
+		refs, unresolved := assemblyRefs(file, string(data))
 		h.asmUnresolved += unresolved
 		for _, ref := range refs {
 			h.assemblyEdge(p, file, ref)
