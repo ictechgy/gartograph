@@ -121,6 +121,7 @@ func TestSliceBackingArrayWrites(t *testing.T) {
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -144,12 +145,44 @@ func (v label) set()           { v[0] = 'n' }
 
 type plain []byte
 
+func (p plain) Len() int           { return len(p) }
+func (p plain) String(n int) string { return "" }
+
+type ptr []byte
+
+func (p *ptr) set()     { copy(*p, "/new") }
+func (p *ptr) outer()   { p.set() }
+func (p *ptr) size() int { return len(*p) }
+
+type format []byte
+
+func (v format) Format(s fmt.State, verb int32) { copy(v, "/new") }
+
+type goString []byte
+
+func (v goString) GoString() string { copy(v, "/new"); return "" }
+
+type failure []byte
+
+func (v failure) Error() string { copy(v, "/new"); return "" }
+
+type wrap struct{ label }
+
+type wrapPtr struct{ ptr }
+
+type holder struct{ L label }
+
+type plainHolder struct{ L plain }
+
+type nested struct{ H []holder }
+
 var _, _, _ = parts, second, prefix
 
 var _, _ = strings.NewReader, fmt.Append
 var _, _, _ = bytes.Equal, strconv.AppendInt, dstAndText
 var _ io.Reader
 var _ = binary.BigEndian
+var _ = json.Valid
 
 `
 	dynamic, static := []string{"GET <dynamic> base"}, []string{"GET /old root host=h.example"}
@@ -194,6 +227,34 @@ var _ = binary.BigEndian
 		{name: "receiver write", body: run(`label(b).set()`), want: dynamic},
 		{name: "stored receiver write", body: run(`f := label(b).set; f()`), want: dynamic},
 		{name: "method expression write", body: run(`label.set(b)`), want: dynamic},
+		{name: "copied into a string", body: run(`[]byte(string(b))[1] = 'n'`), want: static},
+		{name: "copied into runes", body: run(`r := []rune(string(b)); r[1] = 'n'`), want: static},
+		{name: "copied through a defined string", body: run(`type text string; c := []byte(text(b)); c[1] = 'n'`), want: static},
+		{name: "defined slice write", body: run(`label(b)[1] = 'n'`), want: dynamic},
+		{name: "converted twice", body: run(`[]byte(label(b))[1] = 'n'`), want: dynamic},
+		{name: "converted array pointer write", body: run(`(*[4]byte)(b)[1] = 'n'`), want: dynamic},
+		{name: "literal field write", body: run(`w := wrap{label(b)}; w.label[1] = 'n'`), want: dynamic},
+		{name: "interface holds the slice", body: run(`x := any(label(b)); x.(label)[1] = 'n'`), want: dynamic},
+		{name: "pointer receiver write", body: run(`l := ptr(b); l.set()`), want: dynamic},
+		{name: "pointer receiver stored", body: run(`l := ptr(b); f := l.set; f()`), want: dynamic},
+		{name: "pointer receiver through a method", body: run(`l := ptr(b); l.outer()`), want: dynamic},
+		{name: "pointer receiver read", body: run(`l := ptr(b); _ = l.size()`), want: static},
+		{name: "promoted receiver write", body: run(`w := wrap{label(b)}; w.set()`), want: dynamic},
+		{name: "promoted method expression", body: run(`wrap.set(wrap{label(b)})`), want: dynamic},
+		{name: "promoted pointer receiver write", body: run(`w := wrapPtr{ptr(b)}; w.set()`), want: dynamic},
+		{name: "foreign pointer receiver", body: run(`m := json.RawMessage(b); m.UnmarshalJSON([]byte("/new"))`), want: dynamic},
+		{name: "formatted any", body: run(`_ = fmt.Appendf(nil, "%s", any(label(b)))`), want: dynamic},
+		{name: "formatted interface", body: run(`_ = fmt.Appendf(nil, "%s", fmt.Stringer(label(b)))`), want: dynamic},
+		{name: "formatted embedding struct", body: run(`_ = fmt.Appendf(nil, "%s", wrap{label(b)})`), want: dynamic},
+		{name: "formatted struct in any", body: run(`_ = fmt.Appendf(nil, "%s", any(wrap{label(b)}))`), want: dynamic},
+		{name: "formatted field", body: run(`fmt.Print(holder{L: label(b)})`), want: dynamic},
+		{name: "formatted struct pointer", body: run(`fmt.Print(&holder{L: label(b)})`), want: dynamic},
+		{name: "formatted nested field", body: run(`fmt.Print(nested{H: []holder{{L: label(b)}}})`), want: dynamic},
+		{name: "formatted plain field", body: run(`fmt.Print(plainHolder{L: plain(b)}, any(plain(b)))`), want: static},
+		{name: "formatter", body: run(`fmt.Print(format(b))`), want: dynamic},
+		{name: "go stringer", body: run(`fmt.Printf("%#v", goString(b))`), want: dynamic},
+		{name: "error value", body: run(`fmt.Fprintln(io.Discard, failure(b))`), want: dynamic},
+		{name: "marshaled stringer", body: run(`_, _ = json.Marshal(holder{L: label(b)})`), want: static},
 		{name: "stringer converted back", body: run(`_ = bytes.Equal(label(b), nil)`), want: static},
 		{name: "bytes split alias", body: run(`for _, c := range bytes.Split(b, nil) { c[0] = 'x' }`), want: dynamic},
 		{name: "bytes buffer alias", body: run(`bytes.NewBuffer(b[:0]).WriteString("/new")`), want: dynamic},
