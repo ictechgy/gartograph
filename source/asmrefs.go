@@ -7,6 +7,8 @@
 package source
 
 import (
+	"errors"
+	"io/fs"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -35,7 +37,8 @@ var asmLabel = regexp.MustCompile(`^([\pL_][\pL\pN_]*)[ \t]*:[ \t]*`)
 // asmDefine은 매크로 정의의 머리다(이름과 파라미터 목록). 뒤에 남는 것이 본문의 첫 문장이다.
 var asmDefine = regexp.MustCompile(`^#[ \t]*define[ \t]+([\pL_][\pL\pN_]*)(\([^)]*\))?[ \t]*`)
 
-// asmInclude는 헤더를 읽는 줄이다. asmHeaders는 부를 이름을 매크로로 만들지 않는 Go 도구의 헤더다.
+// asmInclude는 헤더를 읽는 줄이다. asmHeaders는 부를 이름을 매크로로 만들지 않는 Go 도구의 헤더다 — 패키지에 같은 이름의
+// 파일이 없을 때만 건너뛴다.
 var (
 	asmInclude = regexp.MustCompile(`^#[ \t]*include[ \t]*[<"]([^>"]+)[>"]`)
 	asmHeaders = map[string]bool{"textflag.h": true, "funcdata.h": true, "go_asm.h": true, "go_tls.h": true,
@@ -69,8 +72,6 @@ type asmRef struct {
 type asmStatement struct {
 	text, op, operands string
 	line               int
-	// macro는 문장이 매크로 본문이라는 표시다. 본문은 부르는 자리에서 펴서 판정한다.
-	macro bool
 }
 
 // asmMacro는 매크로 정의 하나다. params가 nil이면 인자를 받지 않는 매크로다.
@@ -92,21 +93,19 @@ type asmFile struct {
 const maxAsmExpansion = 4096
 
 // assemblyRefs는 어셈블리 원문에서 정의가 아닌 심볼 참조와, 대상을 심볼 하나로 풀지 못한 호출·분기·매크로의 수를 읽는다.
-// 읽지 못한 헤더도 하나로 센다. pkg가 비면 자기 패키지다. 펴지 못한 매크로는 부르는 글자에서도 참조를 읽는다 — 인자로 넘긴
-// 함수를 잃지 않는다. path는 헤더를 찾는 기준이다.
+// 읽지 못한 헤더도 하나로 센다. pkg가 비면 자기 패키지다. 매크로 본문은 부른 자리에서 편 것만 읽는다 — 부르지 않는 매크로가
+// 적은 함수는 불리지 않는다. 펴지 못한 매크로는 부르는 글자와 그 매크로들의 본문에서 참조를 읽어 함수를 잃지 않는다. path는
+// 헤더를 찾는 기준이다.
 func assemblyRefs(path, text string) ([]asmRef, int) {
 	file := parseAssembly(path, text)
 	var out []asmRef
 	from, unresolved := "", file.unread
 	for _, s := range file.statements {
-		if s.macro {
-			_, used := s.definition()
-			out = appendAsmRefs(out, "", used, s.line)
-			continue
-		}
 		expanded, complete := file.expand(s)
 		if !complete {
-			out = appendAsmRefs(out, from, s.text, s.line)
+			for _, text := range file.reachable(s.text) {
+				out = appendAsmRefs(out, from, text, s.line)
+			}
 		}
 		resolved := complete
 		for _, e := range expanded {
@@ -197,29 +196,29 @@ func parseAssembly(path, text string) *asmFile {
 			body = body[len(m[0]):]
 		}
 		if m := asmInclude.FindStringSubmatch(body); m != nil {
-			if !asmHeaders[m[1]] {
-				header, data, ok := readAsmHeader(path, src.path, m[1], budget)
-				switch {
-				case !ok:
-					file.unread++
-				case !seen[header]:
-					seen[header] = true
-					budget -= int64(len(data))
-					stack = append(stack, newAsmSource(header, data, at))
-				}
+			header, data, err := readAsmHeader(path, src.path, m[1], budget)
+			switch {
+			case errors.Is(err, fs.ErrNotExist) && asmHeaders[m[1]]:
+				// 패키지에 없으면 도구가 주는 헤더다.
+			case err != nil:
+				file.unread++
+			case !seen[header]:
+				seen[header] = true
+				budget -= int64(len(data))
+				stack = append(stack, newAsmSource(header, data, at))
 			}
 			continue
 		}
 		for _, statement := range strings.Split(body, ";") {
 			s := file.statement(statement)
-			if s.text == "" {
-				continue
-			}
-			s.line, s.macro = at, defining != nil
-			if defining != nil {
+			switch {
+			case s.text == "":
+			case defining != nil:
 				defining.body = append(defining.body, s.text)
+			case !strings.HasPrefix(s.op, "#"): // `#ifdef NAME`의 이름은 매크로를 부르지 않는다
+				s.line = at
+				file.statements = append(file.statements, s)
 			}
-			file.statements = append(file.statements, s)
 		}
 		if !continues {
 			defining = nil
@@ -228,20 +227,30 @@ func parseAssembly(path, text string) *asmFile {
 	return file
 }
 
-// readAsmHeader는 #include한 헤더를 읽는 파일의 디렉터리와 .s 파일(패키지)의 디렉터리에서 찾아 읽는다. 절대 경로와 상한을
-// 넘는 파일은 읽지 않는다.
-func readAsmHeader(root, from, name string, budget int64) (string, string, bool) {
+// errAsmHeaderPath는 패키지 안에서 찾지 않는 절대 경로의 헤더다.
+var errAsmHeaderPath = errors.New("absolute #include path")
+
+// readAsmHeader는 #include한 헤더를 .s 파일(패키지)의 디렉터리, 그다음 읽는 헤더의 디렉터리에서 찾아 읽는다. 어셈블러는
+// 패키지 디렉터리에서 돌며 이름을 거기서 먼저 연다 — 같은 이름의 파일이 둘이면 패키지 쪽이 이긴다. 있는데 읽지 못한 파일은
+// 건너뛰지 않고 오류로 돌려준다(다른 파일의 매크로로 바꿔 읽지 않는다). 절대 경로와 상한을 넘는 파일은 읽지 않는다.
+func readAsmHeader(root, from, name string, budget int64) (string, string, error) {
 	name = filepath.FromSlash(name)
 	if filepath.IsAbs(name) {
-		return "", "", false
+		return "", "", errAsmHeaderPath
 	}
-	for _, base := range []string{from, root} {
+	var missing error
+	for _, base := range []string{root, from} {
 		header := filepath.Join(filepath.Dir(base), name)
-		if data, err := graph.ReadRegularFile(header, budget); err == nil {
-			return header, string(data), true
+		data, err := graph.ReadRegularFile(header, budget)
+		if err == nil {
+			return header, string(data), nil
 		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return "", "", err
+		}
+		missing = err
 	}
-	return "", "", false
+	return "", "", missing
 }
 
 // statement는 글 한 조각에서 라벨을 떼어 적고 op과 피연산자를 나눈다.
@@ -298,8 +307,9 @@ func asmCallEnd(text string) int {
 	return -1
 }
 
-// expand는 문장의 op이 이 파일의 매크로인 동안 본문으로 바꾼다. 정의가 여럿이면 모두 편다. 인자를 나누지 못하거나(여러 줄에
-// 걸친 인자, 개수가 다른 인자) 상한을 넘으면 두 번째 값이 거짓이다.
+// expand는 문장에서 부른 매크로를 본문으로 바꾼다. 어셈블러처럼 명령 자리든 피연산자 자리든(`CALL TARGET`) 이름마다 편다.
+// 정의가 여럿이면 모두 편다. 인자를 나누지 못하거나(여러 줄에 걸친 인자, 개수가 다른 인자) 상한을 넘으면 두 번째 값이
+// 거짓이다.
 func (file *asmFile) expand(s asmStatement) ([]asmStatement, bool) {
 	var out []asmStatement
 	complete, size := true, 0
@@ -307,15 +317,19 @@ func (file *asmFile) expand(s asmStatement) ([]asmStatement, bool) {
 	for len(stack) > 0 {
 		now := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		macros := file.macros[now.op]
-		if len(macros) == 0 {
+		start, end := file.invocation(now.text)
+		if start < 0 {
 			out = append(out, now)
 			continue
 		}
 		var bodies []string
-		for _, macro := range macros {
-			body, ok := macro.apply(now.operands)
+		for _, macro := range file.macros[now.text[start:end]] {
+			body, ok := macro.apply(strings.TrimSpace(now.text[end:]))
 			complete = complete && ok
+			if len(body) == 0 {
+				body = []string{""}
+			}
+			body[0] = now.text[:start] + body[0]
 			bodies = append(bodies, body...)
 		}
 		for i := len(bodies) - 1; i >= 0; i-- { // 스택이라 거꾸로 넣어야 본문 순서대로 나온다
@@ -329,6 +343,38 @@ func (file *asmFile) expand(s asmStatement) ([]asmStatement, bool) {
 		}
 	}
 	return out, complete
+}
+
+// invocation은 글에서 처음 나오는 매크로 이름의 범위다(없으면 -1). 숫자에 붙은 글자(`0x1F`)는 이름이 아니다.
+func (file *asmFile) invocation(text string) (int, int) {
+	if len(file.macros) == 0 {
+		return -1, -1
+	}
+	for _, at := range asmName.FindAllStringIndex(text, -1) {
+		glued := at[0] > 0 && text[at[0]-1] >= '0' && text[at[0]-1] <= '9'
+		if !glued && len(file.macros[text[at[0]:at[1]]]) > 0 {
+			return at[0], at[1]
+		}
+	}
+	return -1, -1
+}
+
+// reachable은 글과, 그 글에서 이름으로 닿는 매크로들의 본문이다. 매크로마다 한 번만 담으므로 서로를 부르는 매크로도 끝난다.
+func (file *asmFile) reachable(text string) []string {
+	out := []string{text}
+	seen := map[string]bool{}
+	for i := 0; i < len(out); i++ {
+		for _, name := range asmName.FindAllString(out[i], -1) {
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+			for _, macro := range file.macros[name] {
+				out = append(out, macro.body...)
+			}
+		}
+	}
+	return out
 }
 
 // apply는 매크로 본문의 파라미터를 피연산자의 인자로 바꾼 문장들이다. 매크로가 쓰지 않은 나머지 피연산자는 마지막 문장에
