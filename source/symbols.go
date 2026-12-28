@@ -132,6 +132,7 @@ func harvestSymbols(doc *graph.Document, internal []*packages.Package, level gra
 	doc.ModuleLocalDispatch = wantSymbols
 	doc.AliasShapes = true          // fillUnderlyingShape가 채운다
 	doc.PointeeShapes = true        // fillPointerShape가 채운다
+	doc.Comparability = true        // fillTypeShape가 채운다
 	doc.APIShapes = true            // fillTypeShape·addSymbolVertices·methodVertex가 채운다
 	doc.FieldTypeRefs = wantSymbols // 필드 정점은 심볼 레벨에만 있다
 
@@ -256,6 +257,7 @@ func (h *harvester) addSymbolVertices(internal []*packages.Package, wantSymbols 
 func (s *typeSpeller) fillTypeShape(v *graph.Vertex, tn *types.TypeName) int {
 	var methods int
 	v.MethodSet, methods = s.methodSet(tn)
+	v.NotComparable = !comparableValues(tn.Type())
 	return methods + s.fillUnderlyingShape(v, tn)
 }
 
@@ -948,8 +950,17 @@ func (h *harvester) declEdges(p *packages.Package, decl ast.Decl, wantSymbols bo
 		h.sigTypeEdges(p, d.Type, from)
 		h.inspect(p, d, from)
 	case *ast.GenDecl:
+		var repeated *ast.ValueSpec // 암시적으로 되풀이되는, 타입이나 값을 적은 마지막 상수 항목
 		for _, spec := range d.Specs {
 			h.specEdges(p, spec, d.Doc, wantSymbols)
+			vs, ok := spec.(*ast.ValueSpec)
+			switch {
+			case !ok || d.Tok != token.CONST || !wantSymbols:
+			case vs.Type != nil || len(vs.Values) > 0:
+				repeated = vs
+			case repeated != nil:
+				h.repeatedConstEdges(p, vs, repeated)
+			}
 		}
 	}
 }
@@ -1105,6 +1116,29 @@ func (h *harvester) specEdges(p *packages.Package, spec ast.Spec,
 		}
 		h.initializerEdges(p, s)
 	}
+}
+
+// repeatedConstEdges는 값을 적지 않은 상수 항목(`const ( none level = iota; low )`의 low)에, 되풀이하는 항목 source의 타입과
+// 같은 자리의 식이 쓰는 참조를 긋는다. 빠뜨리면 low만 쓰는 프로그램에서 level과 그 메서드가 unreachable로 나온다. 식은 source
+// 쪽 순회가 이미 읽었으므로 생략한 참조를 다시 세지 않는다. 빈 이름은 실행되는 것도 부를 것도 없어 긋지 않는다 — 그으면
+// 초기화 루트가 생겨 쓰이지 않는 타입을 살린다.
+func (h *harvester) repeatedConstEdges(p *packages.Package, s, source *ast.ValueSpec) {
+	counted, module := h.extRefs, h.moduleRefs
+	for i, name := range s.Names {
+		obj := p.TypesInfo.Defs[name]
+		if obj == nil || name.Name == "_" {
+			continue
+		}
+		from := h.id(obj)
+		if source.Type != nil {
+			h.sigTypeEdges(p, source.Type, from)
+			h.inspect(p, source.Type, from)
+		}
+		if i < len(source.Values) {
+			h.inspect(p, source.Values[i], from)
+		}
+	}
+	h.extRefs, h.moduleRefs = counted, module
 }
 
 // initializerEdges는 실제로 호출을 실행하는 패키지 변수 초기화식의 참조를 패키지

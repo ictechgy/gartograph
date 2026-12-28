@@ -70,6 +70,7 @@ func (d *Document) View(l Level) (*Document, error) {
 		APIShapes:           d.APIShapes,
 		AliasShapes:         d.AliasShapes,
 		PointeeShapes:       d.PointeeShapes,
+		Comparability:       d.Comparability,
 		FieldTypeRefs:       d.FieldTypeRefs,
 		PackageOwnership:    d.PackageOwnership,
 	}

@@ -88,6 +88,10 @@ func DiffDocuments(old, new *graph.Document) *Diff {
 			"underlying-type changes were not compared; re-harvest both to compare them")
 		old, new = withoutFieldMarks(old), withoutFieldMarks(new)
 	}
+	if old.Comparability != new.Comparability {
+		d.Notes = append(d.Notes, "one document lacks comparability facts (comparability) — types that can no longer be "+
+			"compared with == or used as map keys were not reported; re-harvest both to compare them")
+	}
 	old, new = alignShapes(d, old, new)
 	diffVertices(d, old, new)
 	diffEdges(d, old, new)
@@ -137,6 +141,9 @@ func diffVertices(d *Diff, old, new *graph.Document) {
 		// 짝지어진 정점은 새 문서의 ID로 보고한다 — 소비자가 지금 찾을 수 있는 이름이다.
 		recordVertexChanges(d, nv.ID, ov, nv)
 		recordFieldChanges(d, nv.ID, ov, nv, embeds)
+		if old.Comparability && new.Comparability {
+			recordComparability(d, nv.ID, ov, nv)
+		}
 		if embeds.exact {
 			recordShapeChange(d, nv.ID, ov, nv, newV)
 			recordReceiverChange(d, nv.ID, ov, nv)
@@ -218,6 +225,20 @@ func recordVertexChanges(d *Diff, id string, ov, nv *graph.Vertex) {
 			d.Breaking = append(d.Breaking, fmt.Sprintf(
 				"exported const %s changed value: %s -> %s", id, ov.Value, nv.Value))
 		}
+	}
+}
+
+// recordComparability는 값을 견줄 수 있던 타입이 그렇지 못하게 된 것을 적는다. 비공개 필드만 바뀌어도 소비자의
+// `map[T]V`와 `a == b`가 컴파일되지 않는다. 반대 방향은 호환이다.
+func recordComparability(d *Diff, id string, ov, nv *graph.Vertex) {
+	if ov.Kind != graph.KindType || nv.Kind != graph.KindType || ov.NotComparable == nv.NotComparable {
+		return
+	}
+	d.ChangedVertices = append(d.ChangedVertices, VertexChange{
+		ID: id, Field: "notComparable", From: fmt.Sprint(ov.NotComparable), To: fmt.Sprint(nv.NotComparable)})
+	if ov.Exported && nv.NotComparable {
+		d.Breaking = append(d.Breaking, fmt.Sprintf(
+			"exported type %s is no longer comparable; == and map keys no longer compile", id))
 	}
 }
 

@@ -53,6 +53,24 @@ func (s *typeSpeller) declSignature(obj types.Object) (string, bool) {
 	return "", false
 }
 
+// comparableValues는 타입의 값을 `==`로 견주고 맵 키로 쓸 수 있는지 본다. 제네릭 타입은 비교할 수 있는 타입 인자를 넣어
+// 본다 — 원형 그대로 보면 `T any` 필드 하나로 늘 거짓이라, `v T`가 `v []T`가 된 변경이 보이지 않는다.
+func comparableValues(t types.Type) bool {
+	if types.IsInterface(t) {
+		return true
+	}
+	if named, ok := types.Unalias(t).(*types.Named); ok && named.TypeParams().Len() > 0 && named.TypeArgs().Len() == 0 {
+		args := make([]types.Type, named.TypeParams().Len())
+		for i := range args {
+			args[i] = types.Typ[types.Int]
+		}
+		if inst, err := types.Instantiate(nil, named, args, false); err == nil {
+			t = inst
+		}
+	}
+	return types.Comparable(t)
+}
+
 // promotedMembers는 struct 타입 t가 임베드 필드에서 승격해 내보내는 공개 필드·메서드다(graph.Vertex.Promoted). 가려졌거나
 // 모호한 이름은 go/types의 선택 규칙대로 빠진다. 축약한 항목 수도 돌려준다.
 func (s *typeSpeller) promotedMembers(t types.Type, st *types.Struct) ([]string, int) {

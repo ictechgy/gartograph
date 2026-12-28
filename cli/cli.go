@@ -201,6 +201,25 @@ func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
 	return positional, nil
 }
 
+// parseFlagsOnly는 위치 인자를 받지 않는 명령의 플래그를 파싱하고, 위치 인자가 있으면 거부한다.
+// flag는 첫 비플래그 인자에서 멈추므로 그대로 두면 `rules . --strict`의 --strict가 버려져 위반이 있어도
+// 종료 코드가 0이다. 오류 문구는 여기서 stderr에 쓴다 — 부른 쪽은 2로 끝내기만 한다.
+func parseFlagsOnly(fs *flag.FlagSet, args []string, stderr io.Writer) error {
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() == 0 {
+		return nil
+	}
+	hint := "use --dir to choose the module"
+	if fs.Lookup("pattern") != nil {
+		hint = "use --dir or --pattern to choose what to analyze"
+	}
+	err := fmt.Errorf("unexpected argument %q: %s takes no positional arguments; %s", fs.Arg(0), fs.Name(), hint)
+	fmt.Fprintln(stderr, err)
+	return err
+}
+
 // loadDoc는 --graph가 있으면 파일에서, 없으면 수확해서 Document를 얻는다.
 // 저장 문서를 읽을 때 수확 플래그는 무시된다 — 두 입력 경로가 섞이면
 // 어느 쪽이 쓰였는지 불분명해진다.
@@ -482,7 +501,7 @@ func cmdGraph(args []string, stdout, stderr io.Writer) int {
 	format := fs.String("format", "json", "output format: json|mermaid|dot")
 	level := fs.String("level", string(graph.LevelPackage), "harvest level: package|type|symbol")
 	out := fs.String("out", "", "also write the document to FILE")
-	if fs.Parse(args) != nil {
+	if parseFlagsOnly(fs, args, stderr) != nil {
 		return 2
 	}
 	// 형식 검증은 수확과 --out 저장보다 먼저다(checkFormat).
@@ -584,7 +603,7 @@ func cmdCycles(args []string, stdout, stderr io.Writer) int {
 	level := fs.String("level", string(graph.LevelPackage), "view level: package|type|symbol")
 	baselinePath := fs.String("baseline", "", "baseline file of known cycles")
 	writeBaseline := fs.String("write-baseline", "", "write all current cycles to FILE")
-	if fs.Parse(args) != nil {
+	if parseFlagsOnly(fs, args, stderr) != nil {
 		return 2
 	}
 	// 형식 검증은 수확과 --write-baseline 쓰기보다 먼저다(checkFormat).
@@ -697,7 +716,7 @@ func cmdDead(args []string, stdout, stderr io.Writer) int {
 		"reachability algorithm: cha (harvested graph) | rta (SSA-based, source only)")
 	baselinePath := fs.String("baseline", "", "baseline file of known unreachable findings")
 	writeBaseline := fs.String("write-baseline", "", "write all current findings to FILE")
-	if fs.Parse(args) != nil {
+	if parseFlagsOnly(fs, args, stderr) != nil {
 		return 2
 	}
 	// 형식 검증은 수확과 --write-baseline 쓰기보다 먼저다(checkFormat).
@@ -1167,7 +1186,7 @@ func cmdRules(args []string, stdout, stderr io.Writer) int {
 	strict := fs.Bool("strict", false, "exit 1 when violations exist")
 	baselinePath := fs.String("baseline", "", "baseline file of known violations")
 	writeBaseline := fs.String("write-baseline", "", "write all current violations to FILE")
-	if fs.Parse(args) != nil {
+	if parseFlagsOnly(fs, args, stderr) != nil {
 		return 2
 	}
 	// 형식 검증은 부수 효과(--write-baseline 쓰기)보다 먼저다 —
@@ -1633,7 +1652,7 @@ func cmdMetrics(args []string, stdout, stderr io.Writer) int {
 	fs, opts, graphPath := flagSet("metrics", stderr)
 	configPath := fs.String("config", "", "rules file; its exclude sets the harvest scope (default: .gartograph.yml in --dir)")
 	format := fs.String("format", "text", "output format: text|json")
-	if fs.Parse(args) != nil {
+	if parseFlagsOnly(fs, args, stderr) != nil {
 		return 2
 	}
 	// 규칙 파일은 수확 전에 읽는다 — 그 파일의 exclude가 수확 범위다(loadDocWithRules).
@@ -1734,7 +1753,7 @@ func cmdMapping(args []string, stdout, stderr io.Writer) int {
 	fs, opts, graphPath := flagSet("mapping", stderr)
 	configPath := fs.String("config", "", "rules file; its exclude sets the harvest scope (default: .gartograph.yml in --dir)")
 	format := fs.String("format", "text", "output format: text|json")
-	if fs.Parse(args) != nil {
+	if parseFlagsOnly(fs, args, stderr) != nil {
 		return 2
 	}
 	cfgPath := *configPath
@@ -1803,7 +1822,7 @@ func cmdMapping(args []string, stdout, stderr io.Writer) int {
 // 사용자가 점진적으로 한다. 이미 파일이 있으면 덮어쓰지 않는다.
 func cmdInit(args []string, stdout, stderr io.Writer) int {
 	fs, opts, graphPath := flagSet("init", stderr)
-	if fs.Parse(args) != nil {
+	if parseFlagsOnly(fs, args, stderr) != nil {
 		return 2
 	}
 	if _, ok := config.Find(opts.Dir); ok {
@@ -1862,7 +1881,7 @@ func cmdUnusedDeps(args []string, stdout, stderr io.Writer) int {
 	fs, opts, graphPath := flagSet("unused-deps", stderr)
 	format := fs.String("format", "text", "output format: text|json")
 	strict := fs.Bool("strict", false, "exit 1 when unused requires exist")
-	if fs.Parse(args) != nil {
+	if parseFlagsOnly(fs, args, stderr) != nil {
 		return 2
 	}
 	if *graphPath != "" {
@@ -1912,7 +1931,7 @@ func cmdBridges(args []string, stdout, stderr io.Writer) int {
 	dir := fs.String("dir", ".", "module root to scan")
 	out := fs.String("out", "", "write the document to FILE instead of stdout")
 	generatedAt := fs.String("generated-at", "", "fixed generatedAt timestamp (RFC 3339, UTC)")
-	if fs.Parse(args) != nil {
+	if parseFlagsOnly(fs, args, stderr) != nil {
 		return 2
 	}
 	// 시각 검증은 스캔과 --out 쓰기보다 먼저다(routes와 같다).
@@ -1952,7 +1971,7 @@ func cmdSchema(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&opts.GOARCH, "goarch", "", "target GOARCH for conditional files (default: host)")
 	out := fs.String("out", "", "write the document to FILE instead of stdout")
 	generatedAt := fs.String("generated-at", "", "fixed generatedAt timestamp (RFC 3339, UTC)")
-	if fs.Parse(args) != nil {
+	if parseFlagsOnly(fs, args, stderr) != nil {
 		return 2
 	}
 	generated, err := parseFactsGeneratedAt(*generatedAt)
