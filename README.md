@@ -246,7 +246,8 @@ gartograph unused-deps --strict
 # reference dropped, interface gained a method or changed a method
 # signature (declared or through any embedding, io.Reader included, when
 # both documents carry interface method sets), constraint type set changed,
-# struct field contract broken, exported const value changed
+# struct field contract broken, exported const value changed, exported
+# type no longer comparable
 gartograph diff old.json new.json --strict
 
 # Coupling metrics (Ca/Ce/instability) + abstractness (A) and
@@ -286,6 +287,8 @@ Harvest flags (all analysis commands):
 | `--graph` | — | read a saved graph document instead of harvesting |
 
 Exit codes: `0` ok · `1` `--strict` violation · `2` usage/analysis error.
+Commands that take no positional arguments exit 2 when given one
+(`rules . --strict`); pass the directory with `--dir`.
 
 ## Rules configuration
 
@@ -930,6 +933,10 @@ did not record it":
   (`[len(Row{})]byte`). `--type-edges members` follows these; for an older document
   it infers them from the text of `fields` and says so in a
   `field-types-inferred:` limitation.
+- `comparability: true`: an exported type vertex whose values cannot be compared
+  with `==` (a slice, map or function somewhere in it, unexported fields included)
+  carries `notComparable: true`. `diff` reports a type that stops being comparable
+  as breaking; when only one document has the marker it says so in a note.
 - `packageOwnership: true`: `external` is complete, so rules match an external
   nested module by its full import path even when that path starts with the
   document's `module`.
@@ -1075,13 +1082,24 @@ statement-wide, so `WITH users AS (SELECT * FROM users …)` drops the real
 clause word in a relation position (`DO UPDATE SET`, `FROM the …`) ends the
 list, and the `FROM` of `GRANT`/`REVOKE` names a grantee, not a relation. A
 placeholder where a relation name belongs (`%s`, `{}`, `?`, `$1`, `:name`,
-`@name`) is not a relation either: the literal becomes one `dynamic` fact,
+`@name`) is not a relation either, and neither is a name that is only partly
+constant (`log_%s`, `"%s"`, `"… FROM events_" + year`; also
+`"… FROM users" + where`, since the value may continue the name): the literal becomes one `dynamic` fact,
 and the count goes to its own `unjoined-dynamic-relations:` limitation next to
-the table-valued function operands. A placeholder inside a quoted identifier
-or after a name prefix is not recognized: `"%s"` is read as the relation
-`%s`, `log_%s` as `log_`. Whether a backslash escapes a quote depends on the
+the table-valued function operands. Constants declared elsewhere and joined by
+name, and `+=`, are not pieced together. Whether a backslash escapes a quote depends on the
 database; when the two readings of a literal differ, only the relations common
 to both are reported, and a limitation counts such literals.
+
+SQL verbs are ordinary English words, so a string is read as SQL only when it
+is an argument of a known database call (through a function value too:
+`f := db.Query; f(q)`) or has the shape of a statement (`SELECT … FROM t`,
+`UPDATE t SET`, `INSERT INTO t (`, in either case). Other strings with an SQL
+verb (`"failed to update profile"`) emit nothing and are counted in
+`skipped-sql-literals:`. Prose that happens to be valid SQL (`"select a profile
+from settings"`) is still read; a lowercase `truncate t` outside a database call
+is only counted. A database method passed on as a value (`run(db.Query)`) is one
+`dynamic` fact, counted in `unjoined-dynamic-relations:`.
 
 `schema` takes `--tags`, `--goos`, and `--goarch` like the harvest commands, and
 counts files that build constraints excluded in `unparsed-sources:`.
@@ -1163,7 +1181,11 @@ recognized by type (package path, receiver type, name), not by name:
 | echo v4 (`Echo`, `Group`) | `GET`…`CONNECT`, `Add`, `Any`, `Match`, `Static*`, `File*` | `Group` (string concatenation), `Host` (`narrowed`) |
 
 Router values are followed flow-insensitively through variables, struct fields,
-function parameters/results and chi `Route`/`Group` callbacks. A registration
+function parameters/results and chi `Route`/`Group` callbacks; a local variable
+that is reassigned (`h = http.StripPrefix("/api", h)`) is read through the
+assignments that reach each use. A `ServeMux` mounted without `StripPrefix` still
+sees the full path, so only its patterns that overlap the outer pattern are
+emitted, narrowed to it (`/{**}` under `/v1/` → `/v1/{**}`). A registration
 whose router cannot be traced to a constructor (a `Register(g *gin.RouterGroup)`
 called only from outside the module, or a router that escapes through a call
 gartograph does not model) is emitted with `pathAnchor: "base"` and a

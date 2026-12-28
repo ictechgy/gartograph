@@ -79,11 +79,11 @@ func TestSQLQuoting(t *testing.T) {
 
 // TestSQLAmbiguousBackslash는 두 해석이 모두 닫히는데 관계가 다르면 공통 관계만 정적으로 남기는지 본다.
 func TestSQLAmbiguousBackslash(t *testing.T) {
-	got, _, _, ambiguous := readSQL(`SELECT * FROM t WHERE a IN ('a\' FROM u ', 'b\'c')`)
+	got, _, _, ambiguous := readSQL(`SELECT * FROM t WHERE a IN ('a\' FROM u ', 'b\'c')`, false)
 	if !ambiguous || !slices.Equal(got, []string{"t"}) {
 		t.Errorf("readSQL = %q, ambiguous %v; want only t and ambiguous", got, ambiguous)
 	}
-	if got, _, _, ambiguous := readSQL(`SELECT 'it\'s', 'that\'s' FROM t`); ambiguous || !slices.Equal(got, []string{"t"}) {
+	if got, _, _, ambiguous := readSQL(`SELECT 'it\'s', 'that\'s' FROM t`, false); ambiguous || !slices.Equal(got, []string{"t"}) {
 		t.Errorf("same relations in both readings = %q, ambiguous %v; want t and not ambiguous", got, ambiguous)
 	}
 }

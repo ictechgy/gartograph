@@ -35,7 +35,7 @@ func cmdRoutes(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&f.wrappers, "wrappers", "", "isthmus http-wrappers v1 file (client role only)")
 	fs.StringVar(&f.generatedAt, "generated-at", "", "fixed generatedAt timestamp (RFC 3339, UTC)")
 	fs.StringVar(&f.out, "out", "", "write the document to FILE instead of stdout")
-	if fs.Parse(args) != nil {
+	if parseFlagsOnly(fs, args, stderr) != nil {
 		return 2
 	}
 	generated, err := validateRoutesFlags(f)

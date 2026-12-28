@@ -80,6 +80,10 @@ check 0 "cycles strict"    cycles --level symbol --strict
 check 1 "dead strict"      dead --strict
 check 0 "dead retain"      dead --retain-public
 check 1 "rules strict"     rules --strict
+# 위치 인자를 받지 않는 명령은 거부한다 — 조용히 넘기면 뒤의 --strict가 버려져 게이트가 꺼진다.
+check 2 "rules positional" rules . --strict
+check 2 "dead positional"  dead ./... --strict
+check 2 "schema positional" schema foo
 check 0 "query"            query example.com/contract/lib
 check 2 "query missing"    query example.com/missing
 check 0 "impact"           impact example.com/contract/lib

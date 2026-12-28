@@ -91,11 +91,13 @@ func SchemaFacts(opts Options, generatedAt time.Time, toolVersion string) (*Brid
 	if err != nil {
 		return nil, err
 	}
-	scan := &schemaScan{root: root, binds: map[ast.Expr]bool{}, ids: newSymbolIDs(symbolDoc), tableNames: map[*types.TypeName]string{}}
+	scan := &schemaScan{root: root, binds: map[ast.Expr]bool{}, ids: newSymbolIDs(symbolDoc), tableNames: map[*types.TypeName]string{},
+		sqlText: map[ast.Expr]bool{}, pieces: map[ast.Expr]sqlPiece{}, joined: map[ast.Expr]bool{}, aliased: map[ast.Expr]bool{}}
 	kept := map[string]*packages.Package{}
 	// `./...`는 점이나 밑줄로 시작하는 디렉터리와 testdata를 고르지 않는다 — 그런 곳이라도 모듈 코드가 import하면
 	// 실행되는 SQL이라 import를 따라가 함께 읽는다(routes와 같다).
 	all := walkImports(pkgs)
+	var own []*packages.Package
 	for _, p := range all {
 		if !keep(p, false) {
 			// 패턴 오류(go.mod 없는 --dir 등)는 아무것도 스캔하지 못한 로드 오류다 — 버리면 빈 문서가 "관계 없음"으로 읽힌다.
@@ -106,7 +108,12 @@ func SchemaFacts(opts Options, generatedAt time.Time, toolVersion string) (*Brid
 		}
 		scan.unparsed += len(p.Errors)
 		kept[p.PkgPath] = p
+		own = append(own, p)
+	}
+	scan.values = newValueIndex(own, scan.ids)
+	for _, p := range own {
 		for _, f := range p.Syntax {
+			scan.indexAliases(p, f)
 			scanFile(scan, p, f)
 		}
 	}
@@ -150,6 +157,8 @@ type schemaScan struct {
 	placeholders int               // 관계 자리에 자리표시자가 와 관계를 읽지 못한 SQL 피연산자 수(함수 수와 따로 센다)
 	dynamic      int               // 리터럴로 읽히지 않아 조인 불가한 SQL 인자 수
 	missingUsrs  int               // 감싸는 심볼 정점이 없어 usr를 싣지 못한 사실 수
+	skippedSQL   int               // SQL 동사가 있지만 문장 모양이 아니라 읽지 않은 문자열 리터럴 수
+	methodValues int               // 부르지 않고 값으로 넘긴 DB 메서드 수
 	latest       time.Time         // 읽은 소스의 최신 mtime
 	seen         map[string]bool
 	// tableNames는 TableName()이 상수를 돌려주는 모델 타입의 테이블이다. 이름이 아니라 타입 객체로 맞춘다 —
@@ -157,6 +166,13 @@ type schemaScan struct {
 	tableNames map[*types.TypeName]string
 	tags       []columnTag // 테이블 귀속을 기다리는 태그
 	models     []modelSite // 테이블 귀속을 기다리는 모델 인자
+	// sqlText는 DB 호출의 SQL 인자를 이루는 식, pieces·joined는 상수가 아닌 연결의 상수 조각과 이미 편 안쪽 연결이다.
+	sqlText map[ast.Expr]bool
+	pieces  map[ast.Expr]sqlPiece
+	joined  map[ast.Expr]bool
+	// values는 함수 값에 담은 DB 메서드를 찾는 색인, aliased는 패키지 변수에 한 번만 담은 함수 값이다.
+	values  *valueIndex
+	aliased map[ast.Expr]bool
 	// ids는 usr 확인용 심볼 그래프의 정점 색인이다.
 	ids symbolIDs
 	// owner는 지금 훑는 선언의 감싸는 그래프 정점 후보 ID다(없으면 빈 문자열).
@@ -259,7 +275,15 @@ func scanFile(scan *schemaScan, p *packages.Package, f *ast.File) {
 
 // scanNode는 노드 아래의 선언·호출·리터럴을 지금 귀속(scan.owner)으로 관측한다.
 func scanNode(scan *schemaScan, p *packages.Package, root ast.Node) {
-	ast.Inspect(root, func(n ast.Node) bool {
+	ast.PreorderStack(root, nil, func(n ast.Node, path []ast.Node) bool {
+		if expr, ok := n.(ast.Expr); ok {
+			if piece, ok := scan.pieces[expr]; ok {
+				if !piece.rest && !scan.binds[expr] {
+					scanSQL(scan, p, piece.text, expr, piece.open)
+				}
+				return false
+			}
+		}
 		switch node := n.(type) {
 		case *ast.FuncDecl:
 			scanTableName(scan, p, node)
@@ -273,10 +297,15 @@ func scanNode(scan *schemaScan, p *packages.Package, root ast.Node) {
 			// 테이블 us가 된다.
 			if text, ok := constantString(p.TypesInfo, node); ok {
 				if !scan.binds[node] {
-					scanSQL(scan, p, text, node.Pos())
+					scanSQL(scan, p, text, node, false)
 				}
 				return false
 			}
+			scan.noteConcat(p.TypesInfo, node)
+		case *ast.Ident:
+			scan.noteMethodValue(p, path, node)
+		case *ast.SelectorExpr:
+			scan.noteMethodValue(p, path, node)
 		case *ast.BasicLit:
 			if !scan.binds[node] {
 				scanLiteral(scan, p, node)
@@ -295,17 +324,18 @@ var preparedStatements = map[string]bool{
 // noteBinds는 바인드 자리에 바로 넘긴 상수 식을 적어 SQL로 읽지 않게 한다: 준비된 문장 메서드의 모든 인자와, SQL을 받는
 // 메서드에서 SQL 뒤의 인자다. 인자 안에서 부르는 다른 호출(`st.Query(load(db.Prepare("…")))`)은 그대로 읽는다.
 func (s *schemaScan) noteBinds(info *types.Info, call *ast.CallExpr) {
-	sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
-	if !ok || info.Selections[sel] == nil {
-		return
-	}
-	args := call.Args
-	if rule, ok := sqlArgRule(info, sel); ok {
+	rule, args, known := s.dbCall(info, call)
+	if known {
 		if rule.kind != argSQL || len(args) <= rule.arg {
 			return
 		}
 		args = args[rule.arg+1:]
 	} else {
+		sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
+		if !ok || info.Selections[sel] == nil {
+			return
+		}
+		args = call.Args
 		fn, isMethod := info.Selections[sel].Obj().(*types.Func)
 		if !isMethod {
 			return
@@ -612,15 +642,11 @@ var dbMethods = map[string]sqlMethodRule{
 // scanCall은 타입이 확인된 DB 수신자 호출을 읽어 SQL 인자를 관측한다. 상수가 아닌 SQL·이름 인자는 dynamic
 // 사실로 보존한다. 리터럴과 상수 연결은 scanNode가 같은 위치에서 읽으므로 여기서는 이름으로 넘긴 상수만 읽는다.
 func scanCall(scan *schemaScan, p *packages.Package, call *ast.CallExpr) {
-	sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
-	if !ok {
+	rule, args, ok := scan.dbCall(p.TypesInfo, call)
+	if !ok || len(args) <= rule.arg {
 		return
 	}
-	rule, ok := sqlArgRule(p.TypesInfo, sel)
-	if !ok || len(call.Args) <= rule.arg {
-		return
-	}
-	arg := call.Args[rule.arg]
+	arg := args[rule.arg]
 	switch rule.kind {
 	case argRelationName:
 		// Table("name") — 인자가 곧 관계 이름이다.
@@ -633,7 +659,7 @@ func scanCall(scan *schemaScan, p *packages.Package, call *ast.CallExpr) {
 	case argModel:
 		// Model(&T{})·AutoMigrate(&A{}, &B{}) — 타입 인자를 TableName에 묶는다. `models...`는 요소 타입을 알 수
 		// 없어 모델 nil로 센다.
-		for _, arg := range call.Args[rule.arg:] {
+		for _, arg := range args[rule.arg:] {
 			site := modelSite{location: scan.locate(p.Fset, arg.Pos()), owner: scan.owner}
 			if !call.Ellipsis.IsValid() {
 				site.model = elementTypeName(p.TypesInfo.TypeOf(arg))
@@ -641,6 +667,7 @@ func scanCall(scan *schemaScan, p *packages.Package, call *ast.CallExpr) {
 			scan.models = append(scan.models, site)
 		}
 	case argSQL:
+		scan.markSQLText(p.TypesInfo, arg)
 		scanSQLArgument(scan, p, arg)
 	}
 }
@@ -658,7 +685,7 @@ func scanSQLArgument(scan *schemaScan, p *packages.Package, arg ast.Expr) {
 	default:
 		// 상수 선언에서 읽은 사실은 선언의 것이다 — 쿼리를 실행하는 선언에서도 관계로 이어지게 호출 위치의
 		// 사실을 따로 낸다. 미해석 피연산자는 선언에서 이미 세므로 다시 세지 않는다.
-		if relations, _, _, _ := readSQL(text); sqlVerbPattern.MatchString(text) {
+		if relations, _, _, _ := readSQL(text, false); sqlVerbPattern.MatchString(text) {
 			scan.pushRelations(p, relations, arg.Pos())
 		}
 	}
@@ -729,13 +756,16 @@ func scanLiteral(scan *schemaScan, p *packages.Package, lit *ast.BasicLit) {
 	if err != nil {
 		return
 	}
-	scanSQL(scan, p, text, lit.Pos())
+	scanSQL(scan, p, text, lit, false)
 }
 
 // readSQL은 SQL 텍스트의 관계와 미해석 피연산자 수를 읽는다. 역슬래시 해석이 갈리면(lexSQLReadings) 두 해석이
-// 모두 읽은 관계만 남기고, 관계가 달라졌는지를 ambiguous로 알린다.
-func readSQL(text string) (relations []string, functions, placeholders int, ambiguous bool) {
+// 모두 읽은 관계만 남기고, 관계가 달라졌는지를 ambiguous로 알린다. open이면 텍스트 끝에 상수가 아닌 값이 붙는다.
+func readSQL(text string, open bool) (relations []string, functions, placeholders int, ambiguous bool) {
 	tokens, other, split := lexSQLReadings(text)
+	if open {
+		tokens, other = withOpenEnd(tokens, text), withOpenEnd(other, text)
+	}
 	relations, functions, placeholders = readRelations(tokens)
 	if !split {
 		return relations, functions, placeholders, false
@@ -750,6 +780,20 @@ func readSQL(text string) (relations []string, functions, placeholders int, ambi
 	return common, functions, placeholders, len(common) != len(relations) || len(common) != len(alternative)
 }
 
+// withOpenEnd는 텍스트가 이름 도중에 끝나면(`FROM events_`, `FROM public.`) 붙을 값의 자리표시자를 더한다 — 그 이름은 앞부분일
+// 수 있어 관계로 확정하지 않는다.
+func withOpenEnd(tokens []sqlToken, text string) []sqlToken {
+	if len(tokens) == 0 {
+		return tokens
+	}
+	last := tokens[len(tokens)-1]
+	inName := isNameToken(last) && !last.quoted && last.pos+len(last.text) == len(text)
+	if !inName && !last.unclosed && !(symbolAt(tokens, len(tokens)-1, ".") && last.pos == len(text)-1) {
+		return tokens
+	}
+	return append(tokens[:len(tokens):len(tokens)], sqlToken{text: "%", placeholder: true, glued: true, pos: len(text)})
+}
+
 // pushRelations는 한 위치에서 읽은 정적 관계 사실을 담는다.
 func (s *schemaScan) pushRelations(p *packages.Package, relations []string, pos token.Pos) {
 	for _, name := range relations {
@@ -757,12 +801,25 @@ func (s *schemaScan) pushRelations(p *packages.Package, relations []string, pos 
 	}
 }
 
-// scanSQL은 pos에 놓인 상수 문자열이 SQL로 보이면 관계 사실을 낸다.
-func scanSQL(scan *schemaScan, p *packages.Package, text string, pos token.Pos) {
+// scanSQL은 상수 문자열 식 expr의 값 text가 SQL이면 관계 사실을 낸다. DB 호출의 SQL 인자는 동사만 보고, 그 밖의
+// 문자열은 문장 모양까지 본다(looksLikeSQL) — 오류 문구와 도움말에도 update·from이 흔하다. open이면 뒤에 상수가 아닌
+// 값이 붙는다.
+func scanSQL(scan *schemaScan, p *packages.Package, text string, expr ast.Expr, open bool) {
 	if !sqlVerbPattern.MatchString(text) {
 		return
 	}
-	relations, functions, placeholders, ambiguous := readSQL(text)
+	pos, proven := expr.Pos(), scan.sqlText[expr]
+	relations, functions, placeholders, ambiguous := readSQL(text, open)
+	if !proven && !readsAsStatement(text, open) {
+		if len(relations)+functions+placeholders > 0 {
+			scan.skippedSQL++
+		}
+		return
+	}
+	if proven && open {
+		// 붙는 값은 호출 인자의 dynamic 사실이 이미 알린다.
+		_, functions, placeholders, _ = readSQL(text, false)
+	}
 	scan.sqlFunctions += functions
 	scan.placeholders += placeholders
 	if ambiguous {
@@ -782,6 +839,15 @@ func scanSQL(scan *schemaScan, p *packages.Package, text string, pos token.Pos) 
 			owner:    scan.owner,
 		})
 	}
+}
+
+// readsAsStatement는 텍스트가 SQL 문장 모양인지 본다. 역슬래시 해석이 갈리면 어느 한쪽이라도 문장이면 된다.
+func readsAsStatement(text string, open bool) bool {
+	tokens, other, split := lexSQLReadings(text)
+	if open {
+		tokens, other = withOpenEnd(tokens, text), withOpenEnd(other, text)
+	}
+	return looksLikeSQL(text, tokens) || (split && looksLikeSQL(text, other))
 }
 
 // maxDynamicChannel은 dynamic 사실 채널의 최대 바이트 수다(SQL 리터럴과 비리터럴 인자 모두).
@@ -830,6 +896,10 @@ type sqlToken struct {
 	// placeholder는 실행 때 채워지는 자리를 여는 토큰(`%s`의 `%`, `{}`의 `{`, `?`, `:name`의 `:`,
 	// `@name`의 `@`, `$1`)인지다. 관계 자리에 오면 이름을 읽을 수 없으므로 관계 대신 미해석으로 센다.
 	placeholder bool
+	// pos는 텍스트 속 위치다. glued는 앞 이름에 바로 붙어 이름의 일부를 채우는 자리표시자, unclosed는 닫히지 않은 인용
+	// 식별자라는 표시다.
+	pos             int
+	glued, unclosed bool
 }
 
 // relationKeywords는 뒤따르는 식별자가 관계 이름인 키워드다.
@@ -976,10 +1046,14 @@ func isNameModifier(word string, afterTruncate bool) bool {
 
 // readOperands는 keyword 뒤 j부터 쉼표로 이어지는 피연산자 목록(`FROM a, b`)을 읽는다.
 func (r *relationReader) readOperands(keyword, j int) {
-	fromOrJoin := strings.EqualFold(r.tokens[keyword].text, "from") ||
-		strings.EqualFold(r.tokens[keyword].text, "join")
+	fromOrJoin := wordAt(r.tokens, keyword, "from") || wordAt(r.tokens, keyword, "join")
+	// 별칭은 FROM·JOIN·UPDATE에만 있다 — `ALTER TABLE t AUTO_INCREMENT=5, COMMENT=…`의 AUTO_INCREMENT는 별칭이 아니다.
+	aliases := fromOrJoin || wordAt(r.tokens, keyword, "update")
 	for j < len(r.tokens) {
 		next, more := r.readOperand(j, fromOrJoin)
+		if more && aliases {
+			next = r.skipAlias(next)
+		}
 		if !more || next >= len(r.tokens) || r.tokens[next].text != "," {
 			return
 		}
@@ -993,11 +1067,18 @@ func (r *relationReader) readOperand(j int, fromOrJoin bool) (int, bool) {
 	tokens := r.tokens
 	name, next := readQualifiedName(tokens, j)
 	switch {
+	case name == "" && fromOrJoin && r.opensDerivedTable(j):
+		return r.shape.closeAfter[j], true // 괄호 안 SQL은 바깥 스캔이 읽는다
 	case name == "":
 		// 이름 자리의 절 키워드·괄호·기호는 목록의 끝이다 — 자리표시자만 미해석으로 센다.
 		if j < len(tokens) && tokens[j].placeholder {
 			r.placeholders++
 		}
+		return next, false
+	case (next < len(tokens) && tokens[next].glued) || slices.ContainsFunc(tokens[j:next], quotedHole):
+		// `logs_%s`·`"%s"`처럼 이름의 일부가 실행 때 채워지면 앞부분은 관계 이름이 아니다.
+		r.placeholders++
+		r.consume(j, next)
 		return next, false
 	case symbolAt(tokens, next, ".") && next+1 < len(tokens) && tokens[next+1].placeholder:
 		// `public.%s`처럼 세그먼트 하나가 자리표시자면 관계 이름을 알 수 없다.
@@ -1008,7 +1089,7 @@ func (r *relationReader) readOperand(j int, fromOrJoin bool) (int, bool) {
 		// FROM/JOIN의 함수 이름은 테이블이 아니다. 괄호 안 SQL은 바깥 스캔이 읽는다.
 		r.functions++
 		r.consume(j, next)
-		return r.skipFunctionAlias(r.shape.closeAfter[next]), true
+		return r.shape.closeAfter[next], true
 	}
 	r.consume(j, next)
 	// R2: 한정자 없는 이름이 같은 문장의 CTE 이름이면 관계가 아니다.
@@ -1019,15 +1100,35 @@ func (r *relationReader) readOperand(j int, fromOrJoin bool) (int, bool) {
 	return next, true
 }
 
-// skipFunctionAlias는 테이블 값 함수 괄호 뒤(next)의 별칭 — `AS p`, 또는 쉼표 바로 앞의 `p` — 을 건너뛴다.
-func (r *relationReader) skipFunctionAlias(next int) int {
-	if next+1 < len(r.tokens) && strings.EqualFold(r.tokens[next].text, "as") {
-		return next + 2
+// opensDerivedTable은 j가 FROM 자리의 하위 질의(`(SELECT …) x`)를 여는 괄호인지 본다.
+func (r *relationReader) opensDerivedTable(j int) bool {
+	return symbolAt(r.tokens, j, "(") &&
+		(wordAt(r.tokens, j+1, "select") || wordAt(r.tokens, j+1, "with") || wordAt(r.tokens, j+1, "values"))
+}
+
+// quotedHole은 인용 이름 속에 실행 때 채워지는 자리(`"logs_%s"`, `{{.Table}}`)가 있는지 본다.
+func quotedHole(tok sqlToken) bool {
+	return tok.quoted && quotedVerb.MatchString(tok.text)
+}
+
+// quotedVerb는 인용 이름에 든 fmt 동사와 템플릿 구멍이다.
+var quotedVerb = regexp.MustCompile(`%(?:\[\d+\])?[sdvqxX]|\{\{|\{\}`)
+
+// skipAlias는 피연산자 뒤(next)의 별칭 — `AS o`, `o`, 열 이름을 붙인 `AS p(a, b)` — 을 건너뛴다. 건너뛰지 않으면
+// `FROM users u, orders o`의 orders를 잃는다. 절 키워드는 별칭이 아니다(`INSERT INTO t SELECT 1, name`).
+func (r *relationReader) skipAlias(next int) int {
+	alias := next
+	if wordAt(r.tokens, alias, "as") {
+		alias++
 	}
-	if next+1 < len(r.tokens) && r.tokens[next+1].text == "," {
-		return next + 1
+	if alias >= len(r.tokens) || !(r.tokens[alias].quoted || isNameToken(r.tokens[alias])) ||
+		(!r.tokens[alias].quoted && clauseWords[strings.ToLower(r.tokens[alias].text)]) {
+		return next
 	}
-	return next
+	if symbolAt(r.tokens, alias+1, "(") {
+		return r.shape.closeAfter[alias+1]
+	}
+	return alias + 1
 }
 
 // consume은 [from, to) 토큰을 이름으로 소비했다고 표시한다 — 키워드로 다시 발화하지 않는다.
@@ -1275,21 +1376,26 @@ func isDigit(c byte) bool {
 // 다듬는다 — 여러 줄 식(`"SELECT … " +` 뒤 줄바꿈)을 go/printer가 줄바꿈·탭째 찍고, raw 문자열
 // 피연산자는 제어 문자를 그대로 담는다. isthmus는 그런 채널이 하나라도 있으면 문서를 통째로 거부한다.
 func (s *schemaScan) pushDynamic(p *packages.Package, expr ast.Expr) {
-	var buf strings.Builder
-	if err := printer.Fprint(&buf, p.Fset, expr); err != nil {
-		return
-	}
 	// dynamic 수치는 비리터럴 인자만 센다 — 미해석 피연산자의 dynamic 사실(scanLiteral)은
 	// table-valued 문구와 자리표시자 문구가 따로 센다.
-	if s.push(RelationFact{
+	if s.pushExpr(p, expr) {
+		s.dynamic++
+	}
+}
+
+// pushExpr는 원문 식을 채널로 한 dynamic 사실을 담고, 새로 담았는지를 돌려준다.
+func (s *schemaScan) pushExpr(p *packages.Package, expr ast.Expr) bool {
+	var buf strings.Builder
+	if err := printer.Fprint(&buf, p.Fset, expr); err != nil {
+		return false
+	}
+	return s.push(RelationFact{
 		Kind:     "relation-use",
 		Channel:  dynamicSQLChannel(buf.String()),
 		Dynamic:  true,
 		Location: s.locate(p.Fset, expr.Pos()),
 		owner:    s.owner,
-	}) {
-		s.dynamic++
-	}
+	})
 }
 
 // push는 위치가 있는 사실만 담고 같은 사실을 한 번만 남긴다. 새로 담았는지를 돌려준다 —
@@ -1416,6 +1522,17 @@ func (s *schemaScan) limitations() []string {
 		out = append(out, fmt.Sprintf(
 			"unjoined-dynamic-relations: %d SQL argument(s) were not literals; their relations are uncounted",
 			s.dynamic))
+	}
+	if s.methodValues > 0 {
+		out = append(out, fmt.Sprintf(
+			"unjoined-dynamic-relations: %d database method value(s) are passed on instead of called; the SQL they run is uncounted",
+			s.methodValues))
+	}
+	if s.skippedSQL > 0 {
+		out = append(out, fmt.Sprintf(
+			"skipped-sql-literals: %d string literal(s) contain SQL verbs but are neither a database call argument nor shaped "+
+				"like a statement; relation names in them are not reported",
+			s.skippedSQL))
 	}
 	return out
 }

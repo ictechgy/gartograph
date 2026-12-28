@@ -84,7 +84,7 @@ func mcpRun(args []string, in io.Reader, stdout, stderr io.Writer) int {
 	level := fs.String("level", string(graph.LevelSymbol), "harvest level: package|type|symbol")
 	configPath := fs.String("config", "",
 		"rules file for the rules, metrics, and mapping tools; its exclude sets the harvest scope (default: .gartograph.yml in --dir)")
-	if fs.Parse(args) != nil {
+	if parseFlagsOnly(fs, args, stderr) != nil {
 		return 2
 	}
 	lvl, err := graph.ParseLevel(*level)

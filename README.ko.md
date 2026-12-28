@@ -214,7 +214,8 @@ gartograph dead --graph .gartograph/graph.json # 저장 문서로 분석
 패키지 수를 limitations에 셈), `--deps`, `--tags`(빌드 태그; 제약으로 빠진 파일은
 limitations에 셈), `--goos`/`--goarch`(다른 타깃 플랫폼으로 수확 — 선택 사실이
 limitations에 남음), `--graph`(저장 문서 읽기).
-종료 코드: `0` 정상 · `1` strict 위반 · `2` 사용법/분석 오류.
+종료 코드: `0` 정상 · `1` strict 위반 · `2` 사용법/분석 오류. 위치 인자를 받지 않는 명령에 위치 인자를 주면
+(`rules . --strict`) 2입니다. 디렉터리는 `--dir`로 줍니다.
 
 ## 규칙 설정
 
@@ -762,6 +763,9 @@ SHA-256(hex)으로 적습니다 — 같은 타입은 같은 항목, 다른 타�
   원소입니다. 옛 문서에 없으면 `diff`가 모르는 것으로 봅니다. 정의한 포인터 타입(`type T *elem`과 그 별칭)은
   `(*t).M()`으로 부를 수 있는 메서드도 `methodSet`과 같은 표기의 `pointeeMethods`로 답니다. 메서드가 없으면 `[]`이므로,
   이 필드가 없으면 적지 않던 문서입니다.
+- `comparability: true`: 값을 `==`로 비교할 수 없는 공개 type 정점(비공개 필드까지 어딘가에 슬라이스·맵·함수가 있음)이
+  `notComparable: true`를 답니다. `diff`는 비교할 수 없게 된 타입을 breaking으로 보고, 한 문서에만 표시가 있으면 안내로
+  적습니다.
 - `fieldTypeRefs: true`: field 정점이 선언에서 이름 부른 모듈 타입을 `typeRefs`로 답니다(배열 길이
   `[len(Row{})]byte`가 쓰는 심볼 포함). `--type-edges members`가
   이것을 따라가고, 옛 문서에서는 `fields`의 표기로 짐작하며 `field-types-inferred:` 한계로 알립니다.
@@ -797,11 +801,17 @@ created_at)`·`TRIM`·`SUBSTRING`. 그 안의 하위 질의는 그대로 셉니�
 문장 단위라 `WITH users AS (SELECT * FROM users …)`는 본문이 읽는 실제 `users`도 내지 않습니다),
 `IS [NOT] DISTINCT FROM`의 피연산자. 관계 자리의 절 키워드(`DO UPDATE SET`, `FROM the …`)는
 목록을 끝내고, `GRANT`·`REVOKE`의 `FROM`은 관계가 아니라 권한 주체입니다. 관계 이름 자리의
-자리표시자(`%s`·`{}`·`?`·`$1`·`:name`·`@name`)도 관계가 아닙니다 — 그 리터럴은 `dynamic` 사실
+자리표시자(`%s`·`{}`·`?`·`$1`·`:name`·`@name`)도, 일부만 상수인 이름(`log_%s`·`"%s"`·`"… FROM events_" + year`. 뒤의 값이 이름을 이을 수 있어
+`"… FROM users" + where`도 같습니다)도 관계가 아닙니다 — 그 리터럴은 `dynamic` 사실
 하나가 되고, 수는 테이블 값 함수 피연산자와 따로 `unjoined-dynamic-relations:` limitation으로
-셉니다. 인용 식별자 안이나 이름 접두 뒤의 자리표시자는 알아보지 못합니다 — `"%s"`는 관계
-`%s`로, `log_%s`는 `log_`로 읽힙니다. 역슬래시가 따옴표를 이스케이프하는지는 데이터베이스마다 다릅니다 —
+셉니다. 다른 곳에서 선언한 상수를 이름으로 이어 붙인 것과 `+=`는 조각끼리 잇지 않습니다. 역슬래시가 따옴표를 이스케이프하는지는 데이터베이스마다 다릅니다 —
 두 해석이 갈리는 리터럴은 공통 관계만 내고 그 수를 한계로 셉니다.
+
+SQL 동사는 흔한 영어 낱말이라, 문자열은 알려진 DB 호출의 인자이거나(함수 값을 거친 `f := db.Query; f(q)` 포함)
+문장 모양일 때만(`SELECT … FROM t`, `UPDATE t SET`, `INSERT INTO t (`. 대소문자 무관) SQL로 읽습니다. SQL 동사가 있는
+다른 문자열(`"failed to update profile"`)은 사실을 내지 않고 `skipped-sql-literals:`로 셉니다. SQL 문법에 맞는
+산문(`"select a profile from settings"`)은 여전히 읽히고, DB 호출 밖의 소문자 `truncate t`는 세기만 합니다. 값으로
+넘긴 DB 메서드(`run(db.Query)`)는 `dynamic` 사실 하나이고 `unjoined-dynamic-relations:`로 셉니다.
 
 `schema`도 수확 명령처럼 `--tags`·`--goos`·`--goarch`를 받고, 빌드 제약으로 빠진 파일을 `unparsed-sources:`로
 셉니다.
@@ -874,6 +884,8 @@ roots 포함 규칙이 그대로 성립합니다. `members`가 포기하는 것:
 | echo v4(`Echo`, `Group`) | `GET`…`CONNECT`, `Add`, `Any`, `Match`, `Static*`, `File*` | `Group`(문자열 연결), `Host`(`narrowed`) |
 
 라우터 값은 변수·struct 필드·함수 파라미터·결과·chi `Route`·`Group` 콜백을 흐름에 둔감하게 따라갑니다.
+다시 담은 지역 변수(`h = http.StripPrefix("/api", h)`)는 쓰는 자리마다 닿는 대입으로 읽습니다. `StripPrefix` 없이 붙인
+`ServeMux`는 전체 경로를 그대로 보므로, 바깥 패턴과 겹치는 패턴만 그 범위로 좁혀 냅니다(`/v1/` 아래의 `/{**}` → `/v1/{**}`).
 생성 호출까지 추적하지 못한 라우터의 등록(모듈 밖에서만 불리는 `Register(g *gin.RouterGroup)`)은
 `pathAnchor: "base"`와 `templateSuffixes` 스코프의 `unresolved-route-prefix:`로 냅니다. 상수가 아닌
 경로는 `dynamic` 사실과 `route-coverage:`, 상수가 아닌 동사(chi `Method`, gin·echo `Match`)는 사실 없이

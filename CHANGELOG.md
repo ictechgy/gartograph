@@ -4,6 +4,38 @@
 
 ## [Unreleased]
 
+### Added
+
+- 그래프 문서: 비교할 수 없는 공개 type 정점의 `notComparable`과 문서 표시 `comparability`. 표시가 없는 옛 문서에서
+  부재는 "몰랐다"다.
+- `schema`: SQL 동사가 있지만 읽지 않은 문자열 리터럴 수를 `skipped-sql-literals:`로, 부르지 않고 값으로 넘긴 DB 메서드를
+  dynamic 사실과 `unjoined-dynamic-relations:`로 센다.
+
+### Changed
+
+- 위치 인자를 받지 않는 명령(`graph`·`cycles`·`dead`·`rules`·`metrics`·`mapping`·`init`·`unused-deps`·`bridges`·`schema`·
+  `routes`·`mcp`)은 위치 인자를 받으면 종료 2다. 전에는 Go의 플래그 해석이 첫 위치 인자에서 멈춰 `rules . --strict`가
+  `--strict`를 버리고 위반이 있어도 0으로 끝났다. 분석할 디렉터리는 `--dir`로 준다.
+
+### Fixed
+
+- `const` 묶음에서 식을 생략한 이름(`B` ← `A = base + iota`)이 앞 식의 참조를 잇지 않아, 그 이름만 쓰는 코드에서 `base`가
+  `dead`에 뜨고 `impact`가 끊기던 것.
+- `diff`: 공개 타입이 비교할 수 없게 된 변경(비공개 필드에 슬라이스·맵·함수가 생김)을 breaking으로 본다. `==`와 맵 키로
+  쓰던 코드가 컴파일되지 않는다. 한 문서에만 표시가 있으면 안내만 적는다.
+- `schema`: 별칭을 단 쉼표 목록(`FROM users u, orders o`)과 하위 질의가 낀 목록에서 둘째 테이블부터 잃던 것.
+- `schema`: 산문의 동사(`"failed to update profile"`)를 SQL로 읽어 없는 테이블을 내던 것. DB 호출의 인자로 증명된 문자열은
+  그대로 읽고, 나머지는 SQL 문장 모양일 때만 읽는다. 소문자 SQL도 받는다. 문법에 맞는 산문(`select a profile from
+  settings`)은 여전히 사실이 되고, DB 호출 밖의 소문자 `truncate t`는 세기만 한다.
+- `schema`: 이름 일부가 실행 때 정해지는 테이블(`"… FROM events_" + year`, `log_%s`, `"%s"`)을 `events_`·`log_`·`%s`로
+  확정하던 것. 이제 `dynamic`이다. 상수가 아닌 값이 바로 붙은 이름은 `"… FROM users" + where`여도 확정하지 않는다. 다른
+  곳에서 선언한 상수를 이름으로 이어 붙인 것과 `+=`는 조각끼리 잇지 않는다.
+- `schema`: 함수 값에 담아 부른 DB 메서드(`f := db.Query; f(q)`)의 SQL을 표시 없이 빠뜨리던 것.
+- `schema`: 닫히지 않은 `$tag$`가 많은 리터럴에서 길이의 제곱에 비례하던 시간을 선형으로 줄였다.
+- `routes --role server`: 지역 변수에 다시 담은 라우터(`h = http.StripPrefix("/api", h)`)의 접두사를 잃던 것과,
+  `StripPrefix` 없이 붙인 안쪽 `ServeMux`의 경로를 바깥 패턴과 견주지 않고 내던 것. 바깥 패턴으로 닿을 수 없는 경로는
+  내지 않고, 더 넓은 안쪽 catch-all은 바깥 패턴으로 좁힌다. 조건부로 다시 담으면 두 경로를 모두 낸다.
+
 ## [0.12.0] - 2026-12-27
 
 ### Added

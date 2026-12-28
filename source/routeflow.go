@@ -86,6 +86,8 @@ type parentEdge struct {
 	derive  deriveKind
 	prefix  string
 	dynamic bool
+	// outer는 하위 핸들러를 받은 등록의 번호+1이다(edgePass만, 모르면 0). 그 등록의 패턴이 넘겨주는 경로를 거른다.
+	outer int
 }
 
 // nodeSet은 노드 집합이다.
@@ -199,6 +201,8 @@ type routeFlow struct {
 	tupleUses map[token.Pos]bool
 	// capped는 전파가 상한에서 멈췄는지다.
 	capped bool
+	// reaching은 자기 자신을 감싼 라우터 변수를 읽는 자리에 담긴 것이 증명된 값이다(routerewrap.go).
+	reaching map[*ast.Ident]ast.Expr
 	// linked는 부모 간선을 이미 푼 노드 수다.
 	linked int
 	regs   []registration
@@ -270,7 +274,7 @@ func newRouteFlow(ids symbolIDs, idx *valueIndex) *routeFlow {
 		bodies: map[any]funcBody{}, sites: map[any][]callSite{}, usedAsValue: map[any]bool{}, valueAt: map[any][]flowPos{},
 		restyAt: map[token.Pos]any{}, fresh: map[any]bool{}, paramAt: map[*types.Var]paramSlot{}, forwarders: map[*types.Func]bool{},
 		handlerReads: map[*ast.SelectorExpr]handlerSite{}, serverAt: map[*routerNode]token.Pos{}, fieldBoxes: map[*types.Var][]boxSite{},
-		localDefs: map[ast.Node]*localDefs{}, uses: map[int][]serverEvent{},
+		localDefs: map[ast.Node]*localDefs{}, uses: map[int][]serverEvent{}, reaching: map[*ast.Ident]ast.Expr{},
 	}
 	f.unknownValue = f.addNode(&routerNode{kind: nodeUnknownValue})
 	f.unknownCaller = f.addNode(&routerNode{kind: nodeUnknownCaller})
@@ -291,6 +295,7 @@ func (f *routeFlow) analyze(pkgs []*packages.Package) {
 	}
 	for _, p := range pkgs {
 		f.indexDecls(p)
+		f.indexRewraps(p)
 	}
 	for _, p := range pkgs {
 		for _, file := range p.Syntax {
@@ -1556,6 +1561,10 @@ func (w *flowWalker) observeMiddleware(id *ast.Ident) {
 // 빈 집합이고, 고정점 뒤에도 비면 settle이 모르는 값으로 채운다. 라우터의 ServeHTTP를 담은 함수 변수는 담은 식을 따라간다.
 func (f *routeFlow) eval(info *types.Info, p *packages.Package, expr ast.Expr) nodeSet {
 	for {
+		if id, ok := expr.(*ast.Ident); ok && f.reaching[id] != nil {
+			expr = f.reaching[id] // 같은 함수의 앞선 대입이라 늘 앞으로만 간다
+			continue
+		}
 		inner := f.passThrough(info, expr)
 		if inner == nil {
 			next, ok := f.idx.funcVarValue(info, expr)
@@ -1795,8 +1804,8 @@ func (f *routeFlow) resolveParents() {
 	}
 	f.resolveServers()
 	f.linkNodes()
-	for _, r := range f.regs {
-		f.resolveMount(r)
+	for i, r := range f.regs {
+		f.resolveMount(r, i+1)
 	}
 	for _, n := range f.nodes {
 		if n.escaped || (n.maybeServed && len(n.parents) > 0) {
@@ -1898,8 +1907,9 @@ func (f *routeFlow) linkStrip(n *routerNode) {
 }
 
 // resolveMount는 핸들러 자리에 넘긴 라우터에 등록 라우터를 부모로 단다. chi Mount는 chi 라우터에 접두사를
-// 물려주고, 그 밖의 등록은 요청 경로를 바꾸지 않는다(StripPrefix 노드는 뗀 접두사가 패턴과 맞아야 한다).
-func (f *routeFlow) resolveMount(r registration) {
+// 물려주고, 그 밖의 등록은 요청 경로를 바꾸지 않는다(StripPrefix 노드는 뗀 접두사가 패턴과 맞아야 한다). number는 등록의
+// 번호+1이다.
+func (f *routeFlow) resolveMount(r registration, number int) {
 	handler := childHandlerArg(r)
 	if handler == nil {
 		return
@@ -1907,7 +1917,7 @@ func (f *routeFlow) resolveMount(r registration) {
 	info := r.pkg.TypesInfo
 	parents := f.parentIDs(f.receivers(r))
 	for _, child := range f.eval(info, r.pkg, handler).known() {
-		edge := parentEdge{kind: edgePass}
+		edge := parentEdge{kind: edgePass, outer: number}
 		switch {
 		case child.kind == nodeStrip:
 			strip, _ := constantString(child.pkg.TypesInfo, f.idx.resolveCall(child.pkg.TypesInfo, child.call).args[0])

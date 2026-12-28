@@ -403,6 +403,8 @@ type routeContext struct {
 	top      *routerNode
 	// ginBase는 gin 그룹 사슬로 합친 기준 경로다(gin만).
 	ginBase string
+	// outer는 접두사를 떼지 않고 이 라우터를 올린 바깥 등록들이다(throughMounts).
+	outer []outerMount
 }
 
 // registrationFacts는 등록 하나의 사실을 만든다.
@@ -418,7 +420,7 @@ func (s *routeScan) registrationFacts(r registration) []pendingFact {
 	res := s.handlerOf(r)
 	var out []pendingFact
 	for _, ctx := range s.contexts(r, initialPatterns(r, pattern)) {
-		for _, shape := range s.contextShapes(r, ctx) {
+		for _, shape := range s.throughMounts(ctx, s.contextShapes(r, ctx)) {
 			out = append(out, s.shapeFacts(r, ctx, shape, methods, known, res)...)
 		}
 	}
@@ -562,7 +564,9 @@ func (s *routeScan) contexts(r registration, patterns []mountedPattern) []routeC
 			s.gap("route-coverage:", "route registration(s) reach their router through more than 64 mount chains; the chains beyond 64 are not declared", true).note(r.call.Pos())
 		}
 		for _, chain := range chains {
-			out = append(out, s.applyChain(r.spec.fw, patterns, chain))
+			ctx := s.applyChain(r.spec.fw, patterns, chain)
+			ctx.outer = s.outerMounts(chain)
+			out = append(out, ctx)
 		}
 	}
 	return out

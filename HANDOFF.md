@@ -395,12 +395,11 @@ node ../isthmus/scripts/conformance-drift.mjs gartograph=.   # 벤더링 사본 
   생산자 의무는 "실으면 모든 요청을 포함해야 한다"뿐이다. kartograph·pythograph·rustograph도 내지 않는다(kartograph는
   검증기만 벡터로 고정), tsograph만 낸다. 내려면 프레임워크별 상한 증명(chi `Route` 접두사 등)과 isthmus 쪽 영향
   (스코프 밖 호출이 error가 된다) 증거가 필요한 기능 추가라 사용자가 고른다.
-- `schema`가 SQL 게이트 없는 모든 문자열 리터럴을 동사 하나(대소문자 무시)로 SQL로 읽어 산문에서 거짓 relation-use를
-  낸다: x/mod v0.41.0 `zip.go`의 `"create zip from directory"` → `directory`·`version`, x/tools v0.50.0은 사실 22개가
-  전부 사용법·오류 문구에서 왔다(`"Mmap of %s for UUID update failed"` → `failed`, 그리고 거짓 `unjoined-dynamic-relations:
-  3 SQL placeholder …` limitation). tsograph는 게이트 없는 리터럴에 대문자 동사만 받고 나머지를 skipped로 센다. 같은
-  규칙을 쓰면 소문자 SQL 리터럴(Go에서 흔하다)의 참 사실도 빠지므로 반대 코퍼스와 isthmus dead-schema 영향 증거와
-  함께 사용자가 고른다.
+- (해결) `schema`가 산문을 SQL로 읽던 것: DB 호출 인자로 증명되지 않은 리터럴은 문장 모양일 때만 읽고 나머지는
+  `skipped-sql-literals:`로 센다(`source/sqlshape.go`). 코퍼스 증거 — x/mod v0.41.0 사실 2 → 0, x/tools v0.52.0 22 → 0(모두
+  거짓이었다). 관계가 있던 리터럴의 통과/거절은 pgx 207/6, go-sql-driver 50/0, go-mssqldb 107/10, go-ora 153/22, modernc
+  sqlite 296/28이고, 거절은 대부분 오류 문구·Oracle `TABLE OF` 타입·생성된 C 문자열이다. 잃은 참 사실은 DB 호출 밖의 소문자
+  `truncate foo`와 일부 Oracle package·declare 블록이다. tsograph의 대문자 규칙은 소문자 SQL을 잃어 쓰지 않았다.
 - unused-deps의 테스트 의존 판정은 한 단계뿐이다. 의존 패키지 테스트가 import한 패키지가 이번 로드에 없으면(테스트만의
   의존) 그 패키지의 import와, tidy가 그 모듈을 루트로 더하며 늘어나는 그래프를 보지 못한다 — pgx v5.11.0의
   `github.com/kr/pretty`(yaml.v3 테스트 → check.v1 → kr/pretty, tidy는 지킨다)가 미사용 indirect로 남고 limitation이

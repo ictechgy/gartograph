@@ -2,7 +2,10 @@
 // 여기서만 다룬다. 관계 판정(readRelations)은 토큰만 본다.
 package source
 
-import "strings"
+import (
+	"sort"
+	"strings"
+)
 
 // lexSQLReadings는 SQL 텍스트를 어휘로 나눈다 — 인용 식별자는 내용을 보존하고 그 외엔 식별자 문자열과 단일 기호
 // 토큰만 만든다. `;`는 문장 경계로, 자리표시자 기호와 `$1`은 관계 자리의 미해석 판정용으로 남긴다. 역슬래시
@@ -37,6 +40,8 @@ type sqlLexer struct {
 	closed bool
 	// arrays는 열린 배열 첨자·생성자 대괄호 수다 — 그 안의 `[`는 식별자 인용이 아니다.
 	arrays int
+	// tags는 달러 인용 표식(`$tag$`) → 텍스트 속 위치들(오름차순)이다. 처음 필요할 때 만든다.
+	tags map[string][]int
 	// codeEnd는 읽고 있는 달러 인용 코드 본문이 끝나는 위치이고 codeTag는 닫는 표식의 길이다(본문 밖이면 -1).
 	codeEnd, codeTag int
 }
@@ -80,7 +85,7 @@ func (l *sqlLexer) next() {
 		for j < len(text) && isDigit(text[j]) {
 			j++
 		}
-		l.tokens = append(l.tokens, sqlToken{text: text[i:j], placeholder: true})
+		l.tokens = append(l.tokens, sqlToken{text: text[i:j], pos: i, placeholder: true})
 		l.pos = j
 	case c == '$' && l.dollarQuote():
 	case isIdentStart(c):
@@ -88,7 +93,7 @@ func (l *sqlLexer) next() {
 		for j < len(text) && j != l.codeEnd && isIdentPart(text[j]) {
 			j++
 		}
-		l.tokens = append(l.tokens, sqlToken{text: text[i:j]})
+		l.tokens = append(l.tokens, sqlToken{text: text[i:j], pos: i})
 		l.pos = j
 	case strings.HasPrefix(text[i:], "--"):
 		l.skipPast("\n")
@@ -104,7 +109,7 @@ func (l *sqlLexer) next() {
 
 // symbol은 기호 토큰 하나를 담는다.
 func (l *sqlLexer) symbol(c byte) {
-	l.tokens = append(l.tokens, sqlToken{text: string(c)})
+	l.tokens = append(l.tokens, sqlToken{text: string(c), pos: l.pos})
 }
 
 // other는 이름도 인용도 아닌 문자를 읽는다 — 관계 판정에 쓰는 기호만 토큰이 된다.
@@ -113,13 +118,21 @@ func (l *sqlLexer) other(c byte) {
 	case strings.IndexByte(".,();}", c) >= 0:
 		l.symbol(c)
 	case strings.IndexByte(placeholderSymbols, c) >= 0:
-		l.tokens = append(l.tokens, sqlToken{text: string(c), placeholder: opensPlaceholder(l.text, l.pos)})
+		l.tokens = append(l.tokens, sqlToken{text: string(c), pos: l.pos,
+			placeholder: opensPlaceholder(l.text, l.pos), glued: l.gluedHole()})
 	}
 	if c == ';' {
 		// 짝이 어긋난 대괄호가 다음 문장의 [이름]까지 배열로 읽지 않게 한다.
 		l.arrays = 0
 	}
 	l.pos++
+}
+
+// gluedHole은 지금 위치의 자리표시자 기호가 앞 이름에 바로 붙어 그 이름의 일부를 채우는지 본다(`logs_%s`, `t_{}`).
+// `?`·`:name`·`@name`은 이름 속에 올 수 없다.
+func (l *sqlLexer) gluedHole() bool {
+	c := l.text[l.pos]
+	return (c == '%' || c == '{') && opensPlaceholder(l.text, l.pos) && l.pos > 0 && isIdentPart(l.text[l.pos-1])
 }
 
 // skipPast는 표식 뒤로 옮긴다. 표식이 없으면 나머지를 모두 건너뛴다.
@@ -144,7 +157,7 @@ func (l *sqlLexer) quotedIdentifier(end byte) {
 		}
 		name.WriteByte(l.text[j])
 	}
-	l.tokens = append(l.tokens, sqlToken{text: name.String(), quoted: true})
+	l.tokens = append(l.tokens, sqlToken{text: name.String(), pos: l.pos, quoted: true, unclosed: j >= len(l.text)})
 	l.pos = j + 1
 }
 
@@ -178,18 +191,44 @@ func (l *sqlLexer) dollarQuote() bool {
 		return false
 	}
 	tag := l.text[l.pos : end+1]
-	n := strings.Index(l.text[end+1:], tag)
-	if n < 0 {
+	at := l.tagAfter(tag, end+1)
+	if at < 0 {
 		return false
 	}
 	if l.codeEnd < 0 && l.beforeCodeBody() {
 		l.symbol(';')
-		l.codeEnd, l.codeTag = end+1+n, len(tag)
+		l.codeEnd, l.codeTag = at, len(tag)
 		l.pos = end + 1
 		return true
 	}
-	l.pos = end + 1 + n + len(tag)
+	l.pos = at + len(tag)
 	return true
+}
+
+// tagAfter는 from부터 처음 나오는 달러 인용 표식의 위치다(없으면 -1). 표식마다 텍스트 끝까지 찾으면 닫히지 않은
+// 표식이 늘어선 입력에서 작업이 길이의 제곱이 되므로, 텍스트를 한 번 훑어 표식별 위치를 색인해 둔다.
+func (l *sqlLexer) tagAfter(tag string, from int) int {
+	if l.tags == nil {
+		l.tags = map[string][]int{}
+		open := -1 // 표식을 열 수 있는 마지막 `$`의 위치
+		for i := 0; i < len(l.text); i++ {
+			switch {
+			case l.text[i] == '$':
+				if open >= 0 {
+					found := l.text[open : i+1]
+					l.tags[found] = append(l.tags[found], open)
+				}
+				open = i
+			case !isIdentPart(l.text[i]):
+				open = -1
+			}
+		}
+	}
+	at := l.tags[tag]
+	if i := sort.SearchInts(at, from); i < len(at) {
+		return at[i]
+	}
+	return -1
 }
 
 // beforeCodeBody는 바로 앞 토큰이 코드 본문을 여는지 본다 — `DO`, `DO LANGUAGE plpgsql`, 함수 정의의 `AS`.
