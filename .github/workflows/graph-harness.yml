@@ -20,4 +20,4 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: ictechgy/isthmus/.github/actions/graph-harness@4064b54080772d0df01e9c6a2ef11cdb03ad3473
+      - uses: ictechgy/isthmus/.github/actions/graph-harness@4064b54080772d0df01e9c6a2ef11cdb03ad3473 # v0.15.0
