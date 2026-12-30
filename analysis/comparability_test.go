@@ -37,3 +37,31 @@ func TestDiffComparability(t *testing.T) {
 		}
 	}
 }
+
+// TestDiffComparableArgs는 비교하려면 더 많은 타입 인자가 비교할 수 있어야 하게 된 변경만 breaking으로 보고, 타입 파라미터가
+// 바뀌어 번호를 견줄 수 없으면 안내로 적는지 본다.
+func TestDiffComparableArgs(t *testing.T) {
+	doc := func(signature string, args ...int) *graph.Document {
+		return &graph.Document{Level: graph.LevelType, Comparability: true, Vertices: []graph.Vertex{
+			{ID: "m.T", Kind: graph.KindType, Name: "T", Package: "m", Exported: true, Signature: signature, ComparableArgs: args}}}
+	}
+	for _, tc := range []struct {
+		name           string
+		old, new       *graph.Document
+		breaking, note bool
+	}{
+		{"new condition", doc("[T any]"), doc("[T any]", 0), true, false},
+		{"another condition", doc("[T, U any]", 0), doc("[T, U any]", 1), true, false},
+		{"condition gone", doc("[T, U any]", 0, 1), doc("[T, U any]", 1), false, false},
+		{"unchanged", doc("[T any]", 0), doc("[T any]", 0), false, false},
+		{"type parameters changed", doc("[T comparable]"), doc("[T any]", 0), false, true},
+	} {
+		d := DiffDocuments(tc.old, tc.new)
+		if got := slices.ContainsFunc(d.Breaking, func(b string) bool { return strings.Contains(b, "is now comparable only when type argument(s)") }); got != tc.breaking {
+			t.Errorf("%s: breaking = %q, want reported %v", tc.name, d.Breaking, tc.breaking)
+		}
+		if got := slices.ContainsFunc(d.Notes, func(n string) bool { return strings.Contains(n, "type parameters of m.T changed") }); got != tc.note {
+			t.Errorf("%s: notes = %q, want a note %v", tc.name, d.Notes, tc.note)
+		}
+	}
+}

@@ -257,7 +257,7 @@ func (h *harvester) addSymbolVertices(internal []*packages.Package, wantSymbols 
 func (s *typeSpeller) fillTypeShape(v *graph.Vertex, tn *types.TypeName) int {
 	var methods int
 	v.MethodSet, methods = s.methodSet(tn)
-	v.NotComparable = !comparableValues(tn.Type())
+	fillComparability(v, tn)
 	return methods + s.fillUnderlyingShape(v, tn)
 }
 
