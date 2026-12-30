@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-30
+
 ### Added
 
 - 그래프 문서: 비교할 수 없는 공개 type 정점의 `notComparable`과 문서 표시 `comparability`. 비교 가능성이 타입 인자에 달린

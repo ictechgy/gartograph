@@ -17,10 +17,10 @@ isthmus (cross-language joins).
 
 ## Quick start
 
-Run these commands in a Go module you want to inspect. The install example targets v0.12.0; confirm the tag on GitHub Releases; findings and limitations are evidence for review.
+Run these commands in a Go module you want to inspect. The install example targets v0.12.1; confirm the tag on GitHub Releases; findings and limitations are evidence for review.
 
 ```sh
-go install github.com/ictechgy/gartograph/cmd/gartograph@v0.12.0
+go install github.com/ictechgy/gartograph/cmd/gartograph@v0.12.1
 gartograph --version
 gartograph graph --level symbol
 gartograph dead
