@@ -128,7 +128,7 @@ gartograph dead --algo rta                    # RTA 정밀도 — 소스 필요,
 gartograph bridges --out go-facts.json
 gartograph bridges --generated-at 2026-09-30T00:00:00Z --out go-facts.json
 
-# isthmus persistence 사실 생성 — 타입 확인된 database/sql·sqlx·gorm
+# isthmus persistence 사실 생성 — 타입 확인된 database/sql·sqlx·pgx·gorm
 # 호출, SQL 리터럴, TableName() 바인딩, db/sql/gorm 컬럼 태그에서
 # SQL 관계 참조를 수확한다(platform "go", target "persistence").
 # --generated-at TS로 generatedAt을 고정할 수 있다.
@@ -764,8 +764,10 @@ SHA-256(hex)으로 적습니다 — 같은 타입은 같은 항목, 다른 타�
   `(*t).M()`으로 부를 수 있는 메서드도 `methodSet`과 같은 표기의 `pointeeMethods`로 답니다. 메서드가 없으면 `[]`이므로,
   이 필드가 없으면 적지 않던 문서입니다.
 - `comparability: true`: 값을 `==`로 비교할 수 없는 공개 type 정점(비공개 필드까지 어딘가에 슬라이스·맵·함수가 있음)이
-  `notComparable: true`를 답니다. `diff`는 비교할 수 없게 된 타입을 breaking으로 보고, 한 문서에만 표시가 있으면 안내로
-  적습니다.
+  `notComparable: true`를 답니다. 제네릭 타입이면 제약이 허용하는 어떤 타입 인자로도 비교할 수 없다는 뜻입니다. 인자에
+  달렸으면 비교할 수 있는 인자를 넣어야 하는 타입 파라미터의 번호(0부터)를 `comparableArgs`로 답니다 — `struct{ x T }`는
+  `T`를 싣고 `struct{ x *T }`는 싣지 않습니다. `diff`는 비교할 수 없게 되거나 조건이 는 타입을 breaking으로 보고, 한 문서에만
+  표시가 있거나 타입 파라미터 자체가 바뀌었으면 안내로 적습니다.
 - `fieldTypeRefs: true`: field 정점이 선언에서 이름 부른 모듈 타입을 `typeRefs`로 답니다(배열 길이
   `[len(Row{})]byte`가 쓰는 심볼 포함). `--type-edges members`가
   이것을 따라가고, 옛 문서에서는 `fields`의 표기로 짐작하며 `field-types-inferred:` 한계로 알립니다.
@@ -804,14 +806,22 @@ created_at)`·`TRIM`·`SUBSTRING`. 그 안의 하위 질의는 그대로 셉니�
 자리표시자(`%s`·`{}`·`?`·`$1`·`:name`·`@name`)도, 일부만 상수인 이름(`log_%s`·`"%s"`·`"… FROM events_" + year`. 뒤의 값이 이름을 이을 수 있어
 `"… FROM users" + where`도 같습니다)도 관계가 아닙니다 — 그 리터럴은 `dynamic` 사실
 하나가 되고, 수는 테이블 값 함수 피연산자와 따로 `unjoined-dynamic-relations:` limitation으로
-셉니다. 다른 곳에서 선언한 상수를 이름으로 이어 붙인 것과 `+=`는 조각끼리 잇지 않습니다. 역슬래시가 따옴표를 이스케이프하는지는 데이터베이스마다 다릅니다 —
+셉니다. 이어 붙인 식은 상수가 아닌 값의 자리를 비운 한 문장으로 읽습니다(`"SELECT " + cols + " FROM users"`는 `users`,
+`"DELETE FROM " + t`는 `dynamic`). 다른 곳에서 선언한 상수를 이름으로 이어 붙인 것과 `+=`는 조각끼리 잇지 않습니다. 역슬래시가 따옴표를 이스케이프하는지는 데이터베이스마다 다릅니다 —
 두 해석이 갈리는 리터럴은 공통 관계만 내고 그 수를 한계로 셉니다.
 
-SQL 동사는 흔한 영어 낱말이라, 문자열은 알려진 DB 호출의 인자이거나(함수 값을 거친 `f := db.Query; f(q)` 포함)
+SQL 동사는 흔한 영어 낱말이라, 문자열은 알려진 DB 호출의 인자이거나(함수 값을 거친 `f := db.Query; f(q)`와 이름으로 넘긴 상수 `db.Exec(purge)` 포함)
 문장 모양일 때만(`SELECT … FROM t`, `UPDATE t SET`, `INSERT INTO t (`. 대소문자 무관) SQL로 읽습니다. SQL 동사가 있는
 다른 문자열(`"failed to update profile"`)은 사실을 내지 않고 `skipped-sql-literals:`로 셉니다. SQL 문법에 맞는
 산문(`"select a profile from settings"`)은 여전히 읽히고, DB 호출 밖의 소문자 `truncate t`는 세기만 합니다. 값으로
 넘긴 DB 메서드(`run(db.Query)`)는 `dynamic` 사실 하나이고 `unjoined-dynamic-relations:`로 셉니다.
+
+알려진 DB 호출은 `database/sql`, sqlx(패키지 함수 포함), pgx(`Conn`·`Tx`·`Batch`·`pgxpool`·`pgconn`), gorm, bun, ent
+드라이버의 것과, 그 핸들과 모양이 같은 사용자 인터페이스(sqlc의 `DBTX`)의 메서드입니다. 인자의 타입에서 테이블을 정하는
+gorm 메서드(`Find(&users)`, `Create(&Order{})`)는 `TableName()`으로 풉니다. 인자에서 테이블을 읽을 수 없는
+호출(`TableName()`이 없는 모델, 쿼리 빌더, `Preload`, pgx `CopyFrom`, sqlx `LoadFile`)은 `dynamic` 사실 하나로 남겨, 소비자가 목록에 없는
+테이블을 미사용으로 단정하지 않게 합니다. 변수에 담은 gorm 사슬은 따라가지 않고(`q := db.Model(&User{}); q.Count(&n)`은
+`dynamic` 사실을 더합니다), 그 밖의 DB 패키지는 알아보지 못합니다.
 
 `schema`도 수확 명령처럼 `--tags`·`--goos`·`--goarch`를 받고, 빌드 제약으로 빠진 파일을 `unparsed-sources:`로
 셉니다.
@@ -885,7 +895,8 @@ roots 포함 규칙이 그대로 성립합니다. `members`가 포기하는 것:
 
 라우터 값은 변수·struct 필드·함수 파라미터·결과·chi `Route`·`Group` 콜백을 흐름에 둔감하게 따라갑니다.
 다시 담은 지역 변수(`h = http.StripPrefix("/api", h)`)는 쓰는 자리마다 닿는 대입으로 읽습니다. `StripPrefix` 없이 붙인
-`ServeMux`는 전체 경로를 그대로 보므로, 바깥 패턴과 겹치는 패턴만 그 범위로 좁혀 냅니다(`/v1/` 아래의 `/{**}` → `/v1/{**}`).
+`ServeMux`는 전체 경로를 그대로 보므로, 바깥 패턴과 겹치는 패턴만 그 범위로 좁혀 냅니다(`/v1/` 아래의 `/{**}` → `/v1/{**}`, `/{v}/list` → `/v1/list`).
+좁힌 뒤 두 핸들러가 한 경로에 놓이면 원래 패턴으로 라우터가 고르는 쪽만 냅니다.
 생성 호출까지 추적하지 못한 라우터의 등록(모듈 밖에서만 불리는 `Register(g *gin.RouterGroup)`)은
 `pathAnchor: "base"`와 `templateSuffixes` 스코프의 `unresolved-route-prefix:`로 냅니다. 상수가 아닌
 경로는 `dynamic` 사실과 `route-coverage:`, 상수가 아닌 동사(chi `Method`, gin·echo `Match`)는 사실 없이

@@ -161,7 +161,7 @@ gartograph bridges --out go-facts.json
 gartograph bridges --generated-at 2026-09-30T00:00:00Z --out go-facts.json
 
 # Emit isthmus persistence facts: SQL relation references harvested from
-# typed database/sql·sqlx·gorm calls, SQL literals, TableName() bindings,
+# typed database/sql·sqlx·pgx·gorm calls, SQL literals, TableName() bindings,
 # and db/sql/gorm column tags (platform "go", target "persistence").
 # --generated-at TS fixes generatedAt here too.
 gartograph schema --out go-schema-facts.json
@@ -935,8 +935,13 @@ did not record it":
   `field-types-inferred:` limitation.
 - `comparability: true`: an exported type vertex whose values cannot be compared
   with `==` (a slice, map or function somewhere in it, unexported fields included)
-  carries `notComparable: true`. `diff` reports a type that stops being comparable
-  as breaking; when only one document has the marker it says so in a note.
+  carries `notComparable: true`; for a generic type that means for every type
+  argument its constraints allow. When it depends on the arguments,
+  `comparableArgs` lists the type parameters (0-based) whose arguments must be
+  comparable: `struct{ x T }` lists `T`, `struct{ x *T }` does not. `diff` reports a
+  type that stops being comparable, or that needs another argument to be, as
+  breaking. When only one document has the marker, or the type parameters
+  themselves changed, it says so in a note.
 - `packageOwnership: true`: `external` is complete, so rules match an external
   nested module by its full import path even when that path starts with the
   document's `module`.
@@ -1086,20 +1091,33 @@ placeholder where a relation name belongs (`%s`, `{}`, `?`, `$1`, `:name`,
 constant (`log_%s`, `"%s"`, `"… FROM events_" + year`; also
 `"… FROM users" + where`, since the value may continue the name): the literal becomes one `dynamic` fact,
 and the count goes to its own `unjoined-dynamic-relations:` limitation next to
-the table-valued function operands. Constants declared elsewhere and joined by
-name, and `+=`, are not pieced together. Whether a backslash escapes a quote depends on the
+the table-valued function operands. A concatenation is read as one statement with
+a gap where each non-constant value goes (`"SELECT " + cols + " FROM users"` names
+`users`, `"DELETE FROM " + t` is `dynamic`). Constants declared elsewhere and
+joined by name, and `+=`, are not pieced together. Whether a backslash escapes a quote depends on the
 database; when the two readings of a literal differ, only the relations common
 to both are reported, and a limitation counts such literals.
 
 SQL verbs are ordinary English words, so a string is read as SQL only when it
 is an argument of a known database call (through a function value too:
-`f := db.Query; f(q)`) or has the shape of a statement (`SELECT … FROM t`,
+`f := db.Query; f(q)`, or as a named constant: `db.Exec(purge)`) or has the shape of a statement (`SELECT … FROM t`,
 `UPDATE t SET`, `INSERT INTO t (`, in either case). Other strings with an SQL
 verb (`"failed to update profile"`) emit nothing and are counted in
 `skipped-sql-literals:`. Prose that happens to be valid SQL (`"select a profile
 from settings"`) is still read; a lowercase `truncate t` outside a database call
 is only counted. A database method passed on as a value (`run(db.Query)`) is one
 `dynamic` fact, counted in `unjoined-dynamic-relations:`.
+
+Known database calls are those of `database/sql`, sqlx (its package functions
+too), pgx (`Conn`, `Tx`, `Batch`, `pgxpool`, `pgconn`), gorm, bun, and ent's
+drivers, plus methods of your own interfaces that match a handle's (sqlc's
+`DBTX`). gorm methods that take the table from an argument's type (`Find(&users)`,
+`Create(&Order{})`) resolve through `TableName()`. A call whose tables
+cannot be read from its arguments (a model without `TableName()`, a query builder,
+`Preload`, pgx `CopyFrom`, sqlx `LoadFile`) is one `dynamic` fact, so a consumer does
+not take an unlisted table for an unused one. gorm chains kept in a variable are not
+followed (`q := db.Model(&User{}); q.Count(&n)` adds a `dynamic` fact), and other
+database packages are not recognized.
 
 `schema` takes `--tags`, `--goos`, and `--goarch` like the harvest commands, and
 counts files that build constraints excluded in `unparsed-sources:`.
@@ -1185,7 +1203,9 @@ function parameters/results and chi `Route`/`Group` callbacks; a local variable
 that is reassigned (`h = http.StripPrefix("/api", h)`) is read through the
 assignments that reach each use. A `ServeMux` mounted without `StripPrefix` still
 sees the full path, so only its patterns that overlap the outer pattern are
-emitted, narrowed to it (`/{**}` under `/v1/` → `/v1/{**}`). A registration
+emitted, narrowed to it (`/{**}` under `/v1/` → `/v1/{**}`, `/{v}/list` →
+`/v1/list`). When narrowing leaves two handlers on one path, only the one the router
+picks by the original patterns is emitted. A registration
 whose router cannot be traced to a constructor (a `Register(g *gin.RouterGroup)`
 called only from outside the module, or a router that escapes through a call
 gartograph does not model) is emitted with `pathAnchor: "base"` and a
