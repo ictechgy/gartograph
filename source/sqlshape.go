@@ -7,11 +7,14 @@ package source
 
 import (
 	"regexp"
+	"slices"
+	"sort"
 	"strings"
 )
 
-// errorVerb는 fmt.Errorf의 `%w`다 — 이 동사가 든 문자열은 오류 문구다.
-var errorVerb = regexp.MustCompile(`%(?:\[\d+\])?w`)
+// errorVerb는 fmt.Errorf의 `%w`다 — 이 동사가 따옴표 밖에 있는 문자열은 오류 문구다. 따옴표 안의 `%w`는 SQL의
+// 값(`LIKE '%widget%'`, `strftime('%w', ts)`)이라 보지 않는다.
+var errorVerb = regexp.MustCompile(`^%(?:\[\d+\])?w\b`)
 
 // joinWords는 관계 목록이 이어짐을 알리는 단어다.
 var joinWords = map[string]bool{
@@ -34,23 +37,29 @@ var afterInsert = map[string]bool{
 	"table": true, "overriding": true, "output": true, "partition": true, "exec": true, "execute": true,
 }
 
-// statementOpeners는 문장 머리에서 건너뛰는 단어다: 실행 계획, 블록과 커서의 여는 말.
+// statementOpeners는 문장 머리에서 건너뛰는 단어다: 실행 계획(explained)과 블록의 여는 말.
 var statementOpeners = map[string]bool{
-	"explain": true, "analyze": true, "analyse": true, "verbose": true, "query": true, "plan": true, "begin": true,
+	"analyze": true, "analyse": true, "verbose": true, "query": true, "plan": true, "begin": true,
 }
 
 // looksLikeSQL은 어휘 목록에 SQL 문장 모양이 하나라도 있는지 본다. 문장의 머리와 함께, 조각으로 만든 질의에 흔한 괄호 안
-// 하위 질의와 UNION 뒤의 SELECT도 본다.
+// 하위 질의와 UNION 뒤의 SELECT도 본다. 이어 붙인 값(sqlHole) 뒤도 문장의 머리일 수 있다.
 func looksLikeSQL(text string, tokens []sqlToken) bool {
-	if errorVerb.MatchString(text) {
+	if slices.ContainsFunc(tokens, func(tok sqlToken) bool {
+		return tok.placeholder && tok.text == "%" && errorVerb.MatchString(text[tok.pos:])
+	}) {
 		return false
 	}
-	s := statementShape{text: text, tokens: tokens, shape: shapeSQL(tokens)}
+	s := newStatementShape(text, tokens)
 	head := true // 다음 단어가 문장의 머리인지
-	for i, tok := range tokens {
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
 		switch {
-		case symbolAt(tokens, i, ";"):
+		case symbolAt(tokens, i, ";") || tok.hole:
 			head = true
+			continue
+		case head && wordAt(tokens, i, "explain"):
+			i = s.explained(i) - 1
 			continue
 		case head && !tok.quoted && (tok.text == "(" || statementOpeners[strings.ToLower(tok.text)]):
 			continue
@@ -64,11 +73,102 @@ func looksLikeSQL(text string, tokens []sqlToken) bool {
 	return false
 }
 
-// statementShape는 모양 판정 한 번의 입력이다.
+// statementShape는 모양 판정 한 번의 입력과 색인이다. 동사마다 짝이 되는 절을 문장 끝까지 찾으면 짝 없는 동사가 늘어선
+// 입력에서 작업이 길이의 제곱이 되므로, 토큰을 한 번 훑어 찾을 위치를 미리 적는다.
 type statementShape struct {
 	text   string
 	tokens []sqlToken
 	shape  sqlShape
+	// listEnd는 토큰 → 그 뒤 같은 괄호 깊이의 첫 FROM이다. 집합 연산으로 이어진 다음 SELECT는 넘지 않는다. nextFrom·nextSet·
+	// nextJoin·nextClause는 토큰부터 같은 문장의 첫 FROM, SET, 조인 단어, 그 밖의 절 키워드다. 없으면 토큰 수다.
+	listEnd, nextFrom, nextSet, nextJoin, nextClause []int
+	// last는 단어 → 문장 번호 → 그 문장의 마지막 위치다(hasWord가 묻는 단어만).
+	last map[string]map[int]int
+	// ends는 자리표시자에 붙은 글자가 끝나는 문자의 위치들이다. operands는 operand의 답이다(여러 동사가 한 절을 본다).
+	ends     []int
+	operands map[int]operandEnd
+}
+
+// operandEnd는 operand의 답이다.
+type operandEnd struct {
+	next int
+	ok   bool
+}
+
+// pairedWords는 문장 어디엔가 있는지를 묻는 짝 단어다.
+var pairedWords = map[string]bool{
+	"using": true, "join": true, "where": true, "as": true, "select": true, "begin": true, "on": true,
+}
+
+// newStatementShape는 색인을 만든다.
+func newStatementShape(text string, tokens []sqlToken) statementShape {
+	n := len(tokens)
+	s := statementShape{text: text, tokens: tokens, shape: shapeSQL(tokens), last: map[string]map[int]int{}, operands: map[int]operandEnd{},
+		listEnd: make([]int, n), nextFrom: make([]int, n), nextSet: make([]int, n), nextJoin: make([]int, n), nextClause: make([]int, n)}
+	for i := range text {
+		if strings.IndexByte(" \t\r\n,;)", text[i]) >= 0 {
+			s.ends = append(s.ends, i)
+		}
+	}
+	lists := map[[2]int]int{} // (문장, 괄호) → 오른쪽에서 가장 가까운 FROM
+	from, set, join, clause := n, n, n, n
+	for i := n - 1; i >= 0; i-- {
+		if i+1 < n && s.shape.statement[i+1] != s.shape.statement[i] {
+			from, set, join, clause = n, n, n, n
+		}
+		level := [2]int{s.shape.statement[i], s.shape.group[i]}
+		if s.listEnd[i] = n; lists[level] > 0 {
+			s.listEnd[i] = lists[level]
+		}
+		if word := strings.ToLower(tokens[i].text); !tokens[i].quoted {
+			switch {
+			case word == "from":
+				from = i
+				if !isDistinctFrom(tokens, i) {
+					lists[level] = i
+				}
+			case word == "select" && s.followsSetOperator(i):
+				delete(lists, level)
+			}
+			switch {
+			case word == "set":
+				set = i
+			case joinWords[word]:
+				join = i
+			case clauseWords[word] && word != "as" && word != "only":
+				clause = i
+			}
+			if pairedWords[word] {
+				if s.last[word] == nil {
+					s.last[word] = map[int]int{}
+				}
+				if _, seen := s.last[word][s.shape.statement[i]]; !seen {
+					s.last[word][s.shape.statement[i]] = i
+				}
+			}
+		}
+		s.nextFrom[i], s.nextSet[i], s.nextJoin[i], s.nextClause[i] = from, set, join, clause
+	}
+	return s
+}
+
+// explained는 i번째 EXPLAIN의 선택 사항을 지나 설명할 문장이 시작하는 위치다: `ANALYZE VERBOSE`, `(ANALYZE, BUFFERS)`,
+// `FORMAT=JSON`.
+func (s statementShape) explained(i int) int {
+	for i++; i < len(s.tokens); i++ {
+		switch {
+		case wordAt(s.tokens, i, "extended"), wordAt(s.tokens, i, "partitions"),
+			!s.tokens[i].quoted && statementOpeners[strings.ToLower(s.tokens[i].text)]:
+		case wordAt(s.tokens, i, "format") && i+1 < len(s.tokens) &&
+			strings.TrimSpace(s.text[s.tokens[i].pos+len("format"):s.tokens[i+1].pos]) == "=":
+			i++
+		case symbolAt(s.tokens, i, "(") && !wordAt(s.tokens, i+1, "select") && !wordAt(s.tokens, i+1, "with") && !symbolAt(s.tokens, i+1, "("):
+			i = s.shape.closeAfter[i] - 1
+		default:
+			return i
+		}
+	}
+	return i
 }
 
 // branchBody는 i번째 단어가 T-SQL `IF … IS NOT NULL DROP TABLE t`처럼 조건 바로 뒤의 문장 자리인지 본다.
@@ -78,9 +178,11 @@ func (s statementShape) branchBody(i int) bool {
 
 // opensSubquery는 i번째 SELECT가 괄호나 커서의 FOR, UNION·INTERSECT·EXCEPT [ALL] 바로 뒤인지 본다.
 func (s statementShape) opensSubquery(i int) bool {
-	if symbolAt(s.tokens, i-1, "(") || wordAt(s.tokens, i-1, "for") {
-		return true
-	}
+	return symbolAt(s.tokens, i-1, "(") || wordAt(s.tokens, i-1, "for") || s.followsSetOperator(i)
+}
+
+// followsSetOperator는 i번째 단어가 UNION·INTERSECT·EXCEPT [ALL|DISTINCT] 바로 뒤인지 본다.
+func (s statementShape) followsSetOperator(i int) bool {
 	if wordAt(s.tokens, i-1, "all") || wordAt(s.tokens, i-1, "distinct") {
 		i--
 	}
@@ -127,6 +229,16 @@ func (s statementShape) statement(i int) bool {
 
 // operand는 k에서 관계 자리의 값 하나(이름이나 자리표시자)를 지나 그다음 위치를 돌려준다.
 func (s statementShape) operand(k int) (int, bool) {
+	end, seen := s.operands[k]
+	if !seen {
+		end.next, end.ok = s.readOperand(k)
+		s.operands[k] = end
+	}
+	return end.next, end.ok
+}
+
+// readOperand는 operand의 답을 구한다.
+func (s statementShape) readOperand(k int) (int, bool) {
 	for wordAt(s.tokens, k, "only") {
 		k++
 	}
@@ -152,15 +264,12 @@ func (s statementShape) operand(k int) (int, bool) {
 
 // afterHole은 k의 자리표시자와 거기에 붙은 글자(`%s.users`, `{{.Table}}`, `:name`)를 지난 위치다.
 func (s statementShape) afterHole(k int) int {
-	space := strings.IndexAny(s.text[min(s.tokens[k].pos, len(s.text)):], " \t\r\n,;)")
-	if space < 0 {
+	i := sort.SearchInts(s.ends, s.tokens[k].pos)
+	if i == len(s.ends) {
 		return len(s.tokens)
 	}
-	end := s.tokens[k].pos + space
-	for k < len(s.tokens) && s.tokens[k].pos < end {
-		k++
-	}
-	return k
+	rest := s.tokens[k:]
+	return k + sort.Search(len(rest), func(j int) bool { return rest[j].pos >= s.ends[i] })
 }
 
 // table은 k에서 `TABLE [IF [NOT] EXISTS] name`을 지난 위치다.
@@ -191,9 +300,12 @@ func (s statementShape) closes(k int) bool {
 	return symbolAt(s.tokens, k, ",") || symbolAt(s.tokens, k, ";") || symbolAt(s.tokens, k, ")")
 }
 
-// follows는 k에 관계 이름 뒤에 올 수 있는 것이 있는지 본다. 별칭 하나는 건너뛴다.
+// follows는 k에 관계 이름 뒤에 올 수 있는 것이 있는지 본다. 별칭 하나는 건너뛴다. `AS OF`는 별칭이 아니라 시점 조회다.
 func (s statementShape) follows(k int) bool {
 	if wordAt(s.tokens, k, "as") {
+		if wordAt(s.tokens, k+1, "of") {
+			return true
+		}
 		k++
 	}
 	if k < len(s.tokens) && s.isAlias(k) {
@@ -214,13 +326,8 @@ func (s statementShape) isAlias(k int) bool {
 
 // selects는 i번째 SELECT에 같은 깊이의 FROM과 관계가 이어지는지 본다.
 func (s statementShape) selects(i int) bool {
-	for k := i + 1; k < len(s.tokens) && s.shape.statement[k] == s.shape.statement[i]; k++ {
-		if s.shape.group[k] == s.shape.group[i] && wordAt(s.tokens, k, "from") && !isDistinctFrom(s.tokens, k) {
-			list := s.text[s.tokens[i].pos+len("select") : s.tokens[k].pos]
-			return !proseList(list) && s.fromClause(k+1)
-		}
-	}
-	return false
+	k := s.listEnd[i]
+	return k < len(s.tokens) && !proseList(s.text[s.tokens[i].pos+len("select"):s.tokens[k].pos]) && s.fromClause(k+1)
 }
 
 // fromClause는 FROM 뒤 k에 하위 질의나 함수, 관계 이름이 문장으로 이어지는지 본다.
@@ -232,25 +339,32 @@ func (s statementShape) fromClause(k int) bool {
 	return ok && (symbolAt(s.tokens, next, "(") || s.follows(next))
 }
 
-// proseWords는 고를 열이 글자뿐인 세 낱말 이상일 때도 SQL일 수 있게 하는 단어다.
-var proseWords = regexp.MustCompile(`(?i)\b(?:distinct|all|as|top|case|null|not|and|or|is|in|like|between|sql_\w+)\b`)
+// listWords는 고를 열이 글자뿐인 세 낱말 이상일 때도 SQL일 수 있게 하는 단어다(MySQL의 `sql_…` 말고).
+var listWords = map[string]bool{
+	"distinct": true, "all": true, "as": true, "top": true, "case": true, "null": true, "not": true, "and": true,
+	"or": true, "is": true, "in": true, "like": true, "between": true,
+}
+
+// maxProseWords는 산문인지 보려고 읽는 낱말 수의 상한이다. 글자뿐인 낱말이 이만큼 이어지면 열 목록이 아니다. 상한이
+// 없으면 FROM 하나를 함께 보는 SELECT마다 같은 낱말을 다시 읽는다.
+const maxProseWords = 64
 
 // proseList는 SELECT와 FROM 사이가 산문인지 본다: 비었거나(`select from the menu`), 관사가 있거나, 쉼표도 기호도 없는 세 낱말
 // 이상이다(`select one item from`). 열 하나와 별칭은 두 낱말이다.
 func proseList(list string) bool {
-	words := strings.Fields(list)
-	if len(words) == 0 {
-		return true
-	}
-	for _, word := range words {
-		if strings.Trim(word, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_") != "" {
+	count, article, listed := 0, false, false
+	for word := range strings.FieldsSeq(list) {
+		if strings.Trim(word, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"+sqlHole) != "" {
 			return false
 		}
+		word = strings.ToLower(word)
+		article = article || (count == 0 && (word == "the" || word == "an"))
+		listed = listed || listWords[word] || strings.HasPrefix(word, "sql_")
+		if count++; count >= maxProseWords {
+			break
+		}
 	}
-	if strings.EqualFold(words[0], "the") || strings.EqualFold(words[0], "an") {
-		return true
-	}
-	return len(words) > 2 && !proseWords.MatchString(list)
+	return count == 0 || article || (count > 2 && !listed)
 }
 
 // inserts는 `INSERT … INTO t`와 `REPLACE INTO t`, `MERGE INTO t` 뒤가 문장으로 이어지는지 본다.
@@ -272,37 +386,24 @@ func (s statementShape) inserts(i int) bool {
 		(!s.tokens[next].quoted && afterInsert[strings.ToLower(s.tokens[next].text)])
 }
 
-// updates는 `UPDATE t [별칭] SET`이나 `UPDATE a JOIN b … SET`인지 본다.
+// updates는 `UPDATE t [별칭] SET`이나 `UPDATE a JOIN b … SET`인지 본다. 조인이 아니면 SET 앞에 다른 절이 오지 않는다.
 func (s statementShape) updates(i int) bool {
-	joined := false
-	for k := i + 1; k < len(s.tokens) && s.shape.statement[k] == s.shape.statement[i]; k++ {
-		word := strings.ToLower(s.tokens[k].text)
-		switch {
-		case s.tokens[k].quoted:
-		case word == "set":
-			return k > i+1
-		case joinWords[word]:
-			joined = true
-		case !joined && clauseWords[word] && word != "as" && word != "only":
-			return false
-		}
+	k := i + 1
+	if k >= len(s.tokens) || s.shape.statement[k] != s.shape.statement[i] {
+		return false
 	}
-	return false
+	set := s.nextSet[k]
+	return set < len(s.tokens) && set > k && (s.nextClause[k] > set || s.nextJoin[k] < s.nextClause[k])
 }
 
 // deletes는 `DELETE FROM t`나, 지울 테이블을 앞에 적는 `DELETE t FROM … JOIN|WHERE`인지 본다.
 func (s statementShape) deletes(i int) bool {
-	if wordAt(s.tokens, i+1, "from") {
-		next, ok := s.operand(i + 2)
-		return ok && s.follows(next)
+	from := s.nextFrom[i]
+	if from >= len(s.tokens) {
+		return false
 	}
-	for k := i + 1; k < len(s.tokens) && s.shape.statement[k] == s.shape.statement[i]; k++ {
-		if wordAt(s.tokens, k, "from") {
-			next, ok := s.operand(k + 1)
-			return ok && s.follows(next) && (s.hasWord(next, "join") || s.hasWord(next, "where"))
-		}
-	}
-	return false
+	next, ok := s.operand(from + 1)
+	return ok && s.follows(next) && (from == i+1 || s.hasWord(next, "join") || s.hasWord(next, "where"))
 }
 
 // creates는 `CREATE … TABLE t (`과, 본문에 SQL을 담는 뷰·함수·트리거의 정의인지 본다.
@@ -331,12 +432,11 @@ func (s statementShape) creates(i int) bool {
 	return false
 }
 
-// hasWord는 k부터 같은 문장 안에 단어가 있는지 본다.
+// hasWord는 k부터 같은 문장 안에 짝 단어(pairedWords)가 있는지 본다.
 func (s statementShape) hasWord(k int, word string) bool {
-	for j := k; j < len(s.tokens) && s.shape.statement[j] == s.shape.statement[k]; j++ {
-		if wordAt(s.tokens, j, word) {
-			return true
-		}
+	if k >= len(s.tokens) {
+		return false
 	}
-	return false
+	at, ok := s.last[word][s.shape.statement[k]]
+	return ok && at >= k
 }

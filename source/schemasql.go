@@ -5,56 +5,172 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"slices"
+	"sort"
 	"strings"
 
 	"golang.org/x/tools/go/packages"
 )
 
-// sqlPiece는 상수가 아닌 문자열 연결에서 이어진 상수 조각들을 합친 텍스트다. rest는 첫 조각에 합쳐져 따로 읽지 않는
-// 조각이고, open은 바로 뒤에 상수가 아닌 값이 붙는다는 표시다.
-type sqlPiece struct {
-	text       string
-	open, rest bool
+// sqlRun은 한 텍스트에서 이어진 상수 조각 하나다. start는 텍스트 속 위치, pos는 소스 위치다. declared는 이름으로 넘긴
+// 상수뿐이라 그 관계를 선언에서 읽는다는 표시다.
+type sqlRun struct {
+	text     string
+	start    int
+	pos      token.Pos
+	declared bool
 }
 
-// noteConcat은 상수가 아닌 문자열 연결의 상수 조각을 한 번에 읽게 적어 둔다. 조각마다 읽으면 `"… FROM events_" + y`의
-// 앞부분이 테이블 events_로 확정된다. 안쪽 연결은 바깥 연결이 이미 폈으므로 건너뛴다.
-func (s *schemaScan) noteConcat(info *types.Info, expr *ast.BinaryExpr) {
-	if expr.Op != token.ADD || s.joined[expr] || !isStringType(info.TypeOf(expr)) {
+// sqlSource는 한 문장으로 읽을 텍스트와 그것을 이루는 조각이다. 사실의 위치는 이름이 적힌 조각의 위치다.
+type sqlSource struct {
+	text string
+	runs []sqlRun
+}
+
+// runAt은 텍스트 속 위치가 든 조각의 번호다. 이어 붙인 값의 자리는 바로 앞 조각에 속한다.
+func (s sqlSource) runAt(pos int) int {
+	return max(sort.Search(len(s.runs), func(i int) bool { return s.runs[i].start > pos })-1, 0)
+}
+
+// scanConcat은 상수가 아닌 문자열 연결을 한 문장으로 읽는다. 상수가 아닌 값은 자리(sqlHole)로 남긴다. 조각마다 읽으면
+// `"… FROM events_" + y`의 앞부분이 테이블 events_로 확정되고, `"INSERT INTO " + t + " (a) SELECT a FROM src"`의 뒷부분은
+// 문장으로 보이지 않아 src를 잃는다. 안쪽 연결은 바깥 연결이 이미 폈으므로 건너뛴다.
+func (s *schemaScan) scanConcat(p *packages.Package, expr *ast.BinaryExpr) {
+	if expr.Op != token.ADD || s.joined[expr] || !isStringType(p.TypesInfo.TypeOf(expr)) {
 		return
 	}
-	var operands []ast.Expr
+	if src := s.concatText(p.TypesInfo, expr); len(src.runs) > 0 && !s.binds[expr] {
+		s.scanText(p, src, s.sqlText[expr])
+	}
+}
+
+// concatText는 연결의 피연산자를 차례로 이은 텍스트다. 여기서 읽는 상수 식은 pieces에 적어 따로 읽지 않게 한다. 이름으로
+// 넘긴 상수뿐인 조각은 문장을 알아보는 데만 쓴다.
+func (s *schemaScan) concatText(info *types.Info, expr *ast.BinaryExpr) sqlSource {
+	var text strings.Builder
+	var runs []sqlRun
+	var run []ast.Expr
+	flush := func() {
+		if len(run) == 0 {
+			return
+		}
+		last := &runs[len(runs)-1]
+		last.text = text.String()[last.start:]
+		if last.declared = !slices.ContainsFunc(run, func(e ast.Expr) bool { return !isName(e) }); !last.declared {
+			for _, e := range run {
+				s.pieces[e] = true
+			}
+		}
+		run = run[:0]
+	}
 	for stack := []ast.Expr{expr}; len(stack) > 0; {
 		e := unparen(stack[len(stack)-1])
 		stack = stack[:len(stack)-1]
-		_, constant := constantString(info, e)
+		value, constant := constantString(info, e)
 		if inner, ok := e.(*ast.BinaryExpr); ok && !constant && inner.Op == token.ADD {
 			s.joined[inner] = true
 			stack = append(stack, inner.Y, inner.X)
 			continue
 		}
-		operands = append(operands, e)
-	}
-	for start := 0; start < len(operands); {
-		end, literal := start, false
-		var text strings.Builder
-		for ; end < len(operands); end++ {
-			value, ok := constantString(info, operands[end])
-			if !ok {
-				break
-			}
-			text.WriteString(value)
-			literal = literal || !isName(operands[end])
+		if !constant {
+			flush()
+			text.WriteString(sqlHole)
+			continue
 		}
-		// 이름으로 넘긴 상수만 있으면 선언에서 읽는다.
-		if literal {
-			s.pieces[operands[start]] = sqlPiece{text: text.String(), open: end < len(operands)}
-			for _, e := range operands[start+1 : end] {
-				s.pieces[e] = sqlPiece{rest: true}
-			}
+		if len(run) == 0 {
+			runs = append(runs, sqlRun{start: text.Len(), pos: e.Pos()})
 		}
-		start = max(end, start+1)
+		run = append(run, e)
+		text.WriteString(strings.ReplaceAll(value, sqlHole, " "))
 	}
+	flush()
+	return sqlSource{text: text.String(), runs: runs}
+}
+
+// constValue는 상수의 값을 적은 식과 그 식을 읽을 타입 정보다.
+type constValue struct {
+	expr ast.Expr
+	info *types.Info
+}
+
+// proveConstants는 DB 호출에 이름으로 넘긴 상수의 선언을 SQL로 증명된 텍스트로 적는다. 선언만 보면 DB 호출로 이어지는지
+// 몰라, 문장 모양이 아닌 상수(소문자 `truncate t`)의 관계와 미해석 피연산자가 함께 사라진다. 상수가 다른 상수의 이름이면
+// 그 선언까지 따라간다.
+func (s *schemaScan) proveConstants(pkgs []*packages.Package) {
+	var proven []*types.Const
+	for _, p := range pkgs {
+		for _, f := range p.Syntax {
+			ast.Inspect(f, func(n ast.Node) bool {
+				switch node := n.(type) {
+				case *ast.ValueSpec:
+					for i, value := range node.Values {
+						if i < len(node.Names) {
+							if c, ok := p.TypesInfo.Defs[node.Names[i]].(*types.Const); ok {
+								s.constants[c] = constValue{expr: value, info: p.TypesInfo}
+							}
+						}
+					}
+				case *ast.CallExpr:
+					if rule, args, ok := s.dbCall(p.TypesInfo, node); ok && rule.kind == argSQL && len(args) > rule.arg {
+						if c := leadingConstant(p.TypesInfo, args[rule.arg]); c != nil {
+							proven = append(proven, c)
+						}
+					}
+				}
+				return true
+			})
+		}
+	}
+	for seen := map[*types.Const]bool{}; len(proven) > 0; {
+		c := proven[len(proven)-1]
+		proven = proven[:len(proven)-1]
+		decl := s.constants[c]
+		if seen[c] || decl.expr == nil {
+			continue
+		}
+		seen[c] = true
+		s.markSQLText(decl.info, decl.expr)
+		if next := leadingConstant(decl.info, decl.expr); next != nil {
+			proven = append(proven, next)
+		}
+	}
+}
+
+// leadingConstant는 SQL 텍스트 식의 맨 앞을 이루는 이름 있는 상수다(없으면 nil). 뒤쪽 상수는 SQL이 아니라 채워 넣는
+// 값(`"… WHERE kind = '" + kindUpdate`)일 수 있어 증명으로 보지 않는다.
+func leadingConstant(info *types.Info, expr ast.Expr) *types.Const {
+	for {
+		switch e := directValue(info, expr).(type) {
+		case *ast.BinaryExpr:
+			expr = e.X
+		case *ast.CallExpr:
+			if !buildsText(info, e) || len(e.Args) == 0 {
+				return nil
+			}
+			expr = e.Args[0]
+		default:
+			return namedConstant(info, e)
+		}
+	}
+}
+
+// namedConstant는 이름이나 한정 이름이 가리키는 상수다(아니면 nil).
+func namedConstant(info *types.Info, expr ast.Expr) *types.Const {
+	switch e := expr.(type) {
+	case *ast.Ident:
+		c, _ := info.Uses[e].(*types.Const)
+		return c
+	case *ast.SelectorExpr:
+		c, _ := info.Uses[e.Sel].(*types.Const)
+		return c
+	}
+	return nil
+}
+
+// buildsText는 fmt·strings의 함수로 텍스트를 만드는 호출인지 본다.
+func buildsText(info *types.Info, call *ast.CallExpr) bool {
+	fn := calleeFunc(info, call)
+	return fn != nil && fn.Pkg() != nil && (fn.Pkg().Path() == "fmt" || fn.Pkg().Path() == "strings")
 }
 
 // isName은 식이 이름이나 한정 이름인지 본다.
@@ -76,8 +192,7 @@ func (s *schemaScan) markSQLText(info *types.Info, arg ast.Expr) {
 		case *ast.BinaryExpr:
 			queue = append(queue, e.X, e.Y)
 		case *ast.CallExpr:
-			fn := calleeFunc(info, e)
-			if fn != nil && fn.Pkg() != nil && (fn.Pkg().Path() == "fmt" || fn.Pkg().Path() == "strings") {
+			if buildsText(info, e) {
 				queue = append(queue, e.Args...)
 			}
 		}

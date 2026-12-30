@@ -58,7 +58,12 @@ func TestSQLPartialNames(t *testing.T) {
 		{"SELECT * FROM events WHERE kind", true, []string{"events"}, 0},
 		{"SELECT * FROM events WHERE a % 2 = 0", false, []string{"events"}, 0},
 	} {
-		got, _, placeholders, _ := readSQL(tc.sql, tc.open)
+		sql := tc.sql
+		if tc.open {
+			sql += sqlHole
+		}
+		operands, _ := readSQL(sql)
+		got, _, placeholders := tally(operands)
 		if !slices.Equal(got, tc.want) || placeholders != tc.placeholders {
 			t.Errorf("readSQL(%q, %v) = %q, placeholders %d; want %q, %d", tc.sql, tc.open, got, placeholders, tc.want, tc.placeholders)
 		}
@@ -75,7 +80,7 @@ func TestLooksLikeSQL(t *testing.T) {
 		"delete old rows from users. Then retry", "replace a with b from c", "update user profile to set a flag",
 		"select a file from disk: %v", "with a grain of salt delete from it", "merge into main", "create view from template",
 	} {
-		if readsAsStatement(text, false) {
+		if readsAsStatement(text) {
 			t.Errorf("prose %q must not read as SQL", text)
 		}
 	}
@@ -94,7 +99,7 @@ func TestLooksLikeSQL(t *testing.T) {
 		"SELECT * FROM {{.Table}} WHERE id = 1", "SELECT * FROM %s.users WHERE id = 1", "SELECT * FROM ", "SELECT * FROM users %s",
 		"DECLARE c CURSOR FOR SELECT id FROM t", "SELECT * FROM LATERAL f(x)", "SELECT EXTRACT(YEAR FROM d) FROM t",
 	} {
-		if !readsAsStatement(text, false) {
+		if !readsAsStatement(text) {
 			t.Errorf("SQL %q must read as a statement", text)
 		}
 	}
@@ -161,7 +166,7 @@ func pick(*sql.Row) string { return "" }
 		`9 dynamic "SELECT * FROM kept WHERE id = " + y + " AND 1 = 1"`, "9 kept",
 		`10 dynamic y + "SELECT * FROM us" + "ers WHERE 1 = 1"`, "10 users",
 		`11 dynamic prefix + "logs_" + y`,
-		`12 dynamic "SELECT * FROM a_" + pick(db.QueryRow("SELECT * FROM nested")) + "_b JOIN c ON true"`, "12 nested",
+		`12 dynamic "SELECT * FROM a_" + pick(db.QueryRow("SELECT * FROM nested")) + "_b JOIN c ON true"`, "12 nested", "12 c",
 		"13 dynamic SELECT * FROM parts_",
 	})
 }

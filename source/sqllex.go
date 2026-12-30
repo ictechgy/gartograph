@@ -29,6 +29,9 @@ func lexSQLReadings(text string) (tokens, other []sqlToken, ambiguous bool) {
 	return escaped, nil, false
 }
 
+// sqlHole은 이어 붙인 문자열에서 상수가 아닌 값이 채우는 자리다. 상수 텍스트에는 나오지 않게 지우고 넣는다(concatText).
+const sqlHole = "\x00"
+
 // sqlLexer는 어휘 분할 한 번의 상태다.
 type sqlLexer struct {
 	text string
@@ -117,6 +120,9 @@ func (l *sqlLexer) other(c byte) {
 	switch {
 	case strings.IndexByte(".,();}", c) >= 0:
 		l.symbol(c)
+	case c == sqlHole[0]:
+		l.tokens = append(l.tokens, sqlToken{text: sqlHole, pos: l.pos, placeholder: true, hole: true,
+			glued: l.pos > 0 && isIdentPart(l.text[l.pos-1])})
 	case strings.IndexByte(placeholderSymbols, c) >= 0:
 		l.tokens = append(l.tokens, sqlToken{text: string(c), pos: l.pos,
 			placeholder: opensPlaceholder(l.text, l.pos), glued: l.gluedHole()})
@@ -157,7 +163,7 @@ func (l *sqlLexer) quotedIdentifier(end byte) {
 		}
 		name.WriteByte(l.text[j])
 	}
-	l.tokens = append(l.tokens, sqlToken{text: name.String(), pos: l.pos, quoted: true, unclosed: j >= len(l.text)})
+	l.tokens = append(l.tokens, sqlToken{text: name.String(), pos: l.pos, quoted: true})
 	l.pos = j + 1
 }
 

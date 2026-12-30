@@ -20,7 +20,20 @@ func lexSQL(text string) []sqlToken {
 
 // sqlRelations는 첫 해석의 관계 이름과 미해석 수를 본다.
 func sqlRelations(text string) (relations []string, functions, placeholders int) {
-	return readRelations(lexSQL(text))
+	return tally(readRelations(lexSQL(text)))
+}
+
+// tally는 피연산자를 관계 이름과 종류별 미해석 수로 나눈다. 이어 붙인 값의 자리는 자리표시자와 함께 센다.
+func tally(operands []sqlOperand) (relations []string, functions, placeholders int) {
+	for _, o := range operands {
+		switch o.kind {
+		case operandFunction:
+			functions++
+		case operandPlaceholder, operandHole:
+			placeholders++
+		}
+	}
+	return relationNames(operands), functions, placeholders
 }
 
 // TestSQLUpdateContext는 문장이 아닌 UPDATE 뒤의 단어를 테이블로 읽지 않고, 같은 이름의 진짜 테이블은 읽는지 본다.
@@ -79,11 +92,12 @@ func TestSQLQuoting(t *testing.T) {
 
 // TestSQLAmbiguousBackslash는 두 해석이 모두 닫히는데 관계가 다르면 공통 관계만 정적으로 남기는지 본다.
 func TestSQLAmbiguousBackslash(t *testing.T) {
-	got, _, _, ambiguous := readSQL(`SELECT * FROM t WHERE a IN ('a\' FROM u ', 'b\'c')`, false)
+	operands, ambiguous := readSQL(`SELECT * FROM t WHERE a IN ('a\' FROM u ', 'b\'c')`)
+	got := relationNames(operands)
 	if !ambiguous || !slices.Equal(got, []string{"t"}) {
 		t.Errorf("readSQL = %q, ambiguous %v; want only t and ambiguous", got, ambiguous)
 	}
-	if got, _, _, ambiguous := readSQL(`SELECT 'it\'s', 'that\'s' FROM t`, false); ambiguous || !slices.Equal(got, []string{"t"}) {
+	if operands, ambiguous := readSQL(`SELECT 'it\'s', 'that\'s' FROM t`); ambiguous || !slices.Equal(relationNames(operands), []string{"t"}) {
 		t.Errorf("same relations in both readings = %q, ambiguous %v; want t and not ambiguous", got, ambiguous)
 	}
 }
@@ -300,8 +314,8 @@ func run(db *gorm.DB, u *a.User, models []any) {
 `}), Options{})
 	assertRelations(t, doc, []string{
 		"6 users.id", "8 users.mail", "11 users", "14 pages.items", "17 pages", "21 pairs",
-		"19 users", "20 users", "21 users", "22 users", "23 pages",
-		"24 users", "24 pages", "24 pairs", "26 widgets",
+		"18 dynamic &User{}", "19 users", "20 users", "21 users", "22 users", "23 pages",
+		"24 users", "24 pages", "24 pairs", "25 dynamic models", "26 widgets",
 	})
 	for _, want := range []string{
 		"unattributed-column-tags: 1 struct tag(s) named a column without a TableName binding",
