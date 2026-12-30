@@ -228,18 +228,39 @@ func recordVertexChanges(d *Diff, id string, ov, nv *graph.Vertex) {
 	}
 }
 
-// recordComparability는 값을 견줄 수 있던 타입이 그렇지 못하게 된 것을 적는다. 비공개 필드만 바뀌어도 소비자의
-// `map[T]V`와 `a == b`가 컴파일되지 않는다. 반대 방향은 호환이다.
+// recordComparability는 값을 견줄 수 있던 타입이 그렇지 못하게 되거나, 견주려면 전보다 많은 타입 인자가 비교할 수 있어야
+// 하게 된 것을 적는다. 비공개 필드만 바뀌어도 소비자의 `map[T]V`와 `a == b`가 컴파일되지 않는다. 반대 방향은 호환이다.
 func recordComparability(d *Diff, id string, ov, nv *graph.Vertex) {
-	if ov.Kind != graph.KindType || nv.Kind != graph.KindType || ov.NotComparable == nv.NotComparable {
+	if ov.Kind != graph.KindType || nv.Kind != graph.KindType {
+		return
+	}
+	if ov.NotComparable != nv.NotComparable {
+		d.ChangedVertices = append(d.ChangedVertices, VertexChange{
+			ID: id, Field: "notComparable", From: fmt.Sprint(ov.NotComparable), To: fmt.Sprint(nv.NotComparable)})
+		if ov.Exported && nv.NotComparable {
+			d.Breaking = append(d.Breaking, fmt.Sprintf(
+				"exported type %s is no longer comparable; == and map keys no longer compile", id))
+		}
+		return
+	}
+	if slices.Equal(ov.ComparableArgs, nv.ComparableArgs) {
 		return
 	}
 	d.ChangedVertices = append(d.ChangedVertices, VertexChange{
-		ID: id, Field: "notComparable", From: fmt.Sprint(ov.NotComparable), To: fmt.Sprint(nv.NotComparable)})
-	if ov.Exported && nv.NotComparable {
-		d.Breaking = append(d.Breaking, fmt.Sprintf(
-			"exported type %s is no longer comparable; == and map keys no longer compile", id))
+		ID: id, Field: "comparableArgs", From: fmt.Sprint(ov.ComparableArgs), To: fmt.Sprint(nv.ComparableArgs)})
+	if !ov.Exported || !slices.ContainsFunc(nv.ComparableArgs, func(i int) bool { return !slices.Contains(ov.ComparableArgs, i) }) {
+		return
 	}
+	if ov.Signature != nv.Signature {
+		// 타입 파라미터의 수·순서나 제약이 바뀌면 번호가 같은 자리를 뜻하지 않고, 새로 받는 인자 때문에 생긴 조건은 깨진 것이
+		// 아니다. 그 변경 자체는 signature로 보고된다.
+		d.Notes = append(d.Notes, fmt.Sprintf("type parameters of %s changed — whether existing type arguments are still "+
+			"comparable was not compared", id))
+		return
+	}
+	d.Breaking = append(d.Breaking, fmt.Sprintf(
+		"exported type %s is now comparable only when type argument(s) %v (0-based) are; == and map keys no longer compile for other arguments",
+		id, nv.ComparableArgs))
 }
 
 // recordFieldChanges는 struct 타입의 필드 목록 차이를 적는다.

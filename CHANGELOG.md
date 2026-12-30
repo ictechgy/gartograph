@@ -6,10 +6,12 @@
 
 ### Added
 
-- 그래프 문서: 비교할 수 없는 공개 type 정점의 `notComparable`과 문서 표시 `comparability`. 표시가 없는 옛 문서에서
-  부재는 "몰랐다"다.
+- 그래프 문서: 비교할 수 없는 공개 type 정점의 `notComparable`과 문서 표시 `comparability`. 비교 가능성이 타입 인자에 달린
+  제네릭 타입은 그 타입 파라미터의 번호를 `comparableArgs`로 싣는다. 표시가 없는 옛 문서에서 부재는 "몰랐다"다.
 - `schema`: SQL 동사가 있지만 읽지 않은 문자열 리터럴 수를 `skipped-sql-literals:`로, 부르지 않고 값으로 넘긴 DB 메서드를
   dynamic 사실과 `unjoined-dynamic-relations:`로 센다.
+- `schema`: pgx(v4·v5, `pgxpool`·`pgconn`), sqlx 패키지 함수와 인터페이스, bun, ent 드라이버, sqlc의 `DBTX`처럼 DB 핸들과
+  모양이 같은 인터페이스의 호출에서 SQL을 읽는다. gorm `Find`·`Create`·`Joins` 등은 모델과 조인 절에서 테이블을 읽는다.
 
 ### Changed
 
@@ -22,7 +24,9 @@
 - `const` 묶음에서 식을 생략한 이름(`B` ← `A = base + iota`)이 앞 식의 참조를 잇지 않아, 그 이름만 쓰는 코드에서 `base`가
   `dead`에 뜨고 `impact`가 끊기던 것.
 - `diff`: 공개 타입이 비교할 수 없게 된 변경(비공개 필드에 슬라이스·맵·함수가 생김)을 breaking으로 본다. `==`와 맵 키로
-  쓰던 코드가 컴파일되지 않는다. 한 문서에만 표시가 있으면 안내만 적는다.
+  쓰던 코드가 컴파일되지 않는다. 제네릭 타입은 타입 인자 하나를 넣어 보지 않고 제약과 구조로 판정해, 비교하려면 더 많은
+  타입 인자가 비교할 수 있어야 하게 된 변경(`*T` → `T`)도 잡는다. 한 문서에만 표시가 있거나 타입 파라미터가 바뀌었으면
+  안내만 적는다.
 - `schema`: 별칭을 단 쉼표 목록(`FROM users u, orders o`)과 하위 질의가 낀 목록에서 둘째 테이블부터 잃던 것.
 - `schema`: 산문의 동사(`"failed to update profile"`)를 SQL로 읽어 없는 테이블을 내던 것. DB 호출의 인자로 증명된 문자열은
   그대로 읽고, 나머지는 SQL 문장 모양일 때만 읽는다. 소문자 SQL도 받는다. 문법에 맞는 산문(`select a profile from
@@ -30,11 +34,17 @@
 - `schema`: 이름 일부가 실행 때 정해지는 테이블(`"… FROM events_" + year`, `log_%s`, `"%s"`)을 `events_`·`log_`·`%s`로
   확정하던 것. 이제 `dynamic`이다. 상수가 아닌 값이 바로 붙은 이름은 `"… FROM users" + where`여도 확정하지 않는다. 다른
   곳에서 선언한 상수를 이름으로 이어 붙인 것과 `+=`는 조각끼리 잇지 않는다.
+- `schema`: 이름 전체가 변수인 연결(`"DELETE FROM " + t`)과, 동사와 테이블이 다른 조각에 있는 연결(`"SELECT " + cols +
+  " FROM users"`)을 표시 없이 빠뜨리던 것. 이어 붙인 식을 빈자리가 있는 한 문장으로 읽는다.
+- `schema`: 관계를 읽지 못하는 DB 호출(쿼리 빌더, ORM 연관, `COPY`, `TableName()` 없는 gorm 모델)을 표시 없이 지나치던 것.
+  호출마다 dynamic 사실을 내고 센다. dynamic 사실이 없으면 isthmus가 쓰이는 테이블을 확정 미사용으로 보고한다.
 - `schema`: 함수 값에 담아 부른 DB 메서드(`f := db.Query; f(q)`)의 SQL을 표시 없이 빠뜨리던 것.
 - `schema`: 닫히지 않은 `$tag$`가 많은 리터럴에서 길이의 제곱에 비례하던 시간을 선형으로 줄였다.
 - `routes --role server`: 지역 변수에 다시 담은 라우터(`h = http.StripPrefix("/api", h)`)의 접두사를 잃던 것과,
   `StripPrefix` 없이 붙인 안쪽 `ServeMux`의 경로를 바깥 패턴과 견주지 않고 내던 것. 바깥 패턴으로 닿을 수 없는 경로는
-  내지 않고, 더 넓은 안쪽 catch-all은 바깥 패턴으로 좁힌다. 조건부로 다시 담으면 두 경로를 모두 낸다.
+  내지 않고, 더 넓은 안쪽 catch-all과 파라미터는 바깥 패턴으로 좁힌다. 좁힌 뒤 한 경로에 놓인 핸들러 가운데서는 원래
+  패턴으로 요청을 받는 것만 낸다. 자식이 없어 여러 세그먼트를 받는 echo 끝 파라미터는 한계와 함께 지킨다. 조건부로 다시
+  담으면 두 경로를 모두 낸다.
 
 ## [0.12.0] - 2026-12-27
 

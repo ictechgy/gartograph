@@ -32,7 +32,7 @@ func TestUnstrippedMounts(t *testing.T) {
 	items := "GET /v1/items root"
 	runRouteCases(t, httpHeader, []routeCase{
 		{name: "unreachable path", want: []string{items}, body: inner("GET /list", "/v1/")},
-		{name: "reachable parameter", want: []string{items, "GET /{}/list root"}, body: inner("GET /{v}/list", "/v1/")},
+		{name: "reachable parameter", want: []string{items, "GET /v1/list root"}, body: inner("GET /{v}/list", "/v1/")},
 		{name: "mounted at the root", want: []string{"GET /list root", items}, body: inner("GET /list", "/")},
 		{name: "outer parameter", want: []string{items}, body: inner("GET /list", "/{v}/items")},
 		{name: "mount path itself", want: []string{"GET /v1/ root", items}, body: inner("GET /v1/{$}", "/v1/")},
