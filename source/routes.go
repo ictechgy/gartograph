@@ -391,6 +391,9 @@ type pendingFact struct {
 	usr      string
 	anon     bool
 	regPos   token.Pos
+	// mount는 바깥 등록을 거친 자리다(없으면 빈 문자열). shape는 좁히기 전 패턴(origin)을 담는다.
+	mount string
+	shape contextShape
 }
 
 // routeContext는 등록이 닿는 라우터 사슬 하나를 푼 결과다.
@@ -405,6 +408,8 @@ type routeContext struct {
 	ginBase string
 	// outer는 접두사를 떼지 않고 이 라우터를 올린 바깥 등록들이다(throughMounts).
 	outer []outerMount
+	// mount는 그 바깥 등록들까지 가르는 자리의 키다(nodeChain.mountKey).
+	mount string
 }
 
 // registrationFacts는 등록 하나의 사실을 만든다.
@@ -420,7 +425,9 @@ func (s *routeScan) registrationFacts(r registration) []pendingFact {
 	res := s.handlerOf(r)
 	var out []pendingFact
 	for _, ctx := range s.contexts(r, initialPatterns(r, pattern)) {
-		for _, shape := range s.throughMounts(ctx, s.contextShapes(r, ctx)) {
+		shapes := s.contextShapes(r, ctx)
+		s.noteEchoNodes(r, ctx, shapes, known)
+		for _, shape := range s.throughMounts(ctx, shapes) {
 			out = append(out, s.shapeFacts(r, ctx, shape, methods, known, res)...)
 		}
 	}
@@ -565,7 +572,9 @@ func (s *routeScan) contexts(r registration, patterns []mountedPattern) []routeC
 		}
 		for _, chain := range chains {
 			ctx := s.applyChain(r.spec.fw, patterns, chain)
-			ctx.outer = s.outerMounts(chain)
+			if ctx.outer = s.outerMounts(chain); len(ctx.outer) > 0 {
+				ctx.mount = chain.mountKey()
+			}
 			out = append(out, ctx)
 		}
 	}
@@ -760,7 +769,7 @@ func (s *routeScan) contextShapes(r registration, ctx routeContext) []contextSha
 		for i, shape := range parsed.shapes {
 			shape = withStrips(shape, ctx.strips)
 			shape.catchAllPrefix = shape.catchAllPrefix || (mp.catchAllPrefix && !shape.variant)
-			cs := contextShape{shape: shape, host: firstNonEmpty(host, ctx.host),
+			cs := contextShape{shape: shape, origin: patternOrigin(parsed.shapes[0], shape, ctx.strips), host: firstNonEmpty(host, ctx.host),
 				patternMethod: method, leafTokens: parsed.leafTokens, leafPrefix: leafPrefixOf(parsed, shape)}
 			if i == 0 {
 				cs.anySuffixUnder = parsed.anySuffixUnder
@@ -780,6 +789,20 @@ type contextShape struct {
 	leafPrefix    string
 	// anySuffixUnder는 부분 catch-all 공백의 스코프 부모 템플릿이다(주 템플릿에만 싣는다).
 	anySuffixUnder string
+	// origin은 등록한 패턴의 템플릿이다. 바깥 등록으로 경로를 좁혀도 라우터는 원래 패턴으로 처리자를 고른다.
+	origin []templateSegment
+	// narrowed는 바깥 등록이 넘겨주는 범위로 좁혔다는 표시, leafOnly는 echo의 끝 파라미터가 나머지 경로까지 받아야만 닿는다는
+	// 표시다.
+	narrowed, leafOnly bool
+}
+
+// patternOrigin은 템플릿 shape를 만든 패턴의 템플릿이다. 접두사 선언이면 그 catch-all이다.
+func patternOrigin(primary, shape routeShape, strips []string) []templateSegment {
+	origin := withStrips(primary, strips)
+	if shape.catchAllPrefix && !origin.endsWithCatchAll() {
+		return append(origin.segments[:len(origin.segments):len(origin.segments)], templateSegment{kind: segCatchAll})
+	}
+	return origin.segments
 }
 
 // leafPrefixOf는 echo 끝 파라미터 템플릿이다(주 템플릿이 파라미터·부분 세그먼트로 끝날 때만).
@@ -881,8 +904,8 @@ func (s *routeScan) shapeFacts(r registration, ctx routeContext, cs contextShape
 	for _, method := range methods {
 		fact := s.baseFact(r, ctx, cs, method)
 		out = append(out, pendingFact{fact: fact, instance: instance, variant: cs.shape.variant,
-			usr: res.usr, anon: res.anonymous, regPos: r.call.Pos()})
-		if !cs.shape.variant {
+			usr: res.usr, anon: res.anonymous, regPos: r.call.Pos(), mount: ctx.mount, shape: cs})
+		if !cs.shape.variant && !cs.narrowed {
 			s.explicit[instance+"|"+method+"|"+fact.Channel] = true
 		}
 		if ctx.fw == fwEcho {
@@ -892,6 +915,19 @@ func (s *routeScan) shapeFacts(r registration, ctx routeContext, cs contextShape
 		}
 	}
 	return out
+}
+
+// noteEchoNodes는 바깥 등록이 넘겨주지 않는 echo 경로도 트리의 노드로 적는다. 요청이 닿지 않는 경로라도 끝 파라미터의 자식
+// 노드라, 빼고 보면 한 세그먼트만 받는 파라미터가 나머지 경로 전체를 받는 것으로 보인다.
+func (s *routeScan) noteEchoNodes(r registration, ctx routeContext, shapes []contextShape, known bool) {
+	if ctx.fw != fwEcho || ctx.mount == "" {
+		return
+	}
+	s.echoDynamic = s.echoDynamic || !known
+	for _, cs := range shapes {
+		instance := instanceKey(ctx.top, r, cs.host)
+		s.echoRoutes[instance] = append(s.echoRoutes[instance], echoLeaf{tokens: cs.leafTokens})
+	}
 }
 
 // baseFact는 사실 하나의 공통 필드를 채운다.
@@ -1074,16 +1110,18 @@ func (s *routeScan) gap(prefix, message string, unscoped bool) *routeGap {
 // finish는 빈 값 변형을 정리하고 usr를 확인해 사실을 확정한다. echo 끝 파라미터 공백도 센다.
 func (s *routeScan) finish(pending []pendingFact) {
 	leaves := s.noteEchoLeaves()
+	echoLeaf := func(pf pendingFact) bool { return leaves[pf.instance+"|"+pf.fact.Channel] }
+	mounted := newMountedFacts(pending, echoLeaf)
 	anonRegs := map[token.Pos]bool{}
 	for _, pf := range pending {
-		if pf.variant && s.explicitCovers(pf) {
+		if (pf.variant && s.explicitCovers(pf)) || mounted.shadowed(pf) || (pf.shape.leafOnly && !echoLeaf(pf)) {
 			continue
 		}
 		fact := pf.fact
 		if fact.Location == nil {
 			continue
 		}
-		if leaves[pf.instance+"|"+fact.Channel] {
+		if echoLeaf(pf) {
 			fact.TrailingSlash = s.echoLeafTrailingSlash()
 		}
 		if s.ids.symbols[pf.usr] {
