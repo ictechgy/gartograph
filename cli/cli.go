@@ -104,12 +104,12 @@ Usage:
   gartograph impact <id> [--depth N] [--max N] [--level L] [flags]
   gartograph impact --since <git-rev>|--files F... [--depth N] [flags]
   gartograph impact --base <git-rev> [--head <git-rev>] [--tests] [--depth N] [--max N]
-  gartograph impact --format language-traversal <id>... [--roots-from FILE|-] [--depth N] [--max N]
+  gartograph impact --format language-traversal|agent <id>... [--roots-from FILE|-] [--depth N] [--max N]
                     [--type-edges members|all] [--revision REV] [--generated-at TS] [flags]
-                    isthmus dependents traversal
+                    isthmus dependents traversal (agent: compact text, 20 symbols at most)
   gartograph reach  <id>... [--roots-from FILE|-] [--depth N] [--max N] [--type-edges members|all]
-                    [--revision REV] [--generated-at TS] [--format language-traversal] [flags]
-                    isthmus dependencies traversal
+                    [--revision REV] [--generated-at TS] [--format language-traversal|json|agent] [flags]
+                    isthmus dependencies traversal (json: same document; agent: compact text)
   gartograph path   <from-id> <to-id> [--level L] [flags]
   gartograph shared <id> <id> [more ids...] [--level L] [flags]
   gartograph diff   <old.json> <new.json> [--strict] [--format text|json]
@@ -1357,7 +1357,7 @@ func cmdImpact(args []string, stdout, stderr io.Writer) int {
 	var files stringsFlag
 	fs.Var(&files, "files", "changed file path relative to --dir (repeatable)")
 	level := idLevelFlag(fs)
-	format := fs.String("format", "json", "output format: json|language-traversal")
+	format := fs.String("format", "json", "output format: json|language-traversal|agent (agent is compact text)")
 	tf := registerTraversalFlags(fs)
 	positional, err := parseInterspersed(fs, args)
 	if err != nil {
@@ -1371,16 +1371,17 @@ func cmdImpact(args []string, stdout, stderr io.Writer) int {
 	switch *format {
 	case "json":
 		if tf.typeEdgesSet {
-			fmt.Fprintln(stderr, "error: --type-edges applies only to --format language-traversal")
+			fmt.Fprintln(stderr, "error: --type-edges applies only to --format language-traversal or agent")
 			return 2
 		}
-	case formatTraversal:
+	case formatTraversal, formatAgent:
 		if *base != "" || *head != "" {
 			return fail(stderr, fmt.Errorf("--base/--head need --format json"))
 		}
-		return impactTraversal(fs, positional, opts, *graphPath, *depth, *maxN, tf, stdout, stderr)
+		return impactTraversal(fs, traversalRun{direction: analysis.DirectionDependents, positional: positional,
+			opts: opts, graphPath: *graphPath, depth: *depth, maxReached: *maxN, flags: tf, format: *format}, stdout, stderr)
 	default:
-		fmt.Fprintf(stderr, "error: unknown --format %q: want json|language-traversal\n", *format)
+		fmt.Fprintf(stderr, "error: unknown --format %q: want json|language-traversal|agent\n", *format)
 		return 2
 	}
 	if *base != "" || *head != "" {
@@ -1459,26 +1460,24 @@ func cmdImpact(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// impactTraversal은 impact --format language-traversal이다 — root에 기대는 심볼
+// impactTraversal은 impact --format language-traversal·agent다 — root에 기대는 심볼
 // (dependents)을 여러 root 한 번에 낸다. 파일 모드(--since·--files)와 package 레벨은
 // 순회 문서의 root가 될 수 없어 사용법 오류(64)다.
-func impactTraversal(fs *flag.FlagSet, positional []string, opts *source.Options, graphPath string,
-	depth, maxN int, tf *traversalFlags, stdout, stderr io.Writer) int {
+func impactTraversal(fs *flag.FlagSet, in traversalRun, stdout, stderr io.Writer) int {
 	var conflict string
 	fs.Visit(func(f *flag.Flag) {
 		switch {
 		case f.Name == "since" || f.Name == "files":
-			conflict = "--" + f.Name + " cannot be combined with --format language-traversal"
+			conflict = "--" + f.Name + " cannot be combined with --format " + in.format
 		case f.Name == "level" && f.Value.String() != string(graph.LevelSymbol):
-			conflict = "--format language-traversal needs symbol ids; drop --level or use --level symbol"
+			conflict = "--format " + in.format + " needs symbol ids; drop --level or use --level symbol"
 		}
 	})
 	if conflict != "" {
 		textLine(stderr, "error: %v", conflict)
 		return exitUsage
 	}
-	return runTraversal(traversalRun{direction: analysis.DirectionDependents, positional: positional,
-		opts: opts, graphPath: graphPath, depth: depth, maxReached: maxN, flags: tf}, stdout, stderr)
+	return runTraversal(in, stdout, stderr)
 }
 
 // cmdPath는 두 정점 사이의 최단 의존 경로를 찾는다.

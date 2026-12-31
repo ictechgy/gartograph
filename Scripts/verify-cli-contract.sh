@@ -106,6 +106,11 @@ check 64 "reach depth range"     reach --depth 129 example.com/contract/lib.Run
 check 0  "impact traversal"      impact --format language-traversal example.com/contract/lib.Run
 check 64 "impact traversal miss" impact --format language-traversal example.com/missing
 check 64 "impact traversal file" impact --format language-traversal --files main.go
+check 0  "impact agent"          impact --format agent example.com/contract/lib.Run
+check 64 "impact agent miss"     impact --format agent example.com/missing
+check 0  "reach agent"           reach --format agent example.com/contract/lib.Run
+check 0  "reach json"            reach --format json example.com/contract/lib.Run
+check 64 "reach bad format"      reach --format xml example.com/contract/lib.Run
 check 2  "impact bad format"     impact --format xml example.com/contract/lib
 
 check 64 "impact traversal flag" impact --format language-traversal --depth=abc example.com/contract/lib.Run

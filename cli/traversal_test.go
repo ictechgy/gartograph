@@ -243,7 +243,7 @@ func TestTraversalUsageErrors(t *testing.T) {
 		"revision 제어 문자":      {"reach", "--dir", dir, "--revision", "a\tb", fx + ".main"},
 		"빈 revision":          {"reach", "--dir", dir, "--revision", "", fx + ".main"},
 		"generated-at 형식":     {"reach", "--dir", dir, "--generated-at", "yesterday", fx + ".main"},
-		"reach 다른 형식":         {"reach", "--dir", dir, "--format", "json", fx + ".main"},
+		"reach 다른 형식":         {"reach", "--dir", dir, "--format", "mermaid", fx + ".main"},
 		"모르는 플래그":             {"reach", "--dir", dir, "--bogus", fx + ".main"},
 		"roots-from 없는 파일":    {"reach", "--dir", dir, "--roots-from", "/no/such/roots.json"},
 		"roots-from 형식":       {"reach", "--dir", dir, "--roots-from", bad},
@@ -254,6 +254,9 @@ func TestTraversalUsageErrors(t *testing.T) {
 		"roots-from null":     {"reach", "--dir", dir, "--roots-from", writeTemp(t, "null"), fx + ".main"},
 		"impact 순회 형식 플래그 오류": {"impact", "--format", "language-traversal", "--dir", dir, "--depth=abc", fx + ".main"},
 		"impact 순회 형식 = 표기":   {"impact", "--format=language-traversal", "--dir", dir, "--bogus", fx + ".main"},
+		"agent 형식 플래그 오류":     {"impact", "--format", "agent", "--dir", dir, "--depth=abc", fx + ".main"},
+		"agent 파일 모드와 함께":     {"impact", "--format=agent", "--dir", dir, "--files", "main.go"},
+		"agent package 레벨":    {"impact", "--format", "agent", "--dir", dir, "--level", "package", fx},
 		"type-edges 값":        {"reach", "--dir", dir, "--type-edges", "fields", fx + ".main"},
 	}
 	for name, args := range cases {
