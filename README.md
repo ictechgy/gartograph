@@ -184,6 +184,9 @@ gartograph reach --roots-from go-routes.json
 gartograph impact --format language-traversal --roots-from go-schema-facts.json
 gartograph impact --format language-traversal --roots-from go-calls.json
 
+# The same traversal as compact text for a coding agent: one line per symbol
+gartograph impact --format agent 'example.com/m/store.(Repo).List'
+
 # Check layer rules from .gartograph.yml
 gartograph rules --strict
 
@@ -1155,6 +1158,16 @@ document over the same dependency edges as `impact`:
   out-of-range numbers, a bad `--revision`/`--generated-at` (including the zero time), `--since`/`--files`
   or a non-symbol `--level` with the traversal format) exit 64 with empty
   stdout.
+
+`--format agent` on `reach` and `impact` prints the same traversal as compact
+text: a header (roots, reached count, deepest level reached), one line per symbol
+with `path:line`, short name, `evidence` and the source line (omitted with
+`--graph`, whose source may have changed), nearest first. It lists 20 symbols at
+most and counts the rest, names roots that are not vertices, and folds
+`limitations` into a count. Exit codes are those of the traversal document.
+`reach --format json` is another name for its default document; `impact --format
+json` stays the single-root `impact` report, so with several roots or
+`--type-edges` use `--format language-traversal` for the full list.
 
 `--type-edges members|all` (default `members`) decides how struct field types
 are followed. The symbol harvest draws a struct's field-type references from the

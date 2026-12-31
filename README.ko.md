@@ -148,6 +148,7 @@ gartograph routes --role client --wrappers http-wrappers.json --out go-calls.jso
 gartograph reach --roots-from go-routes.json
 gartograph impact --format language-traversal --roots-from go-schema-facts.json
 gartograph impact --format language-traversal --roots-from go-calls.json
+gartograph impact --format agent 'example.com/m/store.(Repo).List'  # 같은 순회를 1심볼 1줄 텍스트로
 gartograph rules --strict                     # .gartograph.yml 레이어 규칙 검사
 
 # query·impact·path·shared는 기본으로 symbol 레벨을 수확해 패키지·타입·
@@ -853,6 +854,13 @@ gorm 메서드(`Find(&users)`, `Create(&Order{})`)는 `TableName()`으로 풉니
   문서를 쓴 뒤 64로 끝납니다. 사용법 오류(root 없음, 제어 문자, 범위 밖 숫자, 잘못된
   `--revision`·`--generated-at`(영 시각 포함), 순회 형식과 `--since`·`--files`·symbol 아닌 `--level`
   조합)는 표준 출력을 비우고 64입니다.
+
+`reach`·`impact`의 `--format agent`는 같은 순회를 압축 텍스트로 냅니다. 머리 줄(root, 도달 수, 가장 깊은
+단계) 다음에 가까운 심볼부터 `path:line`·짧은 이름·`evidence`·소스 한 줄을 한 줄씩 적습니다(`--graph`면 소스가
+바뀌었을 수 있어 소스 줄은 생략). 심볼은 최대 20개이고 나머지는 개수로, 정점이 아닌 root는 이름으로,
+`limitations`는 개수로 밝힙니다. 종료 코드는 순회 문서와 같습니다. `reach --format json`은 기본 문서의 다른
+이름입니다. `impact --format json`은 root 하나짜리 기존 `impact` 리포트이므로, root가 여럿이거나
+`--type-edges`를 쓸 때의 전체 목록은 `--format language-traversal`로 봅니다.
 
 그래프 문서의 `dispatchEvidence: true`(symbol 레벨 수확)는 간선의 `candidate: true`
 (컴파일러가 확정한 지점이 없는 관계 — 모든 지점이 CHA 팬아웃이거나, 본문 없는 선언에서 링커가 잇는

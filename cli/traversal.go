@@ -104,6 +104,8 @@ type traversalRun struct {
 	depth      int
 	maxReached int
 	flags      *traversalFlags
+	// format은 출력 형식이다 — formatAgent면 압축 텍스트, 아니면 순회 문서다.
+	format string
 }
 
 // cmdReach는 root가 기대는 심볼(dependencies)을 language-traversal 문서로 낸다 —
@@ -112,18 +114,21 @@ func cmdReach(args []string, stdout, stderr io.Writer) int {
 	fs, opts, graphPath := flagSet("reach", stderr)
 	depth := fs.Int("depth", 0, "max depth 1-128 (0 = 128)")
 	maxN := fs.Int("max", 0, "max reached symbols 1-100000 (0 = 100000)")
-	format := fs.String("format", formatTraversal, "output format: language-traversal")
+	format := fs.String("format", formatTraversal,
+		"output format: language-traversal|json|agent (json is the same document; agent is compact text)")
 	tf := registerTraversalFlags(fs)
 	positional, err := parseInterspersed(fs, args)
 	if err != nil {
 		return exitUsage
 	}
-	if *format != formatTraversal {
-		fmt.Fprintln(stderr, "error: reach writes only --format language-traversal")
+	switch *format {
+	case formatTraversal, "json", formatAgent:
+	default:
+		textLine(stderr, "error: unknown --format %q: want language-traversal|json|agent", *format)
 		return exitUsage
 	}
 	return runTraversal(traversalRun{direction: analysis.DirectionDependencies, positional: positional,
-		opts: opts, graphPath: *graphPath, depth: *depth, maxReached: *maxN, flags: tf}, stdout, stderr)
+		opts: opts, graphPath: *graphPath, depth: *depth, maxReached: *maxN, flags: tf, format: *format}, stdout, stderr)
 }
 
 // runTraversal은 입력을 검증하고 순회 문서를 쓴다.
@@ -148,11 +153,7 @@ func runTraversal(in traversalRun, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(stderr, err)
 	}
-	data, err := marshalReport(out)
-	if err != nil {
-		return fail(stderr, err)
-	}
-	if err := emitBytes(stdout, append(data, '\n')); err != nil {
+	if err := writeTraversal(stdout, in, out); err != nil {
 		return fail(stderr, err)
 	}
 	if missing > 0 {
@@ -161,6 +162,22 @@ func runTraversal(in traversalRun, stdout, stderr io.Writer) int {
 		return exitUsage
 	}
 	return 0
+}
+
+// writeTraversal은 순회 결과를 요청한 형식으로 쓴다.
+func writeTraversal(stdout io.Writer, in traversalRun, out *traversalDocument) error {
+	if in.format == formatAgent {
+		preview := sourcePreview(out.Project)
+		if in.graphPath != "" {
+			preview = noPreview
+		}
+		return writeAgentTraversal(stdout, out, preview)
+	}
+	data, err := marshalReport(out)
+	if err != nil {
+		return err
+	}
+	return emitBytes(stdout, append(data, '\n'))
 }
 
 // reportTraversalError는 사용법 오류를 64로, 나머지를 2로 알린다.
@@ -308,17 +325,19 @@ func parseGeneratedAt(value string) (string, error) {
 	return t.UTC().Format("2006-01-02T15:04:05.000Z"), nil
 }
 
-// requestsTraversalFormat은 인자에 --format language-traversal(또는 = 형식)이 있는지 본다 —
-// 플래그 파싱이 실패해 값을 읽지 못했을 때도 종료 코드를 정하기 위해서다.
+// requestsTraversalFormat은 인자에 순회 형식(--format language-traversal·agent, 또는 = 형식)이 있는지
+// 본다 — 플래그 파싱이 실패해 값을 읽지 못했을 때도 종료 코드를 정하기 위해서다.
 func requestsTraversalFormat(args []string) bool {
+	traversal := func(v string) bool { return v == formatTraversal || v == formatAgent }
 	for i, a := range args {
 		if a == "--" {
 			return false
 		}
-		if a == "--format="+formatTraversal || a == "-format="+formatTraversal {
-			return true
+		name, value, inline := strings.Cut(a, "=")
+		if name != "--format" && name != "-format" {
+			continue
 		}
-		if (a == "--format" || a == "-format") && i+1 < len(args) && args[i+1] == formatTraversal {
+		if inline && traversal(value) || !inline && i+1 < len(args) && traversal(args[i+1]) {
 			return true
 		}
 	}
