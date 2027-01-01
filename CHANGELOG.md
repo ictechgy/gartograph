@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.13.0] - 2027-01-01
+
 ### Added
 
 - `impact`·`reach`: 1심볼 1줄 압축 출력 `--format agent`(최대 20줄, 생략 수와 한계 수를 밝힘)를 더하고 `reach`가 `--format json`(기본 문서와 같음)도 받는다. 기본 출력은 그대로다.
