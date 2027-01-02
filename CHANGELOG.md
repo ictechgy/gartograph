@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+## [0.14.0] - 2027-01-02
+
+### Changed
+
+- Align `gartograph mcp` to the 9-tool common MCP v1 standard: canonical short tool names (`gartograph_*` kept as callable aliases), 1 MiB frame limit (`-32700`), batch rejection (`-32600`), strict `initialize.params` validation, and dual `structuredContent` output.
+
 ## [0.13.0] - 2027-01-01
 
 ### Added

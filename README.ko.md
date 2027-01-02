@@ -9,8 +9,8 @@
 Go 1.27.1 이상이 필요합니다. Go의 실행 파일 설치 폴더를 `PATH`에 추가한 뒤, 설치 과정에서 받은 소스로 `cli.Run`의 호출자를 찾아보세요.
 
 ```sh
-go install github.com/ictechgy/gartograph/cmd/gartograph@v0.13.0
-src="$(go env GOMODCACHE)/github.com/ictechgy/gartograph@v0.13.0"
+go install github.com/ictechgy/gartograph/cmd/gartograph@v0.14.0
+src="$(go env GOMODCACHE)/github.com/ictechgy/gartograph@v0.14.0"
 gartograph impact --format agent --dir "$src" github.com/ictechgy/gartograph/cli.Run
 ```
 
