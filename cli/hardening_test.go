@@ -226,8 +226,8 @@ func TestMcpSurvivesLongLines(t *testing.T) {
 	if len(res) != 4 {
 		t.Fatalf("every line needs an answer: %v", res)
 	}
-	if rpcErr, _ := res[0]["error"].(map[string]any); rpcErr["code"] != float64(-32600) || res[0]["id"] != nil {
-		t.Errorf("an oversized line is an invalid request: %v", res[0])
+	if rpcErr, _ := res[0]["error"].(map[string]any); rpcErr["code"] != float64(-32700) || res[0]["id"] != nil {
+		t.Errorf("an oversized line is a parse error (-32700): %v", res[0])
 	}
 	for _, r := range res[1:3] {
 		if r["error"] != nil || r["id"] != float64(7) {

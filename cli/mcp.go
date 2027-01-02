@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strings"
 
 	"github.com/ictechgy/gartograph/analysis"
 	"github.com/ictechgy/gartograph/config"
@@ -140,8 +141,8 @@ func (s *mcpServer) serve(in io.Reader, out, errOut io.Writer) int {
 		var resp *rpcResponse
 		switch {
 		case tooLong:
-			resp = &rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: -32600,
-				Message: fmt.Sprintf("invalid request: a message line may be at most %d bytes", maxRPCLine)}}
+			resp = &rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: -32700,
+				Message: fmt.Sprintf("parse error: a message line may be at most %d bytes", maxRPCLine)}}
 		case len(line) > 0:
 			resp = s.handle(line)
 		}
@@ -157,8 +158,8 @@ func (s *mcpServer) serve(in io.Reader, out, errOut io.Writer) int {
 	}
 }
 
-// maxRPCLine은 JSON-RPC 메시지 한 줄의 상한(바이트)이다.
-const maxRPCLine = 8 << 20
+// maxRPCLine은 JSON-RPC 메시지 한 줄의 상한(바이트, 공통 MCP v1 규격 1 MiB)이다.
+const maxRPCLine = 1 << 20
 
 // readRPCLine은 개행 앞까지 한 줄을 읽는다(끝의 \r도 뗀다). 상한을 넘은 줄은 간직하지 않고 끝까지 읽어 버린다.
 // 마지막 줄은 개행 없이 io.EOF와 함께 올 수 있다.
@@ -195,6 +196,14 @@ var mcpProtocols = []string{"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-0
 
 // handle은 메시지 하나를 디스패치한다. 알림은 nil을 돌려 응답을 생략한다.
 func (s *mcpServer) handle(line []byte) *rpcResponse {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		var batch []json.RawMessage
+		if json.Unmarshal(trimmed, &batch) == nil {
+			return &rpcResponse{JSONRPC: "2.0", Error: &rpcError{
+				Code: -32600, Message: "invalid request: batch requests are not supported"}}
+		}
+	}
 	var req rpcRequest
 	if err := json.Unmarshal(line, &req); err != nil {
 		return &rpcResponse{JSONRPC: "2.0", Error: &rpcError{
@@ -209,14 +218,30 @@ func (s *mcpServer) handle(line []byte) *rpcResponse {
 	}
 	switch req.Method {
 	case "initialize":
-		var p struct {
-			Protocol string `json:"protocolVersion"`
+		var rawParams map[string]json.RawMessage
+		if err := json.Unmarshal(req.Params, &rawParams); err != nil || rawParams == nil {
+			return reply(nil, &rpcError{Code: -32602, Message: "initialize params must be an object"})
 		}
-		_ = json.Unmarshal(req.Params, &p)
+		var proto string
+		if rawProto, ok := rawParams["protocolVersion"]; !ok || json.Unmarshal(rawProto, &proto) != nil || proto == "" {
+			return reply(nil, &rpcError{Code: -32602, Message: "initialize.params.protocolVersion must be a non-empty string"})
+		}
+		if rawCaps, ok := rawParams["capabilities"]; ok {
+			var caps map[string]any
+			if json.Unmarshal(rawCaps, &caps) != nil || caps == nil {
+				return reply(nil, &rpcError{Code: -32602, Message: "initialize.params.capabilities must be an object"})
+			}
+		}
+		if rawInfo, ok := rawParams["clientInfo"]; ok {
+			var info map[string]any
+			if json.Unmarshal(rawInfo, &info) != nil || info == nil {
+				return reply(nil, &rpcError{Code: -32602, Message: "initialize.params.clientInfo must be an object"})
+			}
+		}
 		// 모르는 버전을 따라 부르면 지키지 못할 규약을 약속한다 — 규격대로 지원하는 최신 버전으로 답한다.
 		s.protocol = mcpProtocols[0]
-		if slices.Contains(mcpProtocols, p.Protocol) {
-			s.protocol = p.Protocol
+		if slices.Contains(mcpProtocols, proto) {
+			s.protocol = proto
 		}
 		return reply(map[string]any{
 			"protocolVersion": s.protocol,
@@ -254,6 +279,12 @@ func (s *mcpServer) callTool(p toolCallParams) map[string]any {
 	if err != nil {
 		result["isError"] = true
 		result["content"] = []map[string]any{{"type": "text", "text": err.Error()}}
+		return result
+	}
+	result["isError"] = false
+	var structured map[string]any
+	if json.Unmarshal([]byte(text), &structured) == nil && structured != nil {
+		result["structuredContent"] = structured
 	}
 	return result
 }
@@ -267,15 +298,16 @@ func (s *mcpServer) runTool(name string, args json.RawMessage) (string, error) {
 		b, err := marshalReport(v)
 		return string(b), err
 	}
-	switch name {
-	case "gartograph_summary":
+	canonical := strings.TrimPrefix(name, "gartograph_")
+	switch canonical {
+	case "summary":
 		return marshal(map[string]any{
 			"version": s.doc.Version, "level": s.doc.Level, "module": s.doc.Module,
 			"root": s.doc.Root, "roots": s.doc.Roots,
 			"vertices": len(s.doc.Vertices), "edges": len(s.doc.Edges),
 			"limitations": s.doc.Limitations,
 		})
-	case "gartograph_query":
+	case "query":
 		var a struct {
 			ID    string `json:"id"`
 			Depth int    `json:"depth"`
@@ -289,7 +321,7 @@ func (s *mcpServer) runTool(name string, args json.RawMessage) (string, error) {
 			return "", err
 		}
 		return marshal(res)
-	case "gartograph_impact":
+	case "impact":
 		var a struct {
 			ID    string   `json:"id"`
 			Depth int      `json:"depth"`
@@ -333,7 +365,7 @@ func (s *mcpServer) runTool(name string, args json.RawMessage) (string, error) {
 			return "", err
 		}
 		return marshal(res)
-	case "gartograph_path":
+	case "path":
 		var a struct {
 			From string `json:"from"`
 			To   string `json:"to"`
@@ -346,7 +378,7 @@ func (s *mcpServer) runTool(name string, args json.RawMessage) (string, error) {
 			return "", err
 		}
 		return marshal(res)
-	case "gartograph_shared":
+	case "shared":
 		var a struct {
 			Roots []string `json:"roots"`
 		}
@@ -358,7 +390,7 @@ func (s *mcpServer) runTool(name string, args json.RawMessage) (string, error) {
 			return "", err
 		}
 		return marshal(res)
-	case "gartograph_cycles":
+	case "cycles":
 		var a struct {
 			Level string `json:"level"`
 		}
@@ -383,7 +415,7 @@ func (s *mcpServer) runTool(name string, args json.RawMessage) (string, error) {
 		return marshal(cyclesReport{
 			Cycles: analysis.Cycles(view), Limitations: cyclesLimitations(s.doc, 0),
 		})
-	case "gartograph_dead":
+	case "dead":
 		if err := requireLevel(s.doc, graph.LevelSymbol); err != nil {
 			return "", err
 		}
@@ -403,7 +435,7 @@ func (s *mcpServer) runTool(name string, args json.RawMessage) (string, error) {
 			Limitations: deadLimitations(s.doc, "cha", a.RetainPublic, unknown, findings, findings, 0,
 				analysis.InferredFieldRetention(s.doc, reachable, roots)),
 		})
-	case "gartograph_rules":
+	case "rules":
 		if s.cfgPath == "" {
 			return "", fmt.Errorf("no .gartograph.yml found in %s", s.dir)
 		}
@@ -418,7 +450,7 @@ func (s *mcpServer) runTool(name string, args json.RawMessage) (string, error) {
 			UnmatchedComponents: rep.UnmatchedComponents,
 			Limitations:         rulesLimitations(s.doc, cfg, rep, 0),
 		})
-	case "gartograph_metrics":
+	case "metrics":
 		if s.doc.Level.Rank() < graph.LevelPackage.Rank() {
 			return "", fmt.Errorf(
 				"metrics needs package-level data; document is %s level", s.doc.Level)
@@ -440,7 +472,7 @@ func (s *mcpServer) runTool(name string, args json.RawMessage) (string, error) {
 			*analysis.MetricsReport
 			Limitations []string `json:"limitations,omitempty"`
 		}{rep, metricsLimitations(s.doc, configNotes)})
-	case "gartograph_mapping":
+	case "mapping":
 		if s.doc.Level.Rank() < graph.LevelPackage.Rank() {
 			return "", fmt.Errorf(
 				"mapping needs package-level data; document is %s level", s.doc.Level)
@@ -495,39 +527,39 @@ func mcpTools() []map[string]any {
 	idProp := map[string]any{"id": str("vertex ID, e.g. example.com/mod/pkg.(T).Method")}
 	depthProp := map[string]any{"depth": num("max depth; 0 = full transitive closure")}
 	return []map[string]any{
-		{"name": "gartograph_summary",
+		{"name": "summary",
 			"description": "Document metadata: level, module, vertex/edge counts, limitations",
 			"inputSchema": obj(map[string]any{}, nil)},
-		{"name": "gartograph_query",
+		{"name": "query",
 			"description": "Bidirectional neighbors of a vertex: what it depends on and what depends on it",
 			"inputSchema": obj(map[string]any{
 				"id": idProp["id"], "depth": num("neighbor depth (default 1)"), "max": num("max neighbors per direction"),
 			}, []string{"id"})},
-		{"name": "gartograph_impact",
+		{"name": "impact",
 			"description": "Static review candidates: id/files query the session snapshot; base with optional head captures and analyzes separate Git revisions (head omitted: working tree). Never a safety or test-failure prediction.",
 			"inputSchema": obj(map[string]any{
 				"id": idProp["id"], "depth": depthProp["depth"], "max": num("max dependers"),
 				"base": str("base Git commit for patch mode"), "head": str("head Git commit; omit for working tree"),
 				"files": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "changed paths in the current session snapshot (no historical caller reconstruction)"},
 			}, nil)},
-		{"name": "gartograph_path",
+		{"name": "path",
 			"description": "Shortest dependency path between two vertices — why does 'from' reach 'to'",
 			"inputSchema": obj(map[string]any{
 				"from": str("source vertex ID"), "to": str("target vertex ID"),
 			}, []string{"from", "to"})},
-		{"name": "gartograph_shared",
+		{"name": "shared",
 			"description": "Reachable-set intersection of two or more roots — what they pull in together and what each pulls alone",
 			"inputSchema": obj(map[string]any{
 				"roots": map[string]any{"type": "array", "items": map[string]any{"type": "string"},
 					"description": "two or more vertex IDs (packages or symbols)"},
 			}, []string{"roots"})},
-		{"name": "gartograph_cycles",
+		{"name": "cycles",
 			"description": "Dependency cycles at a level (default: the document's level); " +
 				"same JSON as `cycles --format json`: {cycles, limitations}",
 			"inputSchema": obj(map[string]any{
 				"level": str("module|package|type|symbol"),
 			}, nil)},
-		{"name": "gartograph_dead",
+		{"name": "dead",
 			"description": "Symbols unreachable from retention roots — graph facts, not delete verdicts; " +
 				"same JSON as `dead --format json` (algorithm cha), limitations included",
 			"inputSchema": obj(map[string]any{
@@ -536,15 +568,15 @@ func mcpTools() []map[string]any {
 				"roots": map[string]any{"type": "array", "items": map[string]any{"type": "string"},
 					"description": "extra retention root vertex IDs"},
 			}, nil)},
-		{"name": "gartograph_rules",
+		{"name": "rules",
 			"description": "Check layer rules from the rules file (--config, default .gartograph.yml); " +
 				"same JSON as `rules --format json`: violations, unmapped packages, limitations",
 			"inputSchema": obj(map[string]any{}, nil)},
-		{"name": "gartograph_metrics",
+		{"name": "metrics",
 			"description": "Coupling metrics per component (or per package without config): Ca, Ce, instability, orphans; " +
 				"same JSON as `metrics --format json`",
 			"inputSchema": obj(map[string]any{}, nil)},
-		{"name": "gartograph_mapping",
+		{"name": "mapping",
 			"description": "Show how packages resolve to components: mapping, unmapped, unmatched components; " +
 				"same JSON as `mapping --format json`",
 			"inputSchema": obj(map[string]any{}, nil)},
