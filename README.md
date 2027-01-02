@@ -9,8 +9,8 @@
 Use Go 1.27.1+ with its bin directory on your `PATH`. Find the caller of `cli.Run` in the source downloaded by `go install`.
 
 ```sh
-go install github.com/ictechgy/gartograph/cmd/gartograph@v0.13.0
-src="$(go env GOMODCACHE)/github.com/ictechgy/gartograph@v0.13.0"
+go install github.com/ictechgy/gartograph/cmd/gartograph@v0.14.0
+src="$(go env GOMODCACHE)/github.com/ictechgy/gartograph@v0.14.0"
 gartograph impact --format agent --dir "$src" github.com/ictechgy/gartograph/cli.Run
 ```
 
